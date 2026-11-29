@@ -78,6 +78,7 @@ import { EKS_AMI_TYPES } from '../components/CreateCluster/ClusterEnvironment';
 import { InstanceTypeSelect } from '../components/CreateCluster/InstanceTypeSelect';
 import { NumericCountField } from '../components/CreateCluster/NumericCountField';
 import { Perspective3DCard } from '../components/Perspective3DCard';
+import { apiUrl } from '../config/api';
 import { fetchWithSwr, invalidateSwrCache, readSwrCache } from '../utils/swrCache';
 
 interface ClusterDetailResponse {
@@ -277,7 +278,7 @@ export const ClusterDetails: React.FC = () => {
           cacheKey,
           async () => {
             const response = await fetch(
-              `http://localhost:8000/clusters/${encodeURIComponent(decodedName)}`,
+              apiUrl(`/clusters/${encodeURIComponent(decodedName)}`),
               {
                 headers: { 'x-user-email': userEmail },
               }
@@ -312,7 +313,7 @@ export const ClusterDetails: React.FC = () => {
     setNotice('');
     try {
       const response = await fetch(
-        `http://localhost:8000/clusters/${encodeURIComponent(decodedName)}/sync`,
+        apiUrl(`/clusters/${encodeURIComponent(decodedName)}/sync`),
         {
           method: 'POST',
           headers: { 'x-user-email': userEmail },
@@ -343,7 +344,7 @@ export const ClusterDetails: React.FC = () => {
         params.set('kubernetes_version', detail.cluster.version);
       }
       const res = await fetch(
-        `http://localhost:8000/api/aws/eks-ami/${detail.accountId}/${detail.region}?${params.toString()}`,
+        apiUrl(`/api/aws/eks-ami/${detail.accountId}/${detail.region}?${params.toString()}`),
         { headers: { 'x-user-email': userEmail } }
       );
       const data = await res.json().catch(() => ({}));
@@ -381,7 +382,7 @@ export const ClusterDetails: React.FC = () => {
     setNgSubmitting(true);
     try {
       const res = await fetch(
-        `http://localhost:8000/clusters/${encodeURIComponent(decodedName)}/nodegroups`,
+        apiUrl(`/clusters/${encodeURIComponent(decodedName)}/nodegroups`),
         {
           method: 'POST',
           headers: {
@@ -426,7 +427,9 @@ export const ClusterDetails: React.FC = () => {
     setError('');
     try {
       const res = await fetch(
-        `http://localhost:8000/clusters/${encodeURIComponent(decodedName)}/nodegroups/${encodeURIComponent(scaleTarget.nodegroupName)}`,
+        apiUrl(
+          `/clusters/${encodeURIComponent(decodedName)}/nodegroups/${encodeURIComponent(scaleTarget.nodegroupName)}`
+        ),
         {
           method: 'PATCH',
           headers: {
@@ -461,7 +464,9 @@ export const ClusterDetails: React.FC = () => {
     setError('');
     try {
       const res = await fetch(
-        `http://localhost:8000/clusters/${encodeURIComponent(decodedName)}/nodegroups/${encodeURIComponent(deleteNgTarget)}`,
+        apiUrl(
+          `/clusters/${encodeURIComponent(decodedName)}/nodegroups/${encodeURIComponent(deleteNgTarget)}`
+        ),
         {
           method: 'DELETE',
           headers: { 'x-user-email': userEmail },
@@ -490,7 +495,9 @@ export const ClusterDetails: React.FC = () => {
     setNotice('');
     try {
       const qs = detail?.accountId ? `?account_id=${encodeURIComponent(detail.accountId)}` : '';
-      const base = `http://localhost:8000/clusters/${encodeURIComponent(decodedName)}/pods/${encodeURIComponent(pod.namespace)}/${encodeURIComponent(pod.name)}`;
+      const base = apiUrl(
+        `/clusters/${encodeURIComponent(decodedName)}/pods/${encodeURIComponent(pod.namespace)}/${encodeURIComponent(pod.name)}`
+      );
       const url = action === 'restart' ? `${base}/restart${qs}` : `${base}${qs}`;
       const res = await fetch(url, {
         method: action === 'restart' ? 'POST' : 'DELETE',
@@ -527,7 +534,7 @@ export const ClusterDetails: React.FC = () => {
     try {
       const qs = detail?.accountId ? `?account_id=${encodeURIComponent(detail.accountId)}` : '';
       const res = await fetch(
-        `http://localhost:8000/clusters/${encodeURIComponent(decodedName)}/community-addons${qs}`,
+        apiUrl(`/clusters/${encodeURIComponent(decodedName)}/community-addons${qs}`),
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-user-email': userEmail },
@@ -567,7 +574,9 @@ export const ClusterDetails: React.FC = () => {
     try {
       const qs = detail?.accountId ? `?account_id=${encodeURIComponent(detail.accountId)}` : '';
       const res = await fetch(
-        `http://localhost:8000/clusters/${encodeURIComponent(decodedName)}/community-addons/${encodeURIComponent(addonId)}${qs}`,
+        apiUrl(
+          `/clusters/${encodeURIComponent(decodedName)}/community-addons/${encodeURIComponent(addonId)}${qs}`
+        ),
         {
           method: 'DELETE',
           headers: { 'x-user-email': userEmail },

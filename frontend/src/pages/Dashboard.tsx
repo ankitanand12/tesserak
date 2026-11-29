@@ -42,6 +42,7 @@ import type {
 } from '../types/platform';
 import type { Cluster } from '../types/cluster';
 import { formatRelativeTime } from '../utils/dateUtils';
+import { apiUrl } from '../config/api';
 import { fetchWithSwr, invalidateSwrCache, readSwrCache } from '../utils/swrCache';
 
 type AlertFilter = 'all' | PlatformAlertSeverity;
@@ -107,8 +108,8 @@ const Dashboard: React.FC = () => {
           'overview',
           async () => {
             const url = force
-              ? 'http://localhost:8000/api/overview?refresh=true'
-              : 'http://localhost:8000/api/overview';
+              ? apiUrl('/api/overview?refresh=true')
+              : apiUrl('/api/overview');
             const res = await fetch(url, {
               headers: { 'x-user-email': userEmail },
             });
@@ -145,7 +146,7 @@ const Dashboard: React.FC = () => {
     setActionMsg('');
     try {
       const res = await fetch(
-        `http://localhost:8000/api/pipelines/${encodeURIComponent(dep.pipelineId)}/trigger`,
+        apiUrl(`/api/pipelines/${encodeURIComponent(dep.pipelineId)}/trigger`),
         {
           method: 'POST',
           headers: {

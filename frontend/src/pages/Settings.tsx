@@ -15,6 +15,7 @@ import {
 } from '@mui/icons-material';
 import { Perspective3DCard } from '../components/Perspective3DCard';
 import { useTesserakAuth } from '../auth/AuthContext';
+import { apiUrl } from '../config/api';
 
 export const Settings: React.FC = () => {
   const { isAuth0Configured, sessionUser } = useTesserakAuth();
@@ -29,7 +30,7 @@ export const Settings: React.FC = () => {
   const [ephemeralReap, setEphemeralReap] = useState(true);
 
   useEffect(() => {
-    fetch('http://localhost:8000/api/auth/status')
+    fetch(apiUrl('/api/auth/status'))
       .then((r) => {
         if (!r.ok) throw new Error('Backend auth status unavailable');
         return r.json();

@@ -16,7 +16,7 @@ Living inventory of implemented features and capabilities in **Tesserak** (`/Use
 | Policy Guardrails & Approval Workflows | Active | `frontend/src/pages/Guardrails.tsx`, `backend/resources_service.py`, `backend/tesserak_router.py` | 2026-11-26 |
 | Third-Party Integrations Hub | Active | `frontend/src/pages/Integrations.tsx`, `backend/integrations_service.py`, `backend/tesserak_router.py` | 2026-11-26 |
 | PostgreSQL Persistence & Encrypted Secrets | Active | `backend/db.py`, `backend/migrate_json_to_pg.py` | 2026-11-26 |
-| Clean URL Routing & Global Safety Confirmations | Active | `frontend/src/App.tsx`, `frontend/src/components/ConfirmDeleteDialog.tsx` | 2026-11-26 |
+| Clean URL Routing & Global Safety Confirmations | Active | `frontend/src/App.tsx`, `frontend/src/config/api.ts`, `frontend/src/components/ConfirmDeleteDialog.tsx`, `backend/main.py` (`get_cors_settings`) | 2026-11-29 |
 
 ---
 
@@ -192,9 +192,14 @@ Living inventory of implemented features and capabilities in **Tesserak** (`/Use
 - **Purpose**: Provides hashtag-free `BrowserRouter` navigation with dynamic document titles, unified Obsidian Black / Crisp White / Electric Blue theming, and double-check delete modals across every destructive action.
 - **Entrypoints & Implementation**:
   - `frontend/src/App.tsx`: `obsidianBlueTheme`, `ROUTE_TITLES`, `Layout`, `AppShell` using `BrowserRouter` (`Router`).
+  - `frontend/src/config/api.ts`: `getApiBaseUrl`, `apiUrl`, `isBackendApiRequest`, and `getApiDisplayOrigin` resolve `REACT_APP_API_URL` (or runtime `window.__TESSERAK_CONFIG__.API_URL`), fall back to same-origin relative URLs on remote/tunneled hostnames (paired with `frontend/package.json` `"proxy": "http://localhost:8000"`), and default to `http://localhost:8000` on localhost.
+  - `backend/main.py`: `get_cors_settings` configures `CORSMiddleware` from `CORS_ALLOWED_ORIGINS`, `FRONTEND_URL`, and `CORS_ALLOW_ORIGIN_REGEX`.
   - `frontend/src/components/ConfirmDeleteDialog.tsx`: Shared destructive confirmation dialog used on cluster, nodegroup, pipeline, cloud resource, integration, and AWS connector deletions.
   - `frontend/src/utils/swrCache.ts`, `dateUtils.ts`, `regionMapping.ts`: Shared client caching, UTC/local formatting, and AWS region display helpers.
 - **Configuration & Usage**:
   - Keep MUI dependencies pinned to v5 (`@mui/material` `^5.16.14`, `@mui/lab` `^5.0.0-alpha.173`, installed with `--legacy-peer-deps`).
+  - Optional env vars: `REACT_APP_API_URL` (`frontend/.env`), `CORS_ALLOWED_ORIGINS`, `FRONTEND_URL`, `CORS_ALLOW_ORIGIN_REGEX` (`backend/.env`).
+- **Recent Updates**:
+  - **2026-11-29**: Eliminated all hardcoded `http://localhost:8000` frontend calls and hardcoded `http://localhost:3000` CORS origin checks in `backend/main.py` so VS Code DevTunnels, forwarded ports, and custom hosts work seamlessly.
 - **Recent Updates**:
   - **2026-11-26**: Migrated `App.tsx` and test suites from `HashRouter` to `BrowserRouter` and enforced `<ConfirmDeleteDialog />` across all delete flows.

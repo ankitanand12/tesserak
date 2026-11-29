@@ -316,3 +316,73 @@ test('completes Organization signup OTP verification and Email Sign In with Auth
     process.env = origEnv;
   }
 });
+
+test('uses relative proxy URL on VS Code DevTunnel origin and honors REACT_APP_API_URL during registration', async () => {
+  const origEnv = { ...process.env };
+  const origLocation = window.location;
+  const calledUrls: string[] = [];
+
+  try {
+    delete process.env.REACT_APP_API_URL;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        ...origLocation,
+        hostname: 'vjlqwwj3-3000.inc1.devtunnels.ms',
+        origin: 'https://vjlqwwj3-3000.inc1.devtunnels.ms',
+      },
+    });
+
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      calledUrls.push(url);
+      return {
+        ok: true,
+        json: async () => ({
+          verificationRequired: true,
+          email: 'tunnel@example.com',
+          accountType: 'individual',
+          organization: 'Individual Workspace',
+          deliveryMode: 'dev-preview',
+          devOtp: '123456',
+        }),
+      } as Response;
+    }) as any;
+
+    const { unmount } = render(<App />);
+    fireEvent.click(screen.getByRole('tab', { name: /Create Account/i }));
+    fireEvent.change(screen.getByLabelText(/First Name/i), { target: { value: 'Tunnel' } });
+    fireEvent.change(screen.getByLabelText(/Last Name/i), { target: { value: 'User' } });
+    fireEvent.change(screen.getByLabelText(/Email Address/i), { target: { value: 'tunnel@example.com' } });
+    fireEvent.change(screen.getByLabelText(/^Password/i), { target: { value: 'pass1234' } });
+    fireEvent.click(screen.getByRole('button', { name: /Create Individual Account/i }));
+
+    await waitFor(() => {
+      expect(calledUrls).toContain('/api/auth/email/register');
+      expect(calledUrls.some((u) => u.includes('localhost:8000'))).toBe(false);
+    });
+
+    unmount();
+    calledUrls.length = 0;
+
+    // Now test explicit REACT_APP_API_URL (e.g. forwarded port 8000 tunnel)
+    process.env.REACT_APP_API_URL = 'https://vjlqwwj3-8000.inc1.devtunnels.ms';
+    render(<App />);
+    fireEvent.click(screen.getByRole('tab', { name: /Create Account/i }));
+    fireEvent.change(screen.getByLabelText(/First Name/i), { target: { value: 'Tunnel' } });
+    fireEvent.change(screen.getByLabelText(/Last Name/i), { target: { value: 'User' } });
+    fireEvent.change(screen.getByLabelText(/Email Address/i), { target: { value: 'tunnel2@example.com' } });
+    fireEvent.change(screen.getByLabelText(/^Password/i), { target: { value: 'pass1234' } });
+    fireEvent.click(screen.getByRole('button', { name: /Create Individual Account/i }));
+
+    await waitFor(() => {
+      expect(calledUrls).toContain('https://vjlqwwj3-8000.inc1.devtunnels.ms/api/auth/email/register');
+    });
+  } finally {
+    process.env = origEnv;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: origLocation,
+    });
+  }
+});

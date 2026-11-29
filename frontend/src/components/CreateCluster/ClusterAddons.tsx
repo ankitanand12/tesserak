@@ -16,6 +16,7 @@ import {
 } from '@mui/material';
 import InfoIcon from '@mui/icons-material/Info';
 import { useTesserakAuth } from '../../auth/AuthContext';
+import { apiUrl } from '../../config/api';
 import { ClusterConfig } from '../../pages/CreateCluster';
 
 interface Props {
@@ -251,7 +252,7 @@ const ClusterAddons: React.FC<Props> = ({ config, onChange }) => {
 
         const regionQuery = config.region ? `?region=${encodeURIComponent(config.region)}` : '';
         const response = await fetch(
-          `http://localhost:8000/api/aws/addon-versions/${config.environment.kubernetesVersion}${regionQuery}`,
+          apiUrl(`/api/aws/addon-versions/${config.environment.kubernetesVersion}${regionQuery}`),
           {
             headers: {
               'X-User-Email': userEmail,

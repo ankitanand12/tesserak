@@ -11,3 +11,5 @@ backend/tesserak_data/_email_users.json
 .env.production.local
 postgresql
 *.mp4
+.agents/skills
+skills-lock.json

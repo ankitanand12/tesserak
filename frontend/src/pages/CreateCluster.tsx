@@ -18,6 +18,7 @@ import ClusterEnvironment from '../components/CreateCluster/ClusterEnvironment';
 import ClusterAddons from '../components/CreateCluster/ClusterAddons';
 import ClusterPreview from '../components/CreateCluster/ClusterPreview';
 import Perspective3DCard from '../components/Perspective3DCard';
+import { apiUrl } from '../config/api';
 
 const steps = ['Basic Details', 'Environment Setup', 'Add-ons', 'Preview'];
 
@@ -137,7 +138,7 @@ const CreateCluster: React.FC = () => {
 
     try {
       if (payloadConfig.vpc.isNew) {
-        const vpcResponse = await fetch('http://localhost:8000/api/vpc', {
+        const vpcResponse = await fetch(apiUrl('/api/vpc'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -159,7 +160,7 @@ const CreateCluster: React.FC = () => {
         payloadConfig.vpc.id = vpcData.vpcId;
       }
 
-      const response = await fetch('http://localhost:8000/clusters', {
+      const response = await fetch(apiUrl('/clusters'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

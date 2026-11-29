@@ -44,6 +44,7 @@ import { useTesserakAuth } from '../auth/AuthContext';
 import { ConfirmDeleteDialog } from '../components/ConfirmDeleteDialog';
 import { Perspective3DCard } from '../components/Perspective3DCard';
 import { CloudResource } from '../types/platform';
+import { apiUrl } from '../config/api';
 import { fetchWithSwr, invalidateSwrCache, readSwrCache } from '../utils/swrCache';
 
 const SERVICE_BLUEPRINTS = [
@@ -115,8 +116,8 @@ export const CloudResources: React.FC = () => {
           'resources',
           async () => {
             const url = force
-              ? 'http://localhost:8000/api/resources?refresh=true'
-              : 'http://localhost:8000/api/resources';
+              ? apiUrl('/api/resources?refresh=true')
+              : apiUrl('/api/resources');
             const res = await fetch(url, {
               headers: { 'x-user-email': userEmail },
             });
@@ -177,7 +178,7 @@ export const CloudResources: React.FC = () => {
     setSuccessMsg('');
     setSubmitting(true);
     try {
-      const res = await fetch('http://localhost:8000/api/resources', {
+      const res = await fetch(apiUrl('/api/resources'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -223,7 +224,7 @@ export const CloudResources: React.FC = () => {
     setSuccessMsg('');
     try {
       const res = await fetch(
-        `http://localhost:8000/api/resources/${resourceId}/drift-check`,
+        apiUrl(`/api/resources/${resourceId}/drift-check`),
         {
           method: 'POST',
           headers: { 'x-user-email': userEmail },
@@ -251,7 +252,7 @@ export const CloudResources: React.FC = () => {
     setSuccessMsg('');
     try {
       const res = await fetch(
-        `http://localhost:8000/api/resources/${encodeURIComponent(deleteTarget.id)}?environment=${encodeURIComponent(deleteTarget.environment)}`,
+        apiUrl(`/api/resources/${encodeURIComponent(deleteTarget.id)}?environment=${encodeURIComponent(deleteTarget.environment)}`),
         {
           method: 'DELETE',
           headers: { 'x-user-email': userEmail },

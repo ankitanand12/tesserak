@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Auth0Provider, useAuth0 } from '@auth0/auth0-react';
 import { clearSwrCache } from '../utils/swrCache';
+import { apiUrl, isBackendApiRequest } from '../config/api';
 import type { AccountType } from '../types/user';
 
 export interface AuthSessionUser {
@@ -126,7 +127,7 @@ const installBackendAuthInterceptor = (
         ? input.url
         : input.toString();
 
-    if (url.startsWith('http://localhost:8000') && !url.includes('/api/auth/')) {
+    if (isBackendApiRequest(url)) {
       const headers = new Headers(
         init?.headers || (input instanceof Request ? input.headers : undefined)
       );
@@ -269,7 +270,7 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
     let active = true;
     const syncProfile = async () => {
       try {
-        const res = await fetch('http://localhost:8000/api/profile', {
+        const res = await fetch(apiUrl('/api/profile'), {
           headers: { 'x-user-email': effectiveEmail },
         });
         if (!active || !res.ok) return;
@@ -292,7 +293,7 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
           setProfileTick((t) => t + 1);
           // Backfill DB if Auth0/Google provided a picture but PostgreSQL had none yet
           if (!(dbProfile.avatarUrl || '').trim() && ssoPicture) {
-            await fetch('http://localhost:8000/api/profile', {
+            await fetch(apiUrl('/api/profile'), {
               method: 'PUT',
               headers: {
                 'Content-Type': 'application/json',
@@ -303,7 +304,7 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
           }
           return;
         }
-        await fetch('http://localhost:8000/api/profile', {
+        await fetch(apiUrl('/api/profile'), {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',

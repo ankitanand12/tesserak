@@ -38,6 +38,7 @@ import { TesserakLogo } from '../TesserakLogo';
 import { Hypercube3D } from '../Hypercube3D';
 import { Perspective3DCard } from '../Perspective3DCard';
 import { useTesserakAuth } from '../../auth/AuthContext';
+import { apiUrl, getApiDisplayOrigin } from '../../config/api';
 import type { AccountType } from '../../types/user';
 
 interface AuthPageProps {
@@ -194,7 +195,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
 
     try {
       if (tab === 0) {
-        const res = await fetch('http://localhost:8000/api/auth/email/login', {
+        const res = await fetch(apiUrl('/api/auth/email/login'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ email: trimmedEmail, password }),
@@ -222,7 +223,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
 
       const resolvedOrg =
         accountType === 'organization' ? organization.trim() : 'Individual Workspace';
-      const res = await fetch('http://localhost:8000/api/auth/email/register', {
+      const res = await fetch(apiUrl('/api/auth/email/register'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -313,7 +314,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
         setNotice(`Verification code generated for ${trimmedEmail}.`);
         return;
       }
-      setError('Unable to reach backend authentication service on localhost:8000.');
+      setError(
+        `Unable to reach backend authentication service (${getApiDisplayOrigin()}).`
+      );
     } finally {
       setSubmitting(false);
     }
@@ -352,7 +355,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
         return;
       }
 
-      const res = await fetch('http://localhost:8000/api/auth/email/verify-otp', {
+      const res = await fetch(apiUrl('/api/auth/email/verify-otp'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: pendingVerification.email, otp: cleanOtp }),
@@ -370,7 +373,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
       setNotice(createdMsg);
       completeLocalLogin(data.user.email, data.token, data.user, createdMsg);
     } catch {
-      setError('Unable to reach backend verification endpoint on localhost:8000.');
+      setError(
+        `Unable to reach backend verification endpoint (${getApiDisplayOrigin()}).`
+      );
     } finally {
       setSubmitting(false);
     }
@@ -393,7 +398,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
         return;
       }
 
-      const res = await fetch('http://localhost:8000/api/auth/email/resend-otp', {
+      const res = await fetch(apiUrl('/api/auth/email/resend-otp'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: pendingVerification.email }),
@@ -412,7 +417,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
       setOtpCode('');
       setNotice(data.message || `New verification code issued for ${pendingVerification.email}.`);
     } catch {
-      setError('Unable to reach backend resend OTP endpoint on localhost:8000.');
+      setError(
+        `Unable to reach backend resend OTP endpoint (${getApiDisplayOrigin()}).`
+      );
     } finally {
       setSubmitting(false);
     }

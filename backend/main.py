@@ -200,14 +200,44 @@ def invalidate_cluster_list_cache(user_email: Optional[str] = None) -> None:
         return
     _CLUSTER_LIST_CACHE.pop(user_email.strip().lower(), None)
 
-# Configure CORS
+def get_cors_settings() -> Dict[str, Any]:
+    """Build CORS origins and optional regex from CORS_ALLOWED_ORIGINS, FRONTEND_URL, and CORS_ALLOW_ORIGIN_REGEX."""
+    origins: List[str] = []
+    seen = set()
+
+    def _add_origin(raw: str) -> None:
+        cleaned = (raw or "").strip().rstrip("/")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            origins.append(cleaned)
+
+    raw_origins = os.getenv(
+        "CORS_ALLOWED_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    )
+    for item in raw_origins.split(","):
+        _add_origin(item)
+
+    raw_frontend = os.getenv("FRONTEND_URL", "")
+    for item in raw_frontend.split(","):
+        _add_origin(item)
+
+    origin_regex = (os.getenv("CORS_ALLOW_ORIGIN_REGEX", "") or "").strip() or None
+    return {
+        "allow_origins": origins,
+        "allow_origin_regex": origin_regex,
+    }
+
+
+_cors_settings = get_cors_settings()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=_cors_settings["allow_origins"],
+    allow_origin_regex=_cors_settings["allow_origin_regex"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["*"]
+    expose_headers=["*"],
 )
 
 # AWS client will be created per-request based on the user's credentials

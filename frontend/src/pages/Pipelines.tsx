@@ -36,6 +36,7 @@ import { useTesserakAuth } from '../auth/AuthContext';
 import { ConfirmDeleteDialog } from '../components/ConfirmDeleteDialog';
 import { Perspective3DCard } from '../components/Perspective3DCard';
 import { ClusterTarget, IntegrationItem, PipelineItem } from '../types/platform';
+import { apiUrl } from '../config/api';
 import { fetchWithSwr, invalidateSwrCache, readSwrCache } from '../utils/swrCache';
 
 export const Pipelines: React.FC = () => {
@@ -91,13 +92,13 @@ export const Pipelines: React.FC = () => {
           'pipelines',
           async () => {
             const [pipRes, tgtRes, intRes] = await Promise.all([
-              fetch('http://localhost:8000/api/pipelines', {
+              fetch(apiUrl('/api/pipelines'), {
                 headers: { 'x-user-email': userEmail },
               }),
-              fetch('http://localhost:8000/api/cluster-targets', {
+              fetch(apiUrl('/api/cluster-targets'), {
                 headers: { 'x-user-email': userEmail },
               }),
-              fetch('http://localhost:8000/api/integrations', {
+              fetch(apiUrl('/api/integrations'), {
                 headers: { 'x-user-email': userEmail },
               }),
             ]);
@@ -161,7 +162,7 @@ export const Pipelines: React.FC = () => {
     }
 
     try {
-      const res = await fetch('http://localhost:8000/api/pipelines', {
+      const res = await fetch(apiUrl('/api/pipelines'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -206,7 +207,7 @@ export const Pipelines: React.FC = () => {
     setError('');
     setNotice('');
     try {
-      const res = await fetch(`http://localhost:8000/api/pipelines/${pipeline.id}/trigger`, {
+      const res = await fetch(apiUrl(`/api/pipelines/${pipeline.id}/trigger`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -237,7 +238,7 @@ export const Pipelines: React.FC = () => {
     setNotice('');
     try {
       const res = await fetch(
-        `http://localhost:8000/api/pipelines/${encodeURIComponent(deleteTarget.id)}?cleanup_cluster=${cleanupClusterOnDelete}`,
+        apiUrl(`/api/pipelines/${encodeURIComponent(deleteTarget.id)}?cleanup_cluster=${cleanupClusterOnDelete}`),
         {
           method: 'DELETE',
           headers: { 'x-user-email': userEmail },

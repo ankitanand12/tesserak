@@ -36,6 +36,7 @@ import {
 } from '@mui/icons-material';
 import { ClusterPod, formatClusterDateTime, getPodStatusChipColor } from './NodeDetailsDialog';
 import { ConfirmDeleteDialog } from '../ConfirmDeleteDialog';
+import { apiUrl } from '../../config/api';
 import { fetchWithSwr, invalidateSwrCache, readSwrCache } from '../../utils/swrCache';
 
 export interface AwsClusterAddon {
@@ -348,7 +349,9 @@ export const AddOnDetailsDialog: React.FC<AddOnDetailsDialogProps> = ({
             if (forceRefresh) params.set('refresh', 'true');
             const qs = params.toString() ? `?${params.toString()}` : '';
             const res = await fetch(
-              `http://localhost:8000/clusters/${encodeURIComponent(clusterName)}/community-addons/${encodeURIComponent(targetId)}/details${qs}`,
+              apiUrl(
+                `/clusters/${encodeURIComponent(clusterName)}/community-addons/${encodeURIComponent(targetId)}/details${qs}`
+              ),
               { headers: { 'x-user-email': userEmail } }
             );
             if (!res.ok) {

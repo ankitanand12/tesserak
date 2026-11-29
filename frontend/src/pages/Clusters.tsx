@@ -27,6 +27,7 @@ import type { ClusterListHelpers } from '../components/ClusterListManager';
 import ClusterTable from '../components/ClusterTable';
 import { Perspective3DCard } from '../components/Perspective3DCard';
 import { Cluster } from '../types/cluster';
+import { apiUrl } from '../config/api';
 import { invalidateSwrCache } from '../utils/swrCache';
 
 type ClusterFilter = 'all' | 'active' | 'synced' | 'drift' | 'deleted';
@@ -47,7 +48,7 @@ export const Clusters: React.FC = () => {
 
   const handleDeleteCluster = async (clusterName: string, refresh: () => Promise<void>) => {
     try {
-      const response = await fetch(`http://localhost:8000/clusters/${encodeURIComponent(clusterName)}`, {
+      const response = await fetch(apiUrl(`/clusters/${encodeURIComponent(clusterName)}`), {
         method: 'DELETE',
         headers: {
           'x-user-email': userEmail,
@@ -74,7 +75,7 @@ export const Clusters: React.FC = () => {
     setSyncingCluster(clusterName);
     try {
       const response = await fetch(
-        `http://localhost:8000/clusters/${encodeURIComponent(clusterName)}/sync`,
+        apiUrl(`/clusters/${encodeURIComponent(clusterName)}/sync`),
         {
           method: 'POST',
           headers: {

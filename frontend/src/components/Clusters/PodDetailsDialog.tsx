@@ -41,6 +41,7 @@ import {
   formatClusterDateTime,
   getPodStatusChipColor,
 } from './NodeDetailsDialog';
+import { apiUrl } from '../../config/api';
 
 export interface PodEventItem {
   type?: string;
@@ -246,9 +247,11 @@ export const PodDetailsDialog: React.FC<PodDetailsDialogProps> = ({
       try {
         const qs = accountId ? `?account_id=${encodeURIComponent(accountId)}` : '';
         const res = await fetch(
-          `http://localhost:8000/clusters/${encodeURIComponent(clusterName)}/pods/${encodeURIComponent(
-            pod.namespace
-          )}/${encodeURIComponent(pod.name)}/events${qs}`,
+          apiUrl(
+            `/clusters/${encodeURIComponent(clusterName)}/pods/${encodeURIComponent(
+              pod.namespace
+            )}/${encodeURIComponent(pod.name)}/events${qs}`
+          ),
           {
             headers: userEmail ? { 'x-user-email': userEmail } : {},
           }

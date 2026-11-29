@@ -93,6 +93,7 @@ This document captures the current architecture, design decisions, database sche
 - `Clusters/PodDetailsDialog.tsx`: Kubernetes pod inspector (Structured/Raw view, expandable Containers/Init Containers, Conditions, auto-refreshing `5s` live Events via `GET /clusters/{cluster_name}/pods/{namespace}/{pod_name}/events`, Volumes, Labels, and confirmation-guarded Restart/Delete Pod actions via `POST/DELETE /clusters/{cluster_name}/pods/{namespace}/{pod_name}`).
 - `auth/AuthContext.tsx`: Preserves Auth0/Google SSO `picture` URLs across PostgreSQL profile hydration (`tesserak-profile-updated` event sync + DB backfill) and manages signed `email` session tokens alongside `Auth0SdkBridge`.
 - `components/Auth/AuthPage.tsx`: Supports Auth0 SSO plus 6-digit OTP-verified Individual and Organization email registration (`verify_email_registration_otp`), tab-switch form reset, and post-auth `Snackbar` feedback.
+- `config/api.ts`: Centralized backend URL & auth-interceptor matching (`getApiBaseUrl`, `apiUrl`, `isBackendApiRequest`) supporting `REACT_APP_API_URL`, runtime `window.__TESSERAK_CONFIG__.API_URL`, automatic same-origin proxy routing (`frontend/package.json` `"proxy"`) on forwarded tunnels/remote hosts, and localhost fallback, paired with `get_cors_settings()` in `backend/main.py`.
 - `utils/`: `swrCache.ts` (stale-while-revalidate client caching), `dateUtils.ts`, `imageUtils.ts`, `regionMapping.ts`.
 - `types/`: `cluster.ts`, `platform.ts`, `user.ts`.
 
@@ -104,4 +105,4 @@ This document captures the current architecture, design decisions, database sche
 `__init__.py`, `auth.py`, `connections.py`, `db.py`, `integrations_service.py`, `main.py`, `migrate_json_to_pg.py`, `pipelines_service.py`, `requirements.txt`, `resources_service.py`, `state_management.py`, `state_manager.py`, `tesserak_router.py`, `test_fixes.py`, `.env.example`.
 
 ### Frontend Tests (`frontend/src/`)
-`App.test.tsx`, `components/Connectors/ConnectorForm.test.tsx`, `components/CreateCluster/CreateClusterWizard.test.tsx`, `pages/ClusterDetails.test.tsx`, `pages/OverviewAndClusters.test.tsx`, `pages/PipelinesAndCloudResources.test.tsx`.
+`App.test.tsx`, `config/api.test.ts`, `components/Connectors/ConnectorForm.test.tsx`, `components/CreateCluster/CreateClusterWizard.test.tsx`, `pages/ClusterDetails.test.tsx`, `pages/OverviewAndClusters.test.tsx`, `pages/PipelinesAndCloudResources.test.tsx`.

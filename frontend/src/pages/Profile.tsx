@@ -18,6 +18,7 @@ import { PhotoCamera } from '@mui/icons-material';
 import { useTesserakAuth } from '../auth/AuthContext';
 import { User } from '../types/user';
 import { compressImage } from '../utils/imageUtils';
+import { apiUrl } from '../config/api';
 import Perspective3DCard from '../components/Perspective3DCard';
 
 const Input = styled('input')({
@@ -91,7 +92,7 @@ const Profile: React.FC<ProfileProps> = ({ email }) => {
     }
 
     if (!effectiveEmail) return;
-    fetch('http://localhost:8000/api/profile', {
+    fetch(apiUrl('/api/profile'), {
       headers: { 'x-user-email': effectiveEmail },
     })
       .then((res) => (res.ok ? res.json() : null))
@@ -139,7 +140,7 @@ const Profile: React.FC<ProfileProps> = ({ email }) => {
     e.preventDefault();
     writeUserCache(effectiveEmail, formData);
     try {
-      await fetch('http://localhost:8000/api/profile', {
+      await fetch(apiUrl('/api/profile'), {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -176,7 +177,7 @@ const Profile: React.FC<ProfileProps> = ({ email }) => {
       writeUserCache(effectiveEmail, { avatarUrl: compressedImage });
       window.dispatchEvent(new Event('tesserak-profile-updated'));
 
-      const res = await fetch('http://localhost:8000/api/profile', {
+      const res = await fetch(apiUrl('/api/profile'), {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',

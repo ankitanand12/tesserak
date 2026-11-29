@@ -10,6 +10,7 @@ import {
   Typography,
 } from '@mui/material';
 import RefreshIcon from '@mui/icons-material/Refresh';
+import { apiUrl } from '../../config/api';
 
 export interface Ec2InstanceTypeOption {
   instanceType: string;
@@ -130,7 +131,9 @@ export const InstanceTypeSelect: React.FC<InstanceTypeSelectProps> = ({
         const params = new URLSearchParams({ ami_type: activeAmi });
         if (forceRefresh) params.set('refresh', 'true');
         const res = await fetch(
-          `http://localhost:8000/api/aws/eks-instance-types/${encodeURIComponent(accountId)}/${encodeURIComponent(region)}?${params.toString()}`,
+          apiUrl(
+            `/api/aws/eks-instance-types/${encodeURIComponent(accountId)}/${encodeURIComponent(region)}?${params.toString()}`
+          ),
           { headers: { 'x-user-email': userEmail } }
         );
         if (!res.ok) {

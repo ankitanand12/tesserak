@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useTesserakAuth } from '../auth/AuthContext';
 import { Cluster } from '../types/cluster';
+import { apiUrl } from '../config/api';
 import { fetchWithSwr, readSwrCache } from '../utils/swrCache';
 
 export interface ClusterListHelpers {
@@ -43,8 +44,8 @@ const ClusterListManager: React.FC<ClusterListManagerProps> = ({ children }) => 
           'clusters',
           async () => {
             const url = force
-              ? 'http://localhost:8000/clusters?refresh=true'
-              : 'http://localhost:8000/clusters';
+              ? apiUrl('/clusters?refresh=true')
+              : apiUrl('/clusters');
             const response = await fetch(url, {
               headers: {
                 'x-user-email': userEmail,

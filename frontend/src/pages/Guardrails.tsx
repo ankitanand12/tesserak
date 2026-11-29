@@ -36,6 +36,7 @@ import {
 } from '@mui/icons-material';
 import { useTesserakAuth } from '../auth/AuthContext';
 import { Perspective3DCard } from '../components/Perspective3DCard';
+import { apiUrl } from '../config/api';
 import {
   GuardrailApproval,
   GuardrailAudit,
@@ -78,8 +79,8 @@ export const Guardrails: React.FC = () => {
           'guardrails',
           async () => {
             const url = force
-              ? 'http://localhost:8000/api/guardrails?refresh=true'
-              : 'http://localhost:8000/api/guardrails';
+              ? apiUrl('/api/guardrails?refresh=true')
+              : apiUrl('/api/guardrails');
             const res = await fetch(url, {
               headers: { 'x-user-email': userEmail },
             });
@@ -112,7 +113,7 @@ export const Guardrails: React.FC = () => {
   }, [loadGuardrails]);
 
   const handleToggleRule = async (rule: GuardrailRule) => {
-    const res = await fetch(`http://localhost:8000/api/guardrails/rules/${rule.id}`, {
+    const res = await fetch(apiUrl(`/api/guardrails/rules/${rule.id}`), {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
@@ -129,7 +130,7 @@ export const Guardrails: React.FC = () => {
   };
 
   const handleSeverityChange = async (ruleId: string, severity: GuardrailSeverity) => {
-    const res = await fetch(`http://localhost:8000/api/guardrails/rules/${ruleId}`, {
+    const res = await fetch(apiUrl(`/api/guardrails/rules/${ruleId}`), {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
@@ -148,7 +149,7 @@ export const Guardrails: React.FC = () => {
     setError('');
     setNotice('');
     try {
-      const res = await fetch(`http://localhost:8000/api/approvals/${approvalId}/decision`, {
+      const res = await fetch(apiUrl(`/api/approvals/${approvalId}/decision`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -177,7 +178,7 @@ export const Guardrails: React.FC = () => {
 
   const handleCreateRule = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch('http://localhost:8000/api/guardrails/rules', {
+    const res = await fetch(apiUrl('/api/guardrails/rules'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

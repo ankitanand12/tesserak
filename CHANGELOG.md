@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **2026-11-29** — Configurable frontend API URL resolver (`frontend/src/config/api.ts`: `getApiBaseUrl`, `apiUrl`, `isBackendApiRequest`, `getApiDisplayOrigin`), CRA dev `"proxy": "http://localhost:8000"` in `frontend/package.json` for single-port VS Code DevTunnels/proxies, `REACT_APP_API_URL` in `frontend/.env.example`, and env-driven FastAPI CORS configuration (`get_cors_settings`, `CORS_ALLOWED_ORIGINS`, `FRONTEND_URL`, `CORS_ALLOW_ORIGIN_REGEX` in `backend/main.py` and `backend/.env.example`) plus unit tests (`frontend/src/config/api.test.ts`, `backend/test_fixes.py`).
+
+### Changed
+- **2026-11-29** — Replaced all hardcoded `http://localhost:8000` `fetch(...)` and auth-interceptor URLs across `AuthContext.tsx`, `AuthPage.tsx`, `ClusterListManager.tsx`, `AddOnDetailsDialog.tsx`, `PodDetailsDialog.tsx`, `ConnectorForm.tsx`, `ConnectorList.tsx`, `ClusterAddons.tsx`, `ClusterBasicDetails.tsx`, `ClusterEnvironment.tsx`, `InstanceTypeSelect.tsx`, and all route pages with centralized `apiUrl(...)` / `isBackendApiRequest(...)` calls so forwarded tunnels (`https://<tunnel>-3000...`), custom backend hosts (`REACT_APP_API_URL`), and localhost dev work seamlessly.
+
 ## [v1.1.0] - 2026-11-28
 
 ### Added

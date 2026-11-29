@@ -1064,6 +1064,76 @@ class RegressionFixesTest(unittest.TestCase):
                 smtp_client.login.assert_called_once_with("mailer@example.com", "app-password")
                 smtp_client.send_message.assert_called_once()
 
+    def test_cors_settings_support_env_origins_frontend_url_and_regex(self):
+        import os
+        from fastapi import FastAPI
+        from fastapi.middleware.cors import CORSMiddleware
+        from fastapi.testclient import TestClient
+
+        with patch.dict(
+            os.environ,
+            {
+                "CORS_ALLOWED_ORIGINS": "",
+                "FRONTEND_URL": "",
+                "CORS_ALLOW_ORIGIN_REGEX": "",
+            },
+            clear=False,
+        ):
+            # Remove empty overrides to verify default values
+            for k in ("CORS_ALLOWED_ORIGINS", "FRONTEND_URL", "CORS_ALLOW_ORIGIN_REGEX"):
+                os.environ.pop(k, None)
+            default_cfg = backend_main.get_cors_settings()
+            self.assertEqual(default_cfg["allow_origins"], ["http://localhost:3000", "http://127.0.0.1:3000"])
+            self.assertIsNone(default_cfg["allow_origin_regex"])
+
+        with patch.dict(
+            os.environ,
+            {
+                "CORS_ALLOWED_ORIGINS": "https://vjlqwwj3-3000.inc1.devtunnels.ms/, http://localhost:3000",
+                "FRONTEND_URL": "https://app.tesserak.io/",
+                "CORS_ALLOW_ORIGIN_REGEX": r"^https://.*\.devtunnels\.ms$",
+            },
+            clear=False,
+        ):
+            custom_cfg = backend_main.get_cors_settings()
+            self.assertEqual(
+                custom_cfg["allow_origins"],
+                [
+                    "https://vjlqwwj3-3000.inc1.devtunnels.ms",
+                    "http://localhost:3000",
+                    "https://app.tesserak.io",
+                ],
+            )
+            self.assertEqual(custom_cfg["allow_origin_regex"], r"^https://.*\.devtunnels\.ms$")
+
+            cors_app = FastAPI()
+            cors_app.add_middleware(
+                CORSMiddleware,
+                allow_origins=custom_cfg["allow_origins"],
+                allow_origin_regex=custom_cfg["allow_origin_regex"],
+                allow_credentials=True,
+                allow_methods=["*"],
+                allow_headers=["*"],
+            )
+
+            @cors_app.post("/api/auth/email/register")
+            async def dummy_reg():
+                return {"ok": True}
+
+            cors_client = TestClient(cors_app)
+            preflight = cors_client.options(
+                "/api/auth/email/register",
+                headers={
+                    "Origin": "https://vjlqwwj3-3000.inc1.devtunnels.ms",
+                    "Access-Control-Request-Method": "POST",
+                },
+            )
+            self.assertEqual(preflight.status_code, 200)
+            self.assertEqual(
+                preflight.headers.get("access-control-allow-origin"),
+                "https://vjlqwwj3-3000.inc1.devtunnels.ms",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

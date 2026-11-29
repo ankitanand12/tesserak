@@ -114,6 +114,11 @@ Key backend variables (`backend/.env`):
 - `TESSERAK_CATALOG_AWS_ACCESS_KEY_ID`, `TESSERAK_CATALOG_AWS_SECRET_ACCESS_KEY`, `TESSERAK_CATALOG_AWS_REGION`: Optional read-only IAM credentials used for global AWS catalog endpoints (`eks-versions`, `addon-versions`, `eks-ami`, `eks-instance-types`).
 - `AUTH0_DOMAIN`, `AUTH0_AUDIENCE`: Optional Auth0 API verification settings.
 - `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, `SMTP_USE_TLS`: Optional SMTP settings for sending 6-digit email signup OTP codes (when `SMTP_HOST` is unset locally, the UI displays a preview OTP code for development).
+- `CORS_ALLOWED_ORIGINS`, `FRONTEND_URL`, `CORS_ALLOW_ORIGIN_REGEX`: Optional CORS settings when accessing Tesserak from forwarded VS Code DevTunnels, custom frontend domains, or reverse proxies.
+
+Key frontend variables (`frontend/.env`):
+- `REACT_APP_API_URL`: Optional explicit backend base URL (defaults to `http://localhost:8000` on localhost and same-origin proxied paths `/api/...` when served over a remote tunnel/domain via `"proxy"` in `frontend/package.json`).
+- `REACT_APP_AUTH0_DOMAIN`, `REACT_APP_AUTH0_CLIENT_ID`, `REACT_APP_AUTH0_AUDIENCE`: Optional Auth0 SPA settings.
 
 ### 2. Start the Backend (`http://localhost:8000`)
 

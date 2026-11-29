@@ -26,6 +26,7 @@ import {
 } from '@mui/material';
 import CloseIcon from '@mui/icons-material/Close';
 import { useTesserakAuth } from '../../auth/AuthContext';
+import { apiUrl } from '../../config/api';
 import { ClusterConfig } from '../../pages/CreateCluster';
 import { InstanceTypeSelect } from './InstanceTypeSelect';
 import { NumericCountField } from './NumericCountField';
@@ -123,7 +124,7 @@ const ClusterEnvironment: React.FC<Props> = ({ config, onChange }) => {
       setLoadingVersions(true);
       try {
         const regionQuery = config.region ? `?region=${encodeURIComponent(config.region)}` : '';
-        const res = await fetch(`http://localhost:8000/api/aws/eks-versions${regionQuery}`, {
+        const res = await fetch(apiUrl(`/api/aws/eks-versions${regionQuery}`), {
           headers: { 'x-user-email': userEmail },
         });
         if (!res.ok) throw new Error('Failed to fetch AWS EKS Kubernetes versions');
@@ -164,7 +165,7 @@ const ClusterEnvironment: React.FC<Props> = ({ config, onChange }) => {
       setLoadingZones(true);
       try {
         const res = await fetch(
-          `http://localhost:8000/api/aws/zones/${config.accountId}/${config.region}`,
+          apiUrl(`/api/aws/zones/${config.accountId}/${config.region}`),
           { headers: { 'x-user-email': userEmail } }
         );
         if (!res.ok) throw new Error('Failed to fetch availability zones');
@@ -199,7 +200,7 @@ const ClusterEnvironment: React.FC<Props> = ({ config, onChange }) => {
       setLoadingSubnets(true);
       try {
         const res = await fetch(
-          `http://localhost:8000/api/aws/subnets/${config.accountId}/${config.region}/${config.vpc.id}`,
+          apiUrl(`/api/aws/subnets/${config.accountId}/${config.region}/${config.vpc.id}`),
           { headers: { 'x-user-email': userEmail } }
         );
         if (!res.ok) return;
@@ -232,7 +233,7 @@ const ClusterEnvironment: React.FC<Props> = ({ config, onChange }) => {
           kubernetes_version: k8sVerVal,
         });
         const response = await fetch(
-          `http://localhost:8000/api/aws/eks-ami/${config.accountId}/${config.region}?${params.toString()}`,
+          apiUrl(`/api/aws/eks-ami/${config.accountId}/${config.region}?${params.toString()}`),
           {
             headers: {
               'x-user-email': userEmail,

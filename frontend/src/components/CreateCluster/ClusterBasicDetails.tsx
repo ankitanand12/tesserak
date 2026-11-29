@@ -15,6 +15,7 @@ import {
 import SearchIcon from '@mui/icons-material/Search';
 import { useTesserakAuth } from '../../auth/AuthContext';
 import { ClusterConfig } from '../../pages/CreateCluster';
+import { apiUrl } from '../../config/api';
 import { getRegionFullName } from '../../utils/regionMapping';
 
 interface Props {
@@ -48,7 +49,7 @@ const ClusterBasicDetails: React.FC<Props> = ({ config, onChange }) => {
   useEffect(() => {
     const fetchAccounts = async () => {
       try {
-        const response = await fetch('http://localhost:8000/api/connections/status', {
+        const response = await fetch(apiUrl('/api/connections/status'), {
           headers: {
             'x-user-email': userEmail,
             Accept: 'application/json',
@@ -84,7 +85,7 @@ const ClusterBasicDetails: React.FC<Props> = ({ config, onChange }) => {
     const fetchRegions = async () => {
       setLoading(true);
       try {
-        const response = await fetch(`http://localhost:8000/api/aws/regions/${config.accountId}`, {
+        const response = await fetch(apiUrl(`/api/aws/regions/${config.accountId}`), {
           headers: {
             'x-user-email': userEmail,
             Accept: 'application/json',
@@ -114,7 +115,7 @@ const ClusterBasicDetails: React.FC<Props> = ({ config, onChange }) => {
       setLoading(true);
       try {
         const response = await fetch(
-          `http://localhost:8000/api/aws/vpcs/${config.accountId}/${config.region}`,
+          apiUrl(`/api/aws/vpcs/${config.accountId}/${config.region}`),
           {
             headers: {
               'x-user-email': userEmail,

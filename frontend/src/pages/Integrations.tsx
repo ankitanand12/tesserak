@@ -42,6 +42,7 @@ import ConnectorForm from '../components/Connectors/ConnectorForm';
 import ConnectorList, { Connector } from '../components/Connectors/ConnectorList';
 import { Perspective3DCard } from '../components/Perspective3DCard';
 import { IntegrationCategory, IntegrationItem, IntegrationProvider } from '../types/platform';
+import { apiUrl } from '../config/api';
 import { fetchWithSwr, invalidateSwrCache, readSwrCache } from '../utils/swrCache';
 
 const extractErrorMessage = (detail: any, fallback: string): string => {
@@ -172,10 +173,10 @@ export const Integrations: React.FC = () => {
           'integrations',
           async () => {
             const [intRes, connRes] = await Promise.all([
-              fetch('http://localhost:8000/api/integrations', {
+              fetch(apiUrl('/api/integrations'), {
                 headers: { 'x-user-email': userEmail },
               }),
-              fetch('http://localhost:8000/api/connections', {
+              fetch(apiUrl('/api/connections'), {
                 headers: { 'x-user-email': userEmail },
               }),
             ]);
@@ -233,7 +234,7 @@ export const Integrations: React.FC = () => {
     setSubmitting(true);
 
     try {
-      const res = await fetch('http://localhost:8000/api/integrations', {
+      const res = await fetch(apiUrl('/api/integrations'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -273,7 +274,7 @@ export const Integrations: React.FC = () => {
     setError('');
     setNotice('');
     if (item.managedBy === 'connector') {
-      const res = await fetch('http://localhost:8000/api/connections/status', {
+      const res = await fetch(apiUrl('/api/connections/status'), {
         headers: { 'x-user-email': userEmail },
       });
       if (res.ok) {
@@ -285,7 +286,7 @@ export const Integrations: React.FC = () => {
 
     setTestingId(item.id);
     try {
-      const res = await fetch(`http://localhost:8000/api/integrations/${item.id}/test`, {
+      const res = await fetch(apiUrl(`/api/integrations/${item.id}/test`), {
         method: 'POST',
         headers: { 'x-user-email': userEmail },
       });
@@ -314,7 +315,7 @@ export const Integrations: React.FC = () => {
         setDeleteTarget(null);
         return;
       }
-      const res = await fetch(`http://localhost:8000/api/integrations/${deleteTarget.id}`, {
+      const res = await fetch(apiUrl(`/api/integrations/${deleteTarget.id}`), {
         method: 'DELETE',
         headers: { 'x-user-email': userEmail },
       });
@@ -341,7 +342,7 @@ export const Integrations: React.FC = () => {
     accountName: string;
   }) => {
     setError('');
-    const response = await fetch('http://localhost:8000/api/connections', {
+    const response = await fetch(apiUrl('/api/connections'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -362,7 +363,7 @@ export const Integrations: React.FC = () => {
   };
 
   const handleDeleteAwsConnector = async (id: string) => {
-    const res = await fetch(`http://localhost:8000/api/connections/${id}`, {
+    const res = await fetch(apiUrl(`/api/connections/${id}`), {
       method: 'DELETE',
       headers: { 'x-user-email': userEmail },
     });
