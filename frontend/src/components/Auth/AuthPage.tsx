@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Alert,
   Box,
@@ -35,6 +35,7 @@ import {
   Visibility,
   VisibilityOff,
 } from '@mui/icons-material';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { TesserakLogo } from '../TesserakLogo';
 import { Hypercube3D } from '../Hypercube3D';
 import { Perspective3DCard } from '../Perspective3DCard';
@@ -114,7 +115,12 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
     simulateAuth0Sso,
   } = useTesserakAuth();
 
-  const [tab, setTab] = useState(0);
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  const [tab, setTab] = useState(() =>
+    location.pathname === '/register' || location.pathname === '/signup' ? 1 : 0
+  );
   const [accountType, setAccountType] = useState<AccountType>('individual');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -144,6 +150,28 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
     setError('');
     setNotice('');
   };
+
+  useEffect(() => {
+    if (location.pathname === '/register' || location.pathname === '/signup') {
+      setTab((prev) => {
+        if (prev !== 1) {
+          resetAuthForm();
+        }
+        return 1;
+      });
+    } else if (location.pathname === '/login') {
+      setTab((prev) => {
+        if (prev !== 0) {
+          resetAuthForm();
+        }
+        return 0;
+      });
+    }
+  }, [location.pathname]);
+
+  useEffect(() => {
+    document.title = tab === 1 ? 'Create Account | Tesserak' : 'Sign In | Tesserak';
+  }, [tab]);
 
   const completeLocalLogin = (
     userEmail: string,
@@ -684,6 +712,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
                   if (v !== tab) {
                     setTab(v);
                     resetAuthForm();
+                    navigate(v === 1 ? '/register' : '/login');
                   }
                 }}
                 variant="fullWidth"

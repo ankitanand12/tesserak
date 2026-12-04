@@ -16,8 +16,10 @@ jest.mock('@auth0/auth0-react', () => ({
   }),
 }));
 
+const mockRouteListeners = new Set<() => void>();
+let mockPathname = '/overview';
+let mockSearch = '';
 const mockNavigate = jest.fn();
-let mockPathname = '/';
 
 jest.mock(
   'react-router-dom',
@@ -25,13 +27,40 @@ jest.mock(
     BrowserRouter: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
     Routes: ({ children }: { children: any }) => {
       const mockReact = require('react');
+      const [, forceUpdate] = mockReact.useState(0);
+      mockReact.useLayoutEffect(() => {
+        const listener = () => forceUpdate((n: number) => n + 1);
+        mockRouteListeners.add(listener);
+        return () => {
+          mockRouteListeners.delete(listener);
+        };
+      }, []);
       const childArray = mockReact.Children.toArray(children) as any[];
-      const match = childArray.find((c) => c?.props?.path === mockPathname);
+      const exactMatch = childArray.find((c) => c?.props?.path === mockPathname);
+      const wildcardMatch = childArray.find((c) => c?.props?.path === '*');
+      const match = exactMatch || wildcardMatch;
       return mockReact.createElement(mockReact.Fragment, null, match ? match.props.element : null);
     },
     Route: () => null,
-    useNavigate: () => mockNavigate,
-    useLocation: () => ({ pathname: mockPathname, search: '' }),
+    useNavigate: () => (to: string) => {
+      mockNavigate(to);
+      const [nextPath, nextQuery = ''] = String(to).split('?');
+      mockPathname = nextPath || '/';
+      mockSearch = nextQuery ? `?${nextQuery}` : '';
+      mockRouteListeners.forEach((fn) => fn());
+    },
+    useLocation: () => {
+      const mockReact = require('react');
+      const [, forceUpdate] = mockReact.useState(0);
+      mockReact.useLayoutEffect(() => {
+        const listener = () => forceUpdate((n: number) => n + 1);
+        mockRouteListeners.add(listener);
+        return () => {
+          mockRouteListeners.delete(listener);
+        };
+      }, []);
+      return { pathname: mockPathname, search: mockSearch };
+    },
   }),
   { virtual: true }
 );
@@ -124,6 +153,9 @@ describe('Overview vs Clusters route separation and visibility', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    sessionStorage.clear();
+    mockPathname = '/overview';
+    mockSearch = '';
     localStorage.setItem('currentUser', 'ops@tesserak.dev');
     localStorage.setItem('authProvider', 'local');
 
@@ -163,10 +195,13 @@ describe('Overview vs Clusters route separation and visibility', () => {
     localStorage.clear();
   });
 
-  test('route "/" renders Platform Overview with Alerts and Recent Deployments', async () => {
+  test('route "/" redirects authenticated users to "/overview" and renders Platform Overview', async () => {
     mockPathname = '/';
     render(<App />);
 
+    await waitFor(() => {
+      expect(mockPathname).toBe('/overview');
+    });
     expect(await screen.findByRole('heading', { name: /Platform Overview/i })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: /Alerts & Attention/i })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: /Recent Deployments/i })).toBeInTheDocument();
@@ -216,7 +251,7 @@ describe('Overview vs Clusters route separation and visibility', () => {
   });
 
   test('collapsed sidebar keeps clickable service icons and expanded drawer / header links navigate cleanly', async () => {
-    mockPathname = '/';
+    mockPathname = '/overview';
     render(<App />);
 
     expect(await screen.findByRole('heading', { name: /Platform Overview/i })).toBeInTheDocument();
@@ -230,7 +265,7 @@ describe('Overview vs Clusters route separation and visibility', () => {
     expect(mockNavigate).toHaveBeenCalledWith('/pipelines');
 
     fireEvent.click(screen.getByRole('button', { name: 'Tesserak Home' }));
-    expect(mockNavigate).toHaveBeenCalledWith('/');
+    expect(mockNavigate).toHaveBeenCalledWith('/overview');
 
     // Collapse via 3-bar toggle: service labels hide, but all icons remain clickable without opening sidebar
     mockNavigate.mockClear();
@@ -247,7 +282,7 @@ describe('Overview vs Clusters route separation and visibility', () => {
     expect(mockNavigate).toHaveBeenCalledWith('/guardrails');
 
     fireEvent.click(screen.getByRole('button', { name: 'Go to Overview' }));
-    expect(mockNavigate).toHaveBeenCalledWith('/');
+    expect(mockNavigate).toHaveBeenCalledWith('/overview');
 
     // Re-expand via 3-bar toggle: service labels return
     fireEvent.click(screen.getByRole('button', { name: /Toggle navigation drawer/i }));

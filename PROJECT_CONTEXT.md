@@ -67,10 +67,11 @@ This document captures the current architecture, design decisions, database sche
 ## 4. Frontend Architecture & Key Components
 
 ### Routing & Layout Shell (`frontend/src/App.tsx`)
-- Uses `BrowserRouter` (`ROUTE_TITLES` sets per-route `document.title`) inside `TesserakAuthProvider`.
+- Uses `BrowserRouter` (`ROUTE_TITLES` sets per-route `document.title`) wrapping `TesserakAuthProvider` and `AppShell`.
+- Unauthenticated visitors have dedicated routes `/login` (`Sign In`) and `/register` (`Create Account`, alias `/signup`); visiting `/` or any protected route while signed out redirects cleanly to `/login` (preserving deep links in `sessionStorage` under `tesserakReturnTo`).
 - Primary palette (`obsidianBlueTheme`): Obsidian Black (`#09090b`), Crisp White / Slate (`#ffffff` / `#f8fafc`), Electric Blue (`#2563eb`).
 - Sidebar drawer (`drawerWidth = 248`, collapsed `miniDrawerWidth = 68`) collapses into a persistent clickable icon rail with tooltips and links to:
-  - `/` (`Dashboard`)
+  - `/overview` (`Dashboard`, aliases `/` & `/dashboard` redirect to `/overview`)
   - `/clusters` (`Clusters`) & `/clusters/:clusterName` (`ClusterDetails`) & `/create-cluster` (`CreateCluster`)
   - `/resources` (`CloudResources`, alias `/infrastructure`)
   - `/pipelines` (`Pipelines`)

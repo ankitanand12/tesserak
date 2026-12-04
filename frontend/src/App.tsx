@@ -42,7 +42,12 @@ import {
   useLocation,
   useNavigate,
 } from 'react-router-dom';
-import { TesserakAuthProvider, useTesserakAuth } from './auth/AuthContext';
+import {
+  POST_LOGIN_REDIRECT_KEY,
+  TesserakAuthProvider,
+  consumePostLoginRedirect,
+  useTesserakAuth,
+} from './auth/AuthContext';
 import { AuthPage } from './components/Auth/AuthPage';
 import { TesserakLogo } from './components/TesserakLogo';
 import Dashboard from './pages/Dashboard';
@@ -136,7 +141,11 @@ const obsidianBlueTheme = createTheme({
 });
 
 const ROUTE_TITLES: Record<string, string> = {
-  '/': 'Overview | Tesserak',
+  '/login': 'Sign In | Tesserak',
+  '/register': 'Create Account | Tesserak',
+  '/signup': 'Create Account | Tesserak',
+  '/overview': 'Overview | Tesserak',
+  '/dashboard': 'Overview | Tesserak',
   '/clusters': 'Clusters (EKS) | Tesserak',
   '/create-cluster': 'Launch EKS Cluster | Tesserak',
   '/resources': 'Cloud Resources | Tesserak',
@@ -151,7 +160,7 @@ const ROUTE_TITLES: Record<string, string> = {
 };
 
 const navItems = [
-  { label: 'Overview', path: '/', icon: <DashboardIcon /> },
+  { label: 'Overview', path: '/overview', icon: <DashboardIcon /> },
   { label: 'Clusters (EKS)', path: '/clusters', icon: <StorageIcon /> },
   { label: 'Cloud Resources', path: '/resources', icon: <CloudQueueIcon /> },
   { label: 'CI/CD Pipelines', path: '/pipelines', icon: <PipelineIcon /> },
@@ -220,7 +229,7 @@ const Layout: React.FC<LayoutProps> = ({
         <Box
           component="button"
           type="button"
-          onClick={() => handleNav('/')}
+          onClick={() => handleNav('/overview')}
           aria-label="Go to Overview"
           sx={{
             display: 'flex',
@@ -261,6 +270,8 @@ const Layout: React.FC<LayoutProps> = ({
         {navItems.map((item) => {
           const isActive =
             location.pathname === item.path ||
+            (item.path === '/overview' &&
+              (location.pathname === '/' || location.pathname === '/dashboard')) ||
             (item.path === '/clusters' &&
               (location.pathname === '/create-cluster' || location.pathname.startsWith('/clusters/'))) ||
             (item.path === '/resources' && location.pathname === '/infrastructure') ||
@@ -403,7 +414,7 @@ const Layout: React.FC<LayoutProps> = ({
               <MenuIcon />
             </IconButton>
             <IconButton
-              onClick={() => handleNav('/')}
+              onClick={() => handleNav('/overview')}
               aria-label="Tesserak Home"
               sx={{ p: 0.25, borderRadius: 1.5 }}
             >
@@ -414,7 +425,7 @@ const Layout: React.FC<LayoutProps> = ({
                 variant="h6"
                 component="button"
                 type="button"
-                onClick={() => handleNav('/')}
+                onClick={() => handleNav('/overview')}
                 sx={{
                   display: 'block',
                   background: 'none',
@@ -516,6 +527,7 @@ const Layout: React.FC<LayoutProps> = ({
               <MenuItem
                 onClick={() => {
                   setAnchorEl(null);
+                  navigate('/login', { replace: true });
                   onLogout();
                 }}
               >
@@ -590,6 +602,48 @@ const Layout: React.FC<LayoutProps> = ({
   );
 };
 
+const RouteRedirect: React.FC<{ to: string; preserveReturnTo?: boolean }> = ({
+  to,
+  preserveReturnTo = false,
+}) => {
+  const navigate = useNavigate();
+  const location = useLocation();
+
+  useEffect(() => {
+    if (
+      preserveReturnTo &&
+      location.pathname &&
+      location.pathname !== '/' &&
+      location.pathname !== '/login' &&
+      location.pathname !== '/register' &&
+      location.pathname !== '/signup'
+    ) {
+      try {
+        sessionStorage.setItem(
+          POST_LOGIN_REDIRECT_KEY,
+          `${location.pathname}${location.search || ''}`
+        );
+      } catch {
+        // Ignore sessionStorage access errors
+      }
+    }
+    navigate(to, { replace: true });
+  }, [location.pathname, location.search, navigate, preserveReturnTo, to]);
+
+  return null;
+};
+
+const PostLoginRedirect: React.FC = () => {
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    const target = consumePostLoginRedirect();
+    navigate(target, { replace: true });
+  }, [navigate]);
+
+  return null;
+};
+
 const AppShell: React.FC = () => {
   const { isAuthenticated, isLoading, userEmail, sessionUser, logout } =
     useTesserakAuth();
@@ -623,7 +677,18 @@ const AppShell: React.FC = () => {
     return (
       <ThemeProvider theme={obsidianBlueTheme}>
         <CssBaseline />
-        <AuthPage onSuccessToast={(message) => setAuthToast(message)} />
+        <Routes>
+          <Route
+            path="/login"
+            element={<AuthPage onSuccessToast={(message) => setAuthToast(message)} />}
+          />
+          <Route
+            path="/register"
+            element={<AuthPage onSuccessToast={(message) => setAuthToast(message)} />}
+          />
+          <Route path="/signup" element={<RouteRedirect to="/register" />} />
+          <Route path="*" element={<RouteRedirect to="/login" preserveReturnTo />} />
+        </Routes>
       </ThemeProvider>
     );
   }
@@ -640,51 +705,57 @@ const AppShell: React.FC = () => {
       : 'Local Workspace Session';
 
   return (
-    <Router>
-      <ThemeProvider theme={obsidianBlueTheme}>
-        <CssBaseline />
-        <Layout onLogout={logout} currentUser={userEmail} authProviderLabel={providerBadge}>
-          <Routes>
-            <Route path="/" element={<Dashboard />} />
-            <Route path="/clusters" element={<Clusters />} />
-            <Route path="/clusters/:clusterName" element={<ClusterDetails />} />
-            <Route path="/create-cluster" element={<CreateCluster />} />
-            <Route path="/resources" element={<CloudResources />} />
-            <Route path="/infrastructure" element={<CloudResources />} />
-            <Route path="/pipelines" element={<Pipelines />} />
-            <Route path="/guardrails" element={<Guardrails />} />
-            <Route path="/security" element={<Guardrails />} />
-            <Route path="/integrations" element={<Integrations />} />
-            <Route path="/connectors" element={<Integrations />} />
-            <Route path="/settings" element={<Settings />} />
-            <Route path="/profile" element={<Profile email={userEmail} />} />
-          </Routes>
-        </Layout>
-        <Snackbar
-          open={Boolean(authToast)}
-          autoHideDuration={6500}
+    <ThemeProvider theme={obsidianBlueTheme}>
+      <CssBaseline />
+      <Layout onLogout={logout} currentUser={userEmail} authProviderLabel={providerBadge}>
+        <Routes>
+          <Route path="/overview" element={<Dashboard />} />
+          <Route path="/dashboard" element={<RouteRedirect to="/overview" />} />
+          <Route path="/" element={<PostLoginRedirect />} />
+          <Route path="/login" element={<PostLoginRedirect />} />
+          <Route path="/register" element={<PostLoginRedirect />} />
+          <Route path="/signup" element={<PostLoginRedirect />} />
+          <Route path="/clusters" element={<Clusters />} />
+          <Route path="/clusters/:clusterName" element={<ClusterDetails />} />
+          <Route path="/create-cluster" element={<CreateCluster />} />
+          <Route path="/resources" element={<CloudResources />} />
+          <Route path="/infrastructure" element={<CloudResources />} />
+          <Route path="/pipelines" element={<Pipelines />} />
+          <Route path="/guardrails" element={<Guardrails />} />
+          <Route path="/security" element={<Guardrails />} />
+          <Route path="/integrations" element={<Integrations />} />
+          <Route path="/connectors" element={<Integrations />} />
+          <Route path="/settings" element={<Settings />} />
+          <Route path="/profile" element={<Profile email={userEmail} />} />
+          <Route path="*" element={<RouteRedirect to="/overview" />} />
+        </Routes>
+      </Layout>
+      <Snackbar
+        open={Boolean(authToast)}
+        autoHideDuration={6500}
+        onClose={() => setAuthToast(null)}
+        anchorOrigin={{ vertical: 'top', horizontal: 'center' }}
+      >
+        <Alert
+          severity="success"
+          variant="filled"
           onClose={() => setAuthToast(null)}
-          anchorOrigin={{ vertical: 'top', horizontal: 'center' }}
+          sx={{ width: '100%', fontWeight: 600 }}
         >
-          <Alert
-            severity="success"
-            variant="filled"
-            onClose={() => setAuthToast(null)}
-            sx={{ width: '100%', fontWeight: 600 }}
-          >
-            {authToast}
-          </Alert>
-        </Snackbar>
-      </ThemeProvider>
-    </Router>
+          {authToast}
+        </Alert>
+      </Snackbar>
+    </ThemeProvider>
   );
 };
 
 function App() {
   return (
-    <TesserakAuthProvider>
-      <AppShell />
-    </TesserakAuthProvider>
+    <Router>
+      <TesserakAuthProvider>
+        <AppShell />
+      </TesserakAuthProvider>
+    </Router>
   );
 }
 

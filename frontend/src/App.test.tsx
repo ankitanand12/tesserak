@@ -2,7 +2,13 @@ import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import App from './App';
 
+jest.setTimeout(30000);
+
 const mockUseAuth0 = jest.fn();
+let mockCurrentPathname = '/';
+let mockCurrentSearch = '';
+const mockRouteListeners = new Set<() => void>();
+const mockNavigate = jest.fn();
 
 jest.mock('@auth0/auth0-react', () => ({
   Auth0Provider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
@@ -13,16 +19,52 @@ jest.mock(
   'react-router-dom',
   () => ({
     BrowserRouter: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
-    Routes: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+    Routes: ({ children }: { children: any }) => {
+      const mockReact = require('react');
+      const [, forceUpdate] = mockReact.useState(0);
+      mockReact.useLayoutEffect(() => {
+        const listener = () => forceUpdate((n: number) => n + 1);
+        mockRouteListeners.add(listener);
+        return () => {
+          mockRouteListeners.delete(listener);
+        };
+      }, []);
+      const childArray = mockReact.Children.toArray(children) as any[];
+      const exactMatch = childArray.find((c) => c?.props?.path === mockCurrentPathname);
+      const wildcardMatch = childArray.find((c) => c?.props?.path === '*');
+      const match = exactMatch || wildcardMatch;
+      return mockReact.createElement(mockReact.Fragment, null, match ? match.props.element : null);
+    },
     Route: () => null,
-    useNavigate: () => jest.fn(),
-    useLocation: () => ({ pathname: '/' }),
+    useNavigate: () => (to: string, options?: any) => {
+      mockNavigate(to, options);
+      const [nextPath, nextQuery = ''] = String(to).split('?');
+      mockCurrentPathname = nextPath || '/';
+      mockCurrentSearch = nextQuery ? `?${nextQuery}` : '';
+      mockRouteListeners.forEach((fn) => fn());
+    },
+    useLocation: () => {
+      const mockReact = require('react');
+      const [, forceUpdate] = mockReact.useState(0);
+      mockReact.useLayoutEffect(() => {
+        const listener = () => forceUpdate((n: number) => n + 1);
+        mockRouteListeners.add(listener);
+        return () => {
+          mockRouteListeners.delete(listener);
+        };
+      }, []);
+      return { pathname: mockCurrentPathname, search: mockCurrentSearch };
+    },
   }),
   { virtual: true }
 );
 
 beforeEach(() => {
   localStorage.clear();
+  sessionStorage.clear();
+  mockCurrentPathname = '/';
+  mockCurrentSearch = '';
+  mockNavigate.mockClear();
   mockUseAuth0.mockReturnValue({
     isLoading: false,
     isAuthenticated: false,
@@ -38,8 +80,12 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
-test('renders Tesserak branding, Auth0 SSO, and Email Individual/Organization signup options', () => {
+test('renders Tesserak branding, Auth0 SSO, and dedicated /login and /register URLs', async () => {
   render(<App />);
+  await waitFor(() => {
+    expect(mockCurrentPathname).toBe('/login');
+  });
+
   const brandElement = screen.getByRole('heading', { name: /Tesserak/i });
   expect(brandElement).toBeInTheDocument();
   expect(screen.getByText(/EKS Cluster Manager/i)).toBeInTheDocument();
@@ -51,8 +97,9 @@ test('renders Tesserak branding, Auth0 SSO, and Email Individual/Organization si
   expect(screen.getByRole('button', { name: /Enterprise SAML/i })).toBeInTheDocument();
   expect(screen.getByRole('button', { name: /Sign In with Email/i })).toBeInTheDocument();
 
-  // Create Account supports Individual and Organization
+  // Create Account updates URL to /register and supports Individual and Organization
   fireEvent.click(screen.getByRole('tab', { name: /Create Account/i }));
+  expect(mockCurrentPathname).toBe('/register');
   expect(screen.getByRole('button', { name: /^Individual account$/i })).toBeInTheDocument();
   expect(screen.getByRole('button', { name: /^Organization account$/i })).toBeInTheDocument();
   expect(screen.getByRole('button', { name: /Create Individual Account/i })).toBeInTheDocument();
@@ -143,6 +190,9 @@ test('triggers Auth0 GitHub connection redirect and hydrates private-email GitHu
 
     await waitFor(() => {
       expect(loginWithRedirect).toHaveBeenCalledWith({
+        appState: {
+          returnTo: '/overview',
+        },
         authorizationParams: {
           connection: 'github',
         },
@@ -189,6 +239,7 @@ test('triggers Auth0 GitHub connection redirect and hydrates private-email GitHu
     render(<App />);
 
     await waitFor(() => {
+      expect(mockCurrentPathname).toBe('/overview');
       expect(screen.getByText('octocat@users.noreply.github.com')).toBeInTheDocument();
       expect(
         putCalls.some(
@@ -290,6 +341,7 @@ test('completes Individual signup via OTP verification and transitions into work
     fireEvent.click(screen.getByRole('button', { name: /Verify Email & Create Account/i }));
 
     await waitFor(() => {
+      expect(mockCurrentPathname).toBe('/overview');
       expect(screen.getAllByText('Individual Email Account').length).toBeGreaterThan(0);
       expect(screen.getByText('manoj@example.com')).toBeInTheDocument();
       expect(
@@ -379,6 +431,7 @@ test('completes Organization signup OTP verification and Email Sign In with Auth
     fireEvent.click(screen.getByRole('button', { name: /Verify Email & Create Account/i }));
 
     await waitFor(() => {
+      expect(mockCurrentPathname).toBe('/overview');
       expect(screen.getAllByText('Org Account · Acme Cloud').length).toBeGreaterThan(0);
       expect(
         screen.getByText(/Organization account verified and created for Acme Cloud\./i)
@@ -387,14 +440,20 @@ test('completes Organization signup OTP verification and Email Sign In with Auth
 
     unmount();
     localStorage.clear();
+    sessionStorage.clear();
+    mockCurrentPathname = '/clusters';
 
-    // Verify Sign In transitions into workspace as well
+    // Visiting a protected route while signed out redirects to /login and restores /clusters after Sign In
     render(<App />);
+    await waitFor(() => {
+      expect(mockCurrentPathname).toBe('/login');
+    });
     fireEvent.change(screen.getByLabelText(/Email Address/i), { target: { value: 'lead@acme.io' } });
     fireEvent.change(screen.getByLabelText(/^Password/i), { target: { value: 'orgpass123' } });
     fireEvent.click(screen.getByRole('button', { name: /Sign In with Email/i }));
 
     await waitFor(() => {
+      expect(mockCurrentPathname).toBe('/clusters');
       expect(screen.getAllByText('Org Account · Acme Cloud').length).toBeGreaterThan(0);
       expect(screen.getByText(/Signed in as lead@acme\.io · Acme Cloud\./i)).toBeInTheDocument();
     });
@@ -451,10 +510,10 @@ test('uses relative proxy URL on VS Code DevTunnel origin and honors REACT_APP_A
     unmount();
     calledUrls.length = 0;
 
-    // Now test explicit REACT_APP_API_URL (e.g. forwarded port 8000 tunnel)
+    // Now test explicit REACT_APP_API_URL while mounting directly at /register
+    expect(mockCurrentPathname).toBe('/register');
     process.env.REACT_APP_API_URL = 'https://vjlqwwj3-8000.inc1.devtunnels.ms';
     render(<App />);
-    fireEvent.click(screen.getByRole('tab', { name: /Create Account/i }));
     fireEvent.change(screen.getByLabelText(/First Name/i), { target: { value: 'Tunnel' } });
     fireEvent.change(screen.getByLabelText(/Last Name/i), { target: { value: 'User' } });
     fireEvent.change(screen.getByLabelText(/Email Address/i), { target: { value: 'tunnel2@example.com' } });

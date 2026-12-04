@@ -6,7 +6,7 @@ Living inventory of implemented features and capabilities in **Tesserak** (`/Use
 
 | Feature | Status | Key Entrypoints / Files | Last Updated |
 | :--- | :--- | :--- | :--- |
-| Platform Overview Dashboard | Active | `frontend/src/pages/Dashboard.tsx`, `backend/tesserak_router.py` (`GET /api/overview`) | 2026-11-26 |
+| Platform Overview Dashboard | Active | `frontend/src/pages/Dashboard.tsx` (`/overview`), `backend/tesserak_router.py` (`GET /api/overview`) | 2026-12-04 |
 | Authentication, SSO & Profile Management | Active | `backend/auth.py`, `backend/db.py` (`UserRecord`, `EmailVerificationRecord`), `backend/tesserak_router.py`, `frontend/src/auth/AuthContext.tsx`, `frontend/src/components/Auth/AuthPage.tsx`, `frontend/src/pages/Profile.tsx`, `frontend/src/pages/Settings.tsx` | 2026-12-04 |
 | Multi-Account AWS Connectors & Catalog Fallback | Active | `backend/connections.py`, `backend/main.py` | 2026-11-27 |
 | Amazon EKS Launch Wizard & Hybrid Catalog Cache | Active | `frontend/src/pages/CreateCluster.tsx`, `frontend/src/components/CreateCluster/*`, `backend/main.py`, `backend/db.py` (`AwsCatalogCacheRecord`) | 2026-11-27 |
@@ -16,7 +16,7 @@ Living inventory of implemented features and capabilities in **Tesserak** (`/Use
 | Policy Guardrails & Approval Workflows | Active | `frontend/src/pages/Guardrails.tsx`, `backend/resources_service.py`, `backend/tesserak_router.py` | 2026-11-26 |
 | Third-Party Integrations Hub | Active | `frontend/src/pages/Integrations.tsx`, `backend/integrations_service.py`, `backend/tesserak_router.py` | 2026-11-26 |
 | PostgreSQL Persistence & Encrypted Secrets | Active | `backend/db.py`, `backend/migrate_json_to_pg.py` | 2026-11-26 |
-| Clean URL Routing & Global Safety Confirmations | Active | `frontend/src/App.tsx`, `frontend/src/config/api.ts`, `frontend/src/components/ConfirmDeleteDialog.tsx`, `backend/main.py` (`get_cors_settings`) | 2026-11-29 |
+| Clean URL Routing & Global Safety Confirmations | Active | `frontend/src/App.tsx`, `frontend/src/auth/AuthContext.tsx`, `frontend/src/config/api.ts`, `frontend/src/components/ConfirmDeleteDialog.tsx`, `backend/main.py` (`get_cors_settings`) | 2026-12-04 |
 
 ---
 
@@ -26,11 +26,12 @@ Living inventory of implemented features and capabilities in **Tesserak** (`/Use
 - **Purpose**: Aggregates real-time AWS connector health, discovered cloud resources, policy compliance score, guardrail approval alerts, and recent CI/CD deployments in a single control-plane overview.
 - **Entrypoints & Implementation**:
   - `backend/tesserak_router.py`: `get_platform_overview` (`GET /api/overview`) builds integration, resource drift, compliance score, alert, and deployment summaries.
-  - `frontend/src/pages/Dashboard.tsx`: Renders KPI cards, compliance telemetry, alert banners, and recent deployment cards at route `/`.
+  - `frontend/src/pages/Dashboard.tsx`: Renders KPI cards, compliance telemetry, alert banners, and recent deployment cards at route `/overview` (with `/` and `/dashboard` redirecting to `/overview`).
 - **Configuration & Usage**:
   - Supports `?refresh=true` on `GET /api/overview` and `x-user-email` header scoping.
 - **Recent Updates**:
-  - **2026-11-26**: Validated route `/` rendering and metrics in `frontend/src/pages/OverviewAndClusters.test.tsx`.
+  - **2026-12-04**: Moved Platform Overview to dedicated route `/overview` so login (`/login`), registration (`/register`), and workspace landing (`/overview`) each have distinct browser URLs.
+  - **2026-11-26**: Validated Overview rendering and metrics in `frontend/src/pages/OverviewAndClusters.test.tsx`.
 
 ---
 
@@ -48,6 +49,7 @@ Living inventory of implemented features and capabilities in **Tesserak** (`/Use
   - Backend env vars (`backend/.env`): `AUTH0_DOMAIN`, `AUTH0_AUDIENCE`, `TESSERAK_SESSION_SECRET`, optional `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, `SMTP_USE_TLS` (when `SMTP_HOST` is unset, registration exposes a `dev-preview` 6-digit OTP code in UI).
   - Frontend env vars (`frontend/.env`): `REACT_APP_AUTH0_DOMAIN`, `REACT_APP_AUTH0_CLIENT_ID`, `REACT_APP_AUTH0_AUDIENCE`.
 - **Recent Updates**:
+  - **2026-12-04**: Added dedicated `/login` and `/register` (alias `/signup`) routes for `AuthPage.tsx` with tab-to-URL sync, deep-link preservation (`tesserakReturnTo`), Auth0 `appState.returnTo` / `onRedirectCallback` routing, and post-login redirect to `/overview`.
   - **2026-12-04**: Added `GitHub SSO` (`connection: 'github'`) alongside `Google SSO` and `Enterprise SAML` on `AuthPage.tsx`, plus `resolveAuth0Identity` in `AuthContext.tsx` to normalize GitHub `nickname`, avatar URLs, and private-email `@users.noreply.github.com` fallbacks.
   - **2026-11-28**: Added 6-digit OTP email verification (`POST /api/auth/email/verify-otp`, `/api/auth/email/resend-otp`), SMTP/dev-preview delivery, post-signup/sign-in success notifications in `App.tsx`, form reset on `Sign In` / `Create Account` tab switches, and fixed duplicate `loginWithLocal` clearing `localToken` in `Auth0SdkBridge`.
   - **2026-11-27**: Fixed Google/Auth0 SSO `avatarUrl` preservation and reactivity in `AuthContext.tsx`, `App.tsx`, and `Profile.tsx` when PostgreSQL profiles have an empty `avatarUrl`, with `referrerPolicy="no-referrer"` support.
@@ -201,6 +203,7 @@ Living inventory of implemented features and capabilities in **Tesserak** (`/Use
   - Keep MUI dependencies pinned to v5 (`@mui/material` `^5.16.14`, `@mui/lab` `^5.0.0-alpha.173`, installed with `--legacy-peer-deps`).
   - Optional env vars: `REACT_APP_API_URL` (`frontend/.env`), `CORS_ALLOWED_ORIGINS`, `FRONTEND_URL`, `CORS_ALLOW_ORIGIN_REGEX` (`backend/.env`).
 - **Recent Updates**:
+  - **2026-12-04**: Gave every screen its own explicit route (`/login`, `/register`, `/overview`, `/clusters`, `/resources`, `/pipelines`, `/guardrails`, `/integrations`, `/settings`, `/profile`) with automatic root/auth redirects and deep-link restoration.
   - **2026-12-03**: Added collapsible `68px` mini-icon rail in `App.tsx` (`renderDrawerContent`) with hover tooltips so collapsed sidebars still provide one-click icon navigation across every route, and made brand logos (`AppBar`/drawer) and header quick-links directly clickable.
   - **2026-11-29**: Eliminated all hardcoded `http://localhost:8000` frontend calls and hardcoded `http://localhost:3000` CORS origin checks in `backend/main.py` so VS Code DevTunnels, forwarded ports, and custom hosts work seamlessly.
 - **Recent Updates**:

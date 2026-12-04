@@ -1,8 +1,43 @@
 import React, { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Auth0Provider, useAuth0 } from '@auth0/auth0-react';
+import { useNavigate } from 'react-router-dom';
 import { clearSwrCache } from '../utils/swrCache';
 import { apiUrl, isBackendApiRequest } from '../config/api';
 import type { AccountType } from '../types/user';
+
+export const POST_LOGIN_REDIRECT_KEY = 'tesserakReturnTo';
+
+const isSafeWorkspaceRedirect = (path?: string | null): path is string =>
+  Boolean(
+    path &&
+      path.startsWith('/') &&
+      path !== '/' &&
+      !path.startsWith('/login') &&
+      !path.startsWith('/register') &&
+      !path.startsWith('/signup')
+  );
+
+export const peekPostLoginRedirect = (): string | null => {
+  try {
+    const saved = sessionStorage.getItem(POST_LOGIN_REDIRECT_KEY);
+    return isSafeWorkspaceRedirect(saved) ? saved : null;
+  } catch {
+    return null;
+  }
+};
+
+export const consumePostLoginRedirect = (): string => {
+  try {
+    const saved = sessionStorage.getItem(POST_LOGIN_REDIRECT_KEY);
+    sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
+    if (isSafeWorkspaceRedirect(saved)) {
+      return saved;
+    }
+  } catch {
+    // Ignore sessionStorage access errors
+  }
+  return '/overview';
+};
 
 export interface AuthSessionUser {
   email: string;
@@ -18,6 +53,7 @@ export interface Auth0LoginOptions {
   connection?: string;
   screen_hint?: 'signup' | 'login';
   login_hint?: string;
+  returnTo?: string;
 }
 
 export interface LocalLoginOptions {
@@ -400,7 +436,14 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
       setProfileTick((t) => t + 1);
     },
     loginWithAuth0: async (options?: Auth0LoginOptions) => {
+      const targetReturnTo =
+        (isSafeWorkspaceRedirect(options?.returnTo) ? options?.returnTo : null) ||
+        peekPostLoginRedirect() ||
+        '/overview';
       await loginWithRedirect({
+        appState: {
+          returnTo: targetReturnTo,
+        },
         authorizationParams: {
           ...(options?.connection ? { connection: options.connection } : {}),
           ...(options?.screen_hint ? { screen_hint: options.screen_hint } : {}),
@@ -423,6 +466,11 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
     logout: () => {
       const wasAuth0 = auth0Authed;
       clearSwrCache();
+      try {
+        sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
+      } catch {
+        // Ignore sessionStorage access errors
+      }
       localStorage.removeItem('currentUser');
       localStorage.removeItem('authProvider');
       localStorage.removeItem(SESSION_TOKEN_KEY);
@@ -518,6 +566,11 @@ const FallbackAuthBridge: React.FC<{ children: React.ReactNode }> = ({ children 
     },
     logout: () => {
       clearSwrCache();
+      try {
+        sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
+      } catch {
+        // Ignore sessionStorage access errors
+      }
       localStorage.removeItem('currentUser');
       localStorage.removeItem('authProvider');
       localStorage.removeItem(SESSION_TOKEN_KEY);
@@ -536,6 +589,7 @@ const FallbackAuthBridge: React.FC<{ children: React.ReactNode }> = ({ children 
 };
 
 export const TesserakAuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const navigate = useNavigate();
   const domain = (process.env.REACT_APP_AUTH0_DOMAIN || AUTH0_DOMAIN).trim();
   const clientId = (process.env.REACT_APP_AUTH0_CLIENT_ID || AUTH0_CLIENT_ID).trim();
   const audience = (process.env.REACT_APP_AUTH0_AUDIENCE || AUTH0_AUDIENCE).trim();
@@ -553,6 +607,19 @@ export const TesserakAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
           redirect_uri: window.location.origin,
           scope: 'openid profile email offline_access',
           ...(audience ? { audience } : {}),
+        }}
+        onRedirectCallback={(appState) => {
+          const fromAppState =
+            typeof appState?.returnTo === 'string' && isSafeWorkspaceRedirect(appState.returnTo)
+              ? appState.returnTo
+              : null;
+          const target = fromAppState || consumePostLoginRedirect();
+          try {
+            sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
+          } catch {
+            // Ignore sessionStorage access errors
+          }
+          navigate(target, { replace: true });
         }}
         useRefreshTokens={true}
         useRefreshTokensFallback={true}
