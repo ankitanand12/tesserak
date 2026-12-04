@@ -51,6 +51,45 @@ const isRealAuth0EnvConfigured =
 
 const SESSION_TOKEN_KEY = 'tesserakSessionToken';
 
+const resolveAuth0Identity = (auth0User: Record<string, any>) => {
+  const sub = String(auth0User.sub || '').trim();
+  const isGitHub = sub.toLowerCase().startsWith('github|');
+  const nickname = String(auth0User.nickname || '').trim();
+  const rawEmail = String(auth0User.email || '').trim().toLowerCase();
+  const fallbackHandle =
+    nickname.toLowerCase().replace(/[^a-z0-9._-]/g, '') ||
+    sub.toLowerCase().replace(/[^a-z0-9._-]/g, '.');
+  const email =
+    rawEmail ||
+    (isGitHub && fallbackHandle
+      ? `${fallbackHandle}@users.noreply.github.com`
+      : (sub || 'sso-user@tesserak.dev').toLowerCase());
+
+  const fullName = String(auth0User.name || '').trim();
+  const nameParts = fullName ? fullName.split(/\s+/) : [];
+  const firstName =
+    String(auth0User.given_name || '').trim() ||
+    nameParts[0] ||
+    nickname ||
+    'SSO';
+  const lastName =
+    String(auth0User.family_name || '').trim() ||
+    (nameParts.length > 1 ? nameParts.slice(1).join(' ') : '') ||
+    (isGitHub ? 'GitHub' : 'User');
+  const orgId = String(auth0User.org_id || '').trim();
+  const defaultOrganization = orgId || (isGitHub ? 'GitHub SSO' : 'Auth0 Enterprise SSO');
+  const picture = String(auth0User.picture || '').trim();
+
+  return {
+    email,
+    firstName,
+    lastName,
+    orgId,
+    defaultOrganization,
+    picture,
+  };
+};
+
 const TesserakAuthContext = createContext<TesserakAuthContextValue | null>(null);
 
 const readStoredUserProfile = (email: string | null): AuthSessionUser | null => {
@@ -186,11 +225,14 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
 
   useLayoutEffect(() => {
     if (auth0Authed && auth0User) {
-      const email = (auth0User.email || auth0User.sub || 'sso-user@tesserak.dev').toLowerCase();
-      const ssoPicture = (auth0User.picture || '').trim();
-      const firstName = auth0User.given_name || auth0User.name?.split(' ')[0] || 'SSO';
-      const lastName = auth0User.family_name || auth0User.name?.split(' ').slice(1).join(' ') || 'User';
-      const orgId = auth0User.org_id || '';
+      const {
+        email,
+        firstName,
+        lastName,
+        orgId,
+        defaultOrganization,
+        picture: ssoPicture,
+      } = resolveAuth0Identity(auth0User);
       const sig = `${email}|${ssoPicture}|${firstName}|${lastName}|${orgId}`;
       if (lastSyncedSigRef.current === sig) {
         return;
@@ -207,7 +249,7 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
         firstName,
         lastName,
         accountType: orgId ? 'organization' : users[email]?.accountType || 'individual',
-        organization: orgId || users[email]?.organization || 'Auth0 Enterprise SSO',
+        organization: orgId || users[email]?.organization || defaultOrganization,
         avatarUrl: users[email]?.avatarUrl || ssoPicture,
       };
       localStorage.setItem('users', JSON.stringify(users));
@@ -222,6 +264,7 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
     auth0Authed,
     auth0User?.email,
     auth0User?.sub,
+    auth0User?.nickname,
     auth0User?.picture,
     auth0User?.given_name,
     auth0User?.family_name,
@@ -231,7 +274,7 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
 
   const hasEmailSession = Boolean(localEmail && localToken);
   const effectiveEmail = auth0Authed
-    ? (auth0User?.email || auth0User?.sub || localEmail || '').toLowerCase() || null
+    ? (auth0User ? resolveAuth0Identity(auth0User).email : localEmail || '').toLowerCase() || null
     : hasEmailSession
     ? localEmail
     : null;
@@ -277,7 +320,8 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
         const dbProfile = await res.json();
         const users = JSON.parse(localStorage.getItem('users') || '{}');
         const existing = users[effectiveEmail] || {};
-        const ssoPicture = (auth0User.picture || '').trim();
+        const identity = resolveAuth0Identity(auth0User);
+        const ssoPicture = identity.picture;
         const resolvedAvatar =
           (dbProfile?.avatarUrl || '').trim() ||
           ssoPicture ||
@@ -291,7 +335,7 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
           };
           localStorage.setItem('users', JSON.stringify(users));
           setProfileTick((t) => t + 1);
-          // Backfill DB if Auth0/Google provided a picture but PostgreSQL had none yet
+          // Backfill DB if Auth0/Google/GitHub provided a picture but PostgreSQL had none yet
           if (!(dbProfile.avatarUrl || '').trim() && ssoPicture) {
             await fetch(apiUrl('/api/profile'), {
               method: 'PUT',
@@ -311,10 +355,10 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
             'x-user-email': effectiveEmail,
           },
           body: JSON.stringify({
-            firstName: auth0User.given_name || auth0User.name?.split(' ')[0] || 'SSO',
-            lastName: auth0User.family_name || auth0User.name?.split(' ').slice(1).join(' ') || 'User',
-            accountType: auth0User.org_id ? 'organization' : 'individual',
-            organization: auth0User.org_id || 'Auth0 Enterprise SSO',
+            firstName: identity.firstName,
+            lastName: identity.lastName,
+            accountType: identity.orgId ? 'organization' : 'individual',
+            organization: identity.defaultOrganization,
             authProvider: 'auth0',
             avatarUrl: resolvedAvatar,
           }),

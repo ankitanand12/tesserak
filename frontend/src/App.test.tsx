@@ -46,6 +46,9 @@ test('renders Tesserak branding, Auth0 SSO, and Email Individual/Organization si
 
   // Both Auth0 SSO and Email Sign In are visible
   expect(screen.getByRole('button', { name: /Continue with Auth0 SSO/i })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: /Google SSO/i })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: /GitHub SSO/i })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: /Enterprise SAML/i })).toBeInTheDocument();
   expect(screen.getByRole('button', { name: /Sign In with Email/i })).toBeInTheDocument();
 
   // Create Account supports Individual and Organization
@@ -116,6 +119,89 @@ test('preserves Auth0 Google SSO picture when PostgreSQL profile returns empty a
   });
 
   process.env = origEnv;
+});
+
+test('triggers Auth0 GitHub connection redirect and hydrates private-email GitHub SSO profile cleanly', async () => {
+  const origEnv = { ...process.env };
+  process.env.REACT_APP_AUTH0_DOMAIN = 'tesserak.us.auth0.com';
+  process.env.REACT_APP_AUTH0_CLIENT_ID = 'client-123';
+
+  try {
+    const loginWithRedirect = jest.fn().mockResolvedValue(undefined);
+    mockUseAuth0.mockReturnValue({
+      isLoading: false,
+      isAuthenticated: false,
+      user: undefined,
+      error: undefined,
+      loginWithRedirect,
+      logout: jest.fn(),
+      getAccessTokenSilently: jest.fn(),
+    });
+
+    const { unmount } = render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /GitHub SSO/i }));
+
+    await waitFor(() => {
+      expect(loginWithRedirect).toHaveBeenCalledWith({
+        authorizationParams: {
+          connection: 'github',
+        },
+      });
+    });
+
+    unmount();
+
+    const putCalls: any[] = [];
+    global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/profile') && init?.method === 'PUT') {
+        putCalls.push(JSON.parse(String(init.body || '{}')));
+        return { ok: true, json: async () => ({ ok: true }) } as Response;
+      }
+      if (url.endsWith('/api/profile')) {
+        return {
+          ok: true,
+          json: async () => ({
+            email: 'octocat@users.noreply.github.com',
+            firstName: '',
+            lastName: '',
+            avatarUrl: '',
+          }),
+        } as Response;
+      }
+      return { ok: true, json: async () => ({}) } as Response;
+    }) as any;
+
+    mockUseAuth0.mockReturnValue({
+      isLoading: false,
+      isAuthenticated: true,
+      user: {
+        sub: 'github|998877',
+        nickname: 'octocat',
+        picture: 'https://avatars.githubusercontent.com/u/998877?v=4',
+      },
+      error: undefined,
+      loginWithRedirect: jest.fn(),
+      logout: jest.fn(),
+      getAccessTokenSilently: jest.fn(async () => 'jwt-token'),
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('octocat@users.noreply.github.com')).toBeInTheDocument();
+      expect(
+        putCalls.some(
+          (p) =>
+            p.firstName === 'octocat' &&
+            p.organization === 'GitHub SSO' &&
+            p.avatarUrl === 'https://avatars.githubusercontent.com/u/998877?v=4'
+        )
+      ).toBe(true);
+    });
+  } finally {
+    process.env = origEnv;
+  }
 });
 
 test('switching between Sign In and Create Account clears form inputs', () => {

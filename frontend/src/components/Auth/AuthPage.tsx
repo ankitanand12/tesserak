@@ -24,6 +24,7 @@ import {
 import { styled } from '@mui/material/styles';
 import {
   Business as BusinessIcon,
+  GitHub as GitHubIcon,
   Google as GoogleIcon,
   Key as KeyIcon,
   Layers as LayersIcon,
@@ -562,6 +563,11 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
               {(error || authError) && (
                 <Alert severity="error" sx={{ mb: 2, borderRadius: 2 }}>
                   {error || authError}
+                  {/connection.*(not enabled|disabled|not found)/i.test(error || authError || '') && (
+                    <Typography variant="caption" sx={{ display: 'block', mt: 0.5 }}>
+                      Enable this social connection in Auth0 Dashboard &rarr; Authentication &rarr; Social (e.g., GitHub / Google) and toggle on your Tesserak SPA application.
+                    </Typography>
+                  )}
                 </Alert>
               )}
               {notice && (
@@ -585,48 +591,85 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
                   Continue with Auth0 SSO
                 </AuthButton>
 
-                <Grid container spacing={1.25}>
-                  <Grid item xs={12} sm={6}>
-                    <Button
-                      fullWidth
-                      variant="outlined"
-                      startIcon={<GoogleIcon />}
-                      onClick={() =>
-                        handleAuth0Trigger('Google Workspace (Auth0)', {
-                          connection: 'google-oauth2',
-                        })
-                      }
-                      sx={{
-                        py: 1,
-                        borderRadius: 2.5,
-                        borderColor: 'rgba(15,23,42,0.2)',
-                        color: '#09090b',
-                        fontWeight: 600,
-                        '&:hover': { borderColor: '#2563eb', bgcolor: '#eff6ff' },
-                      }}
-                    >
-                      Google SSO
-                    </Button>
-                  </Grid>
-                  <Grid item xs={12} sm={6}>
-                    <Button
-                      fullWidth
-                      variant="outlined"
-                      startIcon={<BusinessIcon />}
-                      onClick={() => handleAuth0Trigger('Enterprise SAML / Okta')}
-                      sx={{
-                        py: 1,
-                        borderRadius: 2.5,
-                        borderColor: 'rgba(15,23,42,0.2)',
-                        color: '#09090b',
-                        fontWeight: 600,
-                        '&:hover': { borderColor: '#2563eb', bgcolor: '#eff6ff' },
-                      }}
-                    >
-                      Enterprise SAML
-                    </Button>
-                  </Grid>
-                </Grid>
+                <Box
+                  sx={{
+                    display: 'grid',
+                    gap: 1.25,
+                    gridTemplateColumns: {
+                      xs: '1fr',
+                      sm: 'repeat(3, minmax(0, 1fr))',
+                      md: 'repeat(2, minmax(0, 1fr))',
+                      lg: 'repeat(3, minmax(0, 1fr))',
+                    },
+                  }}
+                >
+                  <Button
+                    fullWidth
+                    variant="outlined"
+                    startIcon={<GoogleIcon />}
+                    onClick={() =>
+                      handleAuth0Trigger('Google Workspace (Auth0)', {
+                        connection: 'google-oauth2',
+                      })
+                    }
+                    sx={{
+                      py: 1,
+                      px: 1.25,
+                      borderRadius: 2.5,
+                      borderColor: 'rgba(15,23,42,0.2)',
+                      color: '#09090b',
+                      fontWeight: 600,
+                      textTransform: 'none',
+                      whiteSpace: 'nowrap',
+                      '&:hover': { borderColor: '#2563eb', bgcolor: '#eff6ff' },
+                    }}
+                  >
+                    Google SSO
+                  </Button>
+                  <Button
+                    fullWidth
+                    variant="outlined"
+                    startIcon={<GitHubIcon />}
+                    onClick={() =>
+                      handleAuth0Trigger('GitHub (Auth0)', {
+                        connection: 'github',
+                      })
+                    }
+                    sx={{
+                      py: 1,
+                      px: 1.25,
+                      borderRadius: 2.5,
+                      borderColor: 'rgba(15,23,42,0.2)',
+                      color: '#09090b',
+                      fontWeight: 600,
+                      textTransform: 'none',
+                      whiteSpace: 'nowrap',
+                      '&:hover': { borderColor: '#2563eb', bgcolor: '#eff6ff' },
+                    }}
+                  >
+                    GitHub SSO
+                  </Button>
+                  <Button
+                    fullWidth
+                    variant="outlined"
+                    startIcon={<BusinessIcon />}
+                    onClick={() => handleAuth0Trigger('Enterprise SAML / Okta')}
+                    sx={{
+                      py: 1,
+                      px: 1.25,
+                      gridColumn: { md: '1 / -1', lg: 'auto' },
+                      borderRadius: 2.5,
+                      borderColor: 'rgba(15,23,42,0.2)',
+                      color: '#09090b',
+                      fontWeight: 600,
+                      textTransform: 'none',
+                      whiteSpace: 'nowrap',
+                      '&:hover': { borderColor: '#2563eb', bgcolor: '#eff6ff' },
+                    }}
+                  >
+                    Enterprise SAML
+                  </Button>
+                </Box>
               </Box>
 
               <Divider sx={{ my: 2 }}>
