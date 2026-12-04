@@ -200,6 +200,7 @@ Living inventory of implemented features and capabilities in **Tesserak** (`/Use
   - Keep MUI dependencies pinned to v5 (`@mui/material` `^5.16.14`, `@mui/lab` `^5.0.0-alpha.173`, installed with `--legacy-peer-deps`).
   - Optional env vars: `REACT_APP_API_URL` (`frontend/.env`), `CORS_ALLOWED_ORIGINS`, `FRONTEND_URL`, `CORS_ALLOW_ORIGIN_REGEX` (`backend/.env`).
 - **Recent Updates**:
+  - **2026-12-03**: Added collapsible `68px` mini-icon rail in `App.tsx` (`renderDrawerContent`) with hover tooltips so collapsed sidebars still provide one-click icon navigation across every route, and made brand logos (`AppBar`/drawer) and header quick-links directly clickable.
   - **2026-11-29**: Eliminated all hardcoded `http://localhost:8000` frontend calls and hardcoded `http://localhost:3000` CORS origin checks in `backend/main.py` so VS Code DevTunnels, forwarded ports, and custom hosts work seamlessly.
 - **Recent Updates**:
   - **2026-11-26**: Migrated `App.tsx` and test suites from `HashRouter` to `BrowserRouter` and enforced `<ConfirmDeleteDialog />` across all delete flows.

@@ -69,7 +69,7 @@ This document captures the current architecture, design decisions, database sche
 ### Routing & Layout Shell (`frontend/src/App.tsx`)
 - Uses `BrowserRouter` (`ROUTE_TITLES` sets per-route `document.title`) inside `TesserakAuthProvider`.
 - Primary palette (`obsidianBlueTheme`): Obsidian Black (`#09090b`), Crisp White / Slate (`#ffffff` / `#f8fafc`), Electric Blue (`#2563eb`).
-- Sidebar drawer (`drawerWidth = 248`) links to:
+- Sidebar drawer (`drawerWidth = 248`, collapsed `miniDrawerWidth = 68`) collapses into a persistent clickable icon rail with tooltips and links to:
   - `/` (`Dashboard`)
   - `/clusters` (`Clusters`) & `/clusters/:clusterName` (`ClusterDetails`) & `/create-cluster` (`CreateCluster`)
   - `/resources` (`CloudResources`, alias `/infrastructure`)

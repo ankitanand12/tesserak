@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **2026-12-03** — Collapsible mini-icon rail (`miniDrawerWidth = 68`) in `frontend/src/App.tsx` when collapsing the left navigation drawer via the 3-bar hamburger button (`Toggle navigation drawer`), keeping clickable tooltips/icons visible for all pages without reopening, plus clickable `AppBar`/drawer brand logos and top-bar service quick links (`EKS Manager`, `Resources`, `Guardrails`, `Pipelines`) with unit tests in `frontend/src/pages/OverviewAndClusters.test.tsx`.
 - **2026-11-29** — Configurable frontend API URL resolver (`frontend/src/config/api.ts`: `getApiBaseUrl`, `apiUrl`, `isBackendApiRequest`, `getApiDisplayOrigin`), CRA dev `"proxy": "http://localhost:8000"` in `frontend/package.json` for single-port VS Code DevTunnels/proxies, `REACT_APP_API_URL` in `frontend/.env.example`, and env-driven FastAPI CORS configuration (`get_cors_settings`, `CORS_ALLOWED_ORIGINS`, `FRONTEND_URL`, `CORS_ALLOW_ORIGIN_REGEX` in `backend/main.py` and `backend/.env.example`) plus unit tests (`frontend/src/config/api.test.ts`, `backend/test_fixes.py`).
 
 ### Changed

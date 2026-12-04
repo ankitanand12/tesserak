@@ -1,6 +1,7 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from '../App';
+import { apiUrl } from '../config/api';
 
 jest.mock('@auth0/auth0-react', () => ({
   Auth0Provider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
@@ -202,12 +203,54 @@ describe('Overview vs Clusters route separation and visibility', () => {
 
     await waitFor(() => {
       const syncCall = mockFetch.mock.calls.find(
-        ([url]) => url === 'http://localhost:8000/clusters/prod-eks-core/sync'
+        ([url]) => url === apiUrl('/clusters/prod-eks-core/sync')
       );
       expect(syncCall).toBeDefined();
-      expect(syncCall?.[1]?.method).toBe('POST');
-      const headers = new Headers(syncCall?.[1]?.headers);
-      expect(headers.get('Authorization')).toBe('Bearer mock-auth0-jwt');
     });
+    const syncCall = mockFetch.mock.calls.find(
+      ([url]) => url === apiUrl('/clusters/prod-eks-core/sync')
+    );
+    expect(syncCall?.[1]?.method).toBe('POST');
+    const headers = new Headers(syncCall?.[1]?.headers);
+    expect(headers.get('Authorization')).toBe('Bearer mock-auth0-jwt');
+  });
+
+  test('collapsed sidebar keeps clickable service icons and expanded drawer / header links navigate cleanly', async () => {
+    mockPathname = '/';
+    render(<App />);
+
+    expect(await screen.findByRole('heading', { name: /Platform Overview/i })).toBeInTheDocument();
+
+    // Expanded state: service name and row navigate cleanly
+    fireEvent.click(screen.getByText('Clusters (EKS)'));
+    expect(mockNavigate).toHaveBeenCalledWith('/clusters');
+
+    // Header brand logo and quick service links navigate cleanly
+    fireEvent.click(screen.getByRole('button', { name: 'Pipelines' }));
+    expect(mockNavigate).toHaveBeenCalledWith('/pipelines');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Tesserak Home' }));
+    expect(mockNavigate).toHaveBeenCalledWith('/');
+
+    // Collapse via 3-bar toggle: service labels hide, but all icons remain clickable without opening sidebar
+    mockNavigate.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: /Toggle navigation drawer/i }));
+
+    const nav = screen.getByRole('navigation', { name: /Primary navigation/i });
+    expect(within(nav).queryByText('Clusters (EKS)')).not.toBeInTheDocument();
+    expect(within(nav).queryByText('Cloud Resources')).not.toBeInTheDocument();
+
+    fireEvent.click(within(nav).getByRole('button', { name: 'Cloud Resources' }));
+    expect(mockNavigate).toHaveBeenCalledWith('/resources');
+
+    fireEvent.click(within(nav).getByRole('button', { name: 'Guardrails' }));
+    expect(mockNavigate).toHaveBeenCalledWith('/guardrails');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Go to Overview' }));
+    expect(mockNavigate).toHaveBeenCalledWith('/');
+
+    // Re-expand via 3-bar toggle: service labels return
+    fireEvent.click(screen.getByRole('button', { name: /Toggle navigation drawer/i }));
+    expect(within(nav).getByText('Clusters (EKS)')).toBeInTheDocument();
   });
 });

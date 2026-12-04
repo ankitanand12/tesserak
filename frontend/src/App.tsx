@@ -18,6 +18,7 @@ import {
   MenuItem,
   Snackbar,
   Toolbar,
+  Tooltip,
   Typography,
   ThemeProvider,
   createTheme,
@@ -56,6 +57,7 @@ import { Integrations } from './pages/Integrations';
 import { Settings } from './pages/Settings';
 
 const drawerWidth = 248;
+const miniDrawerWidth = 68;
 
 const obsidianBlueTheme = createTheme({
   palette: {
@@ -197,7 +199,7 @@ const Layout: React.FC<LayoutProps> = ({
     setMobileOpen(false);
   };
 
-  const drawerContent = (
+  const renderDrawerContent = (collapsed: boolean, temporaryOverlay: boolean = false) => (
     <Box
       sx={{
         height: '100%',
@@ -208,19 +210,54 @@ const Layout: React.FC<LayoutProps> = ({
         borderRight: '1px solid rgba(59, 130, 246, 0.25)',
       }}
     >
-      <Toolbar sx={{ px: 2.5, gap: 1.25 }}>
-        <TesserakLogo size={28} variant="light" />
-        <Box>
-          <Typography variant="subtitle1" sx={{ fontWeight: 800, color: '#ffffff', lineHeight: 1.1 }}>
-            Tesserak
-          </Typography>
-          <Typography variant="caption" sx={{ color: '#60a5fa', fontWeight: 700, fontSize: '0.68rem' }}>
-            EKS &amp; CLOUD IDP
-          </Typography>
+      <Toolbar
+        sx={{
+          px: collapsed ? 1 : temporaryOverlay ? 2.5 : { xs: 1, md: 2.5 },
+          justifyContent: collapsed ? 'center' : temporaryOverlay ? 'flex-start' : { xs: 'center', md: 'flex-start' },
+          minHeight: 64,
+        }}
+      >
+        <Box
+          component="button"
+          type="button"
+          onClick={() => handleNav('/')}
+          aria-label="Go to Overview"
+          sx={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 1.25,
+            background: 'none',
+            border: 'none',
+            p: 0.5,
+            borderRadius: 1.5,
+            cursor: 'pointer',
+            color: 'inherit',
+            textAlign: 'left',
+          }}
+        >
+          <TesserakLogo size={28} variant="light" />
+          {!collapsed && (
+            <Box sx={{ display: temporaryOverlay ? 'block' : { xs: 'none', md: 'block' } }}>
+              <Typography variant="subtitle1" sx={{ fontWeight: 800, color: '#ffffff', lineHeight: 1.1 }}>
+                Tesserak
+              </Typography>
+              <Typography variant="caption" sx={{ color: '#60a5fa', fontWeight: 700, fontSize: '0.68rem' }}>
+                EKS &amp; CLOUD IDP
+              </Typography>
+            </Box>
+          )}
         </Box>
       </Toolbar>
       <Divider sx={{ borderColor: 'rgba(255,255,255,0.08)' }} />
-      <List sx={{ px: 1.5, py: 2, flexGrow: 1 }}>
+      <List
+        component="nav"
+        aria-label="Primary navigation"
+        sx={{
+          px: collapsed ? 1 : temporaryOverlay ? 1.5 : { xs: 1, md: 1.5 },
+          py: 2,
+          flexGrow: 1,
+        }}
+      >
         {navItems.map((item) => {
           const isActive =
             location.pathname === item.path ||
@@ -230,50 +267,107 @@ const Layout: React.FC<LayoutProps> = ({
             (item.path === '/guardrails' && location.pathname === '/security') ||
             (item.path === '/integrations' && location.pathname === '/connectors');
 
-          return (
-            <ListItem key={item.path} disablePadding sx={{ mb: 0.6 }}>
-              <ListItemButton
-                onClick={() => handleNav(item.path)}
-                sx={{
-                  borderRadius: 2.2,
-                  py: 1,
-                  bgcolor: isActive ? 'rgba(37, 99, 235, 0.22)' : 'transparent',
-                  border: isActive ? '1px solid rgba(96, 165, 250, 0.45)' : '1px solid transparent',
-                  color: isActive ? '#ffffff' : '#cbd5e1',
+          const navButton = (
+            <ListItemButton
+              onClick={() => handleNav(item.path)}
+              aria-label={item.label}
+              selected={isActive}
+              sx={{
+                borderRadius: 2.2,
+                py: 1,
+                minHeight: 44,
+                px: collapsed ? 1 : temporaryOverlay ? 1.5 : { xs: 1, md: 1.5 },
+                justifyContent: collapsed ? 'center' : temporaryOverlay ? 'flex-start' : { xs: 'center', md: 'flex-start' },
+                bgcolor: isActive ? 'rgba(37, 99, 235, 0.22)' : 'transparent',
+                border: isActive ? '1px solid rgba(96, 165, 250, 0.45)' : '1px solid transparent',
+                color: isActive ? '#ffffff' : '#cbd5e1',
+                cursor: 'pointer',
+                '&.Mui-selected': {
+                  bgcolor: 'rgba(37, 99, 235, 0.22)',
                   '&:hover': {
-                    bgcolor: isActive ? 'rgba(37, 99, 235, 0.28)' : 'rgba(255, 255, 255, 0.06)',
-                    color: '#ffffff',
+                    bgcolor: 'rgba(37, 99, 235, 0.28)',
                   },
+                },
+                '&:hover': {
+                  bgcolor: isActive ? 'rgba(37, 99, 235, 0.28)' : 'rgba(255, 255, 255, 0.06)',
+                  color: '#ffffff',
+                },
+              }}
+            >
+              <ListItemIcon
+                sx={{
+                  color: isActive ? '#60a5fa' : '#94a3b8',
+                  minWidth: collapsed ? 0 : temporaryOverlay ? 38 : { xs: 0, md: 38 },
+                  justifyContent: 'center',
                 }}
               >
-                <ListItemIcon sx={{ color: isActive ? '#60a5fa' : '#94a3b8', minWidth: 38 }}>
-                  {item.icon}
-                </ListItemIcon>
+                {item.icon}
+              </ListItemIcon>
+              {!collapsed && (
                 <ListItemText
                   primary={item.label}
+                  sx={{ display: temporaryOverlay ? 'block' : { xs: 'none', md: 'block' }, m: 0 }}
                   primaryTypographyProps={{
                     fontSize: '0.88rem',
                     fontWeight: isActive ? 700 : 500,
+                    noWrap: true,
                   }}
                 />
-              </ListItemButton>
+              )}
+            </ListItemButton>
+          );
+
+          return (
+            <ListItem key={item.path} disablePadding sx={{ mb: 0.6 }}>
+              <Tooltip title={item.label} placement="right" arrow enterDelay={collapsed ? 150 : 600}>
+                {navButton}
+              </Tooltip>
             </ListItem>
           );
         })}
       </List>
-      <Box sx={{ p: 2, borderTop: '1px solid rgba(255,255,255,0.08)' }}>
-        <Chip
-          label={authProviderLabel}
-          size="small"
-          sx={{
-            width: '100%',
-            bgcolor: '#18181b',
-            color: '#93c5fd',
-            border: '1px solid rgba(59, 130, 246, 0.35)',
-            fontWeight: 700,
-            fontSize: '0.72rem',
-          }}
-        />
+      <Box
+        sx={{
+          p: collapsed ? 1.25 : temporaryOverlay ? 2 : { xs: 1.25, md: 2 },
+          borderTop: '1px solid rgba(255,255,255,0.08)',
+          display: 'flex',
+          justifyContent: 'center',
+        }}
+      >
+        {!collapsed ? (
+          <Chip
+            label={authProviderLabel}
+            size="small"
+            sx={{
+              display: temporaryOverlay ? 'inline-flex' : { xs: 'none', md: 'inline-flex' },
+              width: '100%',
+              bgcolor: '#18181b',
+              color: '#93c5fd',
+              border: '1px solid rgba(59, 130, 246, 0.35)',
+              fontWeight: 700,
+              fontSize: '0.72rem',
+            }}
+          />
+        ) : (
+          <Tooltip title={authProviderLabel} placement="right" arrow>
+            <Box
+              aria-label={authProviderLabel}
+              sx={{
+                width: 34,
+                height: 34,
+                borderRadius: 1.5,
+                bgcolor: '#18181b',
+                border: '1px solid rgba(59, 130, 246, 0.35)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: '#93c5fd',
+              }}
+            >
+              <GuardrailIcon sx={{ fontSize: 18 }} />
+            </Box>
+          </Tooltip>
+        )}
       </Box>
     </Box>
   );
@@ -297,6 +391,7 @@ const Layout: React.FC<LayoutProps> = ({
             <IconButton
               color="inherit"
               edge="start"
+              aria-label="Toggle navigation drawer"
               onClick={() => {
                 if (window.innerWidth < 900) {
                   setMobileOpen(!mobileOpen);
@@ -307,14 +402,66 @@ const Layout: React.FC<LayoutProps> = ({
             >
               <MenuIcon />
             </IconButton>
-            <TesserakLogo size={30} variant="light" />
+            <IconButton
+              onClick={() => handleNav('/')}
+              aria-label="Tesserak Home"
+              sx={{ p: 0.25, borderRadius: 1.5 }}
+            >
+              <TesserakLogo size={30} variant="light" />
+            </IconButton>
             <Box>
-              <Typography variant="h6" sx={{ fontWeight: 800, color: '#ffffff', lineHeight: 1.1 }}>
+              <Typography
+                variant="h6"
+                component="button"
+                type="button"
+                onClick={() => handleNav('/')}
+                sx={{
+                  display: 'block',
+                  background: 'none',
+                  border: 'none',
+                  p: 0,
+                  fontWeight: 800,
+                  color: '#ffffff',
+                  lineHeight: 1.1,
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                }}
+              >
                 Tesserak
               </Typography>
-              <Typography variant="caption" sx={{ color: '#93c5fd', display: { xs: 'none', sm: 'block' } }}>
-                EKS Manager · Resources · Guardrails · Pipelines
-              </Typography>
+              <Box sx={{ display: { xs: 'none', sm: 'flex' }, alignItems: 'center', gap: 0.75 }}>
+                {[
+                  { label: 'EKS Manager', path: '/clusters' },
+                  { label: 'Resources', path: '/resources' },
+                  { label: 'Guardrails', path: '/guardrails' },
+                  { label: 'Pipelines', path: '/pipelines' },
+                ].map((link, idx) => (
+                  <React.Fragment key={link.path}>
+                    {idx > 0 && (
+                      <Typography variant="caption" sx={{ color: '#64748b' }}>
+                        ·
+                      </Typography>
+                    )}
+                    <Box
+                      component="button"
+                      type="button"
+                      onClick={() => handleNav(link.path)}
+                      sx={{
+                        background: 'none',
+                        border: 'none',
+                        p: 0,
+                        font: 'inherit',
+                        fontSize: '0.75rem',
+                        color: '#93c5fd',
+                        cursor: 'pointer',
+                        '&:hover': { textDecoration: 'underline', color: '#ffffff' },
+                      }}
+                    >
+                      {link.label}
+                    </Box>
+                  </React.Fragment>
+                ))}
+              </Box>
             </Box>
           </Box>
 
@@ -382,7 +529,7 @@ const Layout: React.FC<LayoutProps> = ({
         </Toolbar>
       </AppBar>
 
-      {/* Mobile Drawer */}
+      {/* Mobile Temporary Overlay Drawer */}
       <Drawer
         variant="temporary"
         open={mobileOpen}
@@ -392,28 +539,36 @@ const Layout: React.FC<LayoutProps> = ({
           '& .MuiDrawer-paper': { width: drawerWidth, boxSizing: 'border-box', bgcolor: '#09090b' },
         }}
       >
-        {drawerContent}
+        {renderDrawerContent(false, true)}
       </Drawer>
 
-      {/* Desktop Drawer */}
-      {desktopOpen && (
-        <Drawer
-          variant="permanent"
-          sx={{
-            display: { xs: 'none', md: 'block' },
-            width: drawerWidth,
-            flexShrink: 0,
-            '& .MuiDrawer-paper': {
-              width: drawerWidth,
-              boxSizing: 'border-box',
-              bgcolor: '#09090b',
-              borderRight: 'none',
-            },
-          }}
-        >
-          {drawerContent}
-        </Drawer>
-      )}
+      {/* Permanent Navigation Rail (expanded or collapsed mini-icon rail on desktop; compact icon rail on mobile) */}
+      <Drawer
+        variant="permanent"
+        sx={{
+          width: { xs: miniDrawerWidth, md: desktopOpen ? drawerWidth : miniDrawerWidth },
+          flexShrink: 0,
+          transition: (theme) =>
+            theme.transitions.create('width', {
+              easing: theme.transitions.easing.sharp,
+              duration: theme.transitions.duration.shorter,
+            }),
+          '& .MuiDrawer-paper': {
+            width: { xs: miniDrawerWidth, md: desktopOpen ? drawerWidth : miniDrawerWidth },
+            boxSizing: 'border-box',
+            bgcolor: '#09090b',
+            borderRight: 'none',
+            overflowX: 'hidden',
+            transition: (theme) =>
+              theme.transitions.create('width', {
+                easing: theme.transitions.easing.sharp,
+                duration: theme.transitions.duration.shorter,
+              }),
+          },
+        }}
+      >
+        {renderDrawerContent(!desktopOpen)}
+      </Drawer>
 
       <Box
         component="main"
@@ -421,6 +576,7 @@ const Layout: React.FC<LayoutProps> = ({
         tabIndex={-1}
         sx={{
           flexGrow: 1,
+          minWidth: 0,
           p: { xs: 2, sm: 3.5 },
           mt: '64px',
           maxWidth: '100%',

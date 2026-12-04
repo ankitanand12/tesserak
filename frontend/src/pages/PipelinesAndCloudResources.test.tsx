@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { Pipelines } from './Pipelines';
 import { CloudResources } from './CloudResources';
 import { Integrations } from './Integrations';
+import { apiUrl } from '../config/api';
 import { clearSwrCache } from '../utils/swrCache';
 
 jest.mock(
@@ -260,7 +261,7 @@ describe('Pipelines Hide Logs & CloudResources AWS Sync', () => {
     expect(deleteCalls).toHaveLength(0);
     fireEvent.click(screen.getByRole('button', { name: 'Confirm Delete' }));
     await waitFor(() => {
-      expect(deleteCalls).toContain('http://localhost:8000/api/pipelines/pip-del-1?cleanup_cluster=true');
+      expect(deleteCalls).toContain(apiUrl('/api/pipelines/pip-del-1?cleanup_cluster=true'));
     });
     expect(await screen.findByText(/deployment\.apps "demo-app-deployment" deleted/i)).toBeInTheDocument();
     pipRender.unmount();
@@ -285,7 +286,7 @@ describe('Pipelines Hide Logs & CloudResources AWS Sync', () => {
     expect(deleteCalls).toHaveLength(1);
     fireEvent.click(screen.getByRole('button', { name: 'Confirm Disconnect' }));
     await waitFor(() => {
-      expect(deleteCalls).toContain('http://localhost:8000/api/integrations/int-gh-1');
+      expect(deleteCalls).toContain(apiUrl('/api/integrations/int-gh-1'));
     });
   });
 });
