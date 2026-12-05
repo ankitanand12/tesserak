@@ -2,6 +2,7 @@ import React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from '../App';
 import { apiUrl } from '../config/api';
+import { clearSwrCache } from '../utils/swrCache';
 
 jest.mock('@auth0/auth0-react', () => ({
   Auth0Provider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
@@ -153,6 +154,8 @@ describe('Overview vs Clusters route separation and visibility', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    localStorage.clear();
+    clearSwrCache();
     sessionStorage.clear();
     mockPathname = '/overview';
     mockSearch = '';
@@ -267,9 +270,10 @@ describe('Overview vs Clusters route separation and visibility', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Tesserak Home' }));
     expect(mockNavigate).toHaveBeenCalledWith('/overview');
 
-    // Collapse via 3-bar toggle: service labels hide, but all icons remain clickable without opening sidebar
+    // Collapse via 3-bar toggle: service labels hide, preference persists in localStorage
     mockNavigate.mockClear();
     fireEvent.click(screen.getByRole('button', { name: /Toggle navigation drawer/i }));
+    expect(localStorage.getItem('tesserak_sidebar_open')).toBe('false');
 
     const nav = screen.getByRole('navigation', { name: /Primary navigation/i });
     expect(within(nav).queryByText('Clusters (EKS)')).not.toBeInTheDocument();
@@ -286,6 +290,7 @@ describe('Overview vs Clusters route separation and visibility', () => {
 
     // Re-expand via 3-bar toggle: service labels return
     fireEvent.click(screen.getByRole('button', { name: /Toggle navigation drawer/i }));
+    expect(localStorage.getItem('tesserak_sidebar_open')).toBe('true');
     expect(within(nav).getByText('Clusters (EKS)')).toBeInTheDocument();
   });
 });

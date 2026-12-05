@@ -182,6 +182,8 @@ interface LayoutProps {
   authProviderLabel: string;
 }
 
+const SIDEBAR_OPEN_KEY = 'tesserak_sidebar_open';
+
 const Layout: React.FC<LayoutProps> = ({
   children,
   onLogout,
@@ -189,7 +191,14 @@ const Layout: React.FC<LayoutProps> = ({
   authProviderLabel,
 }) => {
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [desktopOpen, setDesktopOpen] = useState(true);
+  const [desktopOpen, setDesktopOpen] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(SIDEBAR_OPEN_KEY);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
   const [anchorEl, setAnchorEl] = useState<null | HTMLElement>(null);
   const navigate = useNavigate();
   const location = useLocation();
@@ -419,7 +428,15 @@ const Layout: React.FC<LayoutProps> = ({
                 if (window.innerWidth < 900) {
                   setMobileOpen(!mobileOpen);
                 } else {
-                  setDesktopOpen(!desktopOpen);
+                  setDesktopOpen((prev) => {
+                    const next = !prev;
+                    try {
+                      localStorage.setItem(SIDEBAR_OPEN_KEY, String(next));
+                    } catch {
+                      // Ignore localStorage access errors
+                    }
+                    return next;
+                  });
                 }
               }}
             >
@@ -611,6 +628,7 @@ const Layout: React.FC<LayoutProps> = ({
             flexGrow: 1,
             minWidth: 0,
             p: { xs: 2, sm: 3.5 },
+            pb: { xs: 8, sm: 9 },
             mt: '64px',
             maxWidth: '100%',
             overflowX: 'hidden',
@@ -622,6 +640,8 @@ const Layout: React.FC<LayoutProps> = ({
         <GlobalTerminalDrawer
           currentPathname={location.pathname}
           onNavigate={(target) => navigate(target)}
+          sidebarWidthPx={desktopOpen ? drawerWidth : miniDrawerWidth}
+          miniWidthPx={miniDrawerWidth}
         />
       </Box>
     </Box>

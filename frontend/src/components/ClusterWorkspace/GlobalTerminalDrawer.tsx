@@ -30,7 +30,7 @@ import { ConfirmDeleteDialog } from '../ConfirmDeleteDialog';
 import {
   TERMINAL_QUICK_COMMANDS,
   buildTerminalBanner,
-  formatIdleCountdown,
+  IdleCountdownChip,
   isTerminalSessionEnded,
   useTerminalDockOptional,
 } from './TerminalDockContext';
@@ -40,9 +40,13 @@ const TerminalSurface = lazy(() => import('./TerminalSurface'));
 export default function GlobalTerminalDrawer({
   currentPathname = '',
   onNavigate,
+  sidebarWidthPx = 0,
+  miniWidthPx = 0,
 }: {
   currentPathname?: string;
   onNavigate?: (path: string) => void;
+  sidebarWidthPx?: number;
+  miniWidthPx?: number;
 }) {
   const dock = useTerminalDockOptional();
   const [showQuickConfig, setShowQuickConfig] = useState(false);
@@ -74,13 +78,16 @@ export default function GlobalTerminalDrawer({
       component="section"
       aria-label="Persistent cluster terminal dock"
       sx={{
-        position: 'sticky',
+        position: 'fixed',
         bottom: 0,
-        zIndex: (theme) => theme.zIndex.appBar - 1,
+        right: 0,
+        left: { xs: miniWidthPx ? `${miniWidthPx}px` : 0, md: sidebarWidthPx ? `${sidebarWidthPx}px` : 0 },
+        zIndex: (theme) => theme.zIndex.drawer + 1,
         bgcolor: '#09090b',
         color: '#f8fafc',
         borderTop: '2px solid #2563eb',
         boxShadow: '0 -12px 32px rgba(9, 9, 11, 0.36)',
+        transition: 'left 225ms cubic-bezier(0.4, 0, 0.6, 1)',
       }}
     >
       {/* Persistent VS Code / IDE-style Status & Control Bar */}
@@ -123,18 +130,8 @@ export default function GlobalTerminalDrawer({
           <Typography variant="caption" sx={{ color: '#64748b', display: { xs: 'none', md: 'inline' } }}>
             {session.image}
           </Typography>
-          {dock.active && dock.remainSeconds != null && (
-            <Chip
-              size="small"
-              label={`Idle ${formatIdleCountdown(dock.remainSeconds)}`}
-              color={dock.remainSeconds <= 45 ? 'warning' : 'default'}
-              sx={{
-                height: 22,
-                bgcolor: dock.remainSeconds <= 45 ? undefined : 'rgba(255,255,255,0.1)',
-                color: '#e2e8f0',
-                fontWeight: 700,
-              }}
-            />
+          {dock.active && (
+            <IdleCountdownChip status={session.status} idleDeadline={session.idleDeadline} compact />
           )}
         </Stack>
 
@@ -218,12 +215,12 @@ export default function GlobalTerminalDrawer({
               {expanded ? <MinimizeIcon fontSize="small" /> : <ExpandIcon fontSize="small" />}
             </IconButton>
           </Tooltip>
-          {sessionEnded && !onTerminalRoute && (
-            <Tooltip title="Dismiss bar">
+          {sessionEnded && (
+            <Tooltip title="Dismiss terminal bar">
               <IconButton
                 size="small"
                 aria-label="Close terminal dock"
-                onClick={() => dock.setDockState('hidden')}
+                onClick={dock.dismissDock}
                 sx={{ color: '#94a3b8' }}
               >
                 <CloseIcon fontSize="small" />
@@ -244,6 +241,11 @@ export default function GlobalTerminalDrawer({
               disabled={dock.busy}
               value={config.node}
               onChange={(e) => dock.updateConfig({ node: e.target.value })}
+              InputLabelProps={{ shrink: true }}
+              SelectProps={{
+                displayEmpty: true,
+                renderValue: (v) => (v ? String(v) : 'Auto select'),
+              }}
               sx={{
                 minWidth: 165,
                 '& .MuiInputBase-root': { color: '#f8fafc', bgcolor: '#09090b' },
@@ -381,7 +383,16 @@ export default function GlobalTerminalDrawer({
 
       {/* Persistent Terminal Surface: kept mounted in DOM so navigating across routes never drops WebSocket/scrollback */}
       {path && ['ready', 'disconnected'].includes(session.status) && dock.connected && (
-        <Box sx={{ display: expanded ? 'block' : 'none', p: 1 }}>
+        <Box
+          aria-hidden={!expanded}
+          sx={{
+            height: expanded ? (dock.dockTall ? 'calc(48vh + 16px)' : '316px') : 0,
+            overflow: 'hidden',
+            visibility: expanded ? 'visible' : 'hidden',
+            p: expanded ? 1 : 0,
+            transition: 'height 160ms ease',
+          }}
+        >
           <Suspense fallback={<LinearProgress aria-label="Loading terminal emulator" />}>
             <TerminalSurface
               key={`${session.id}-${config?.shell || 'bash'}-${dock.reconnectSeq}`}

@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import hashlib
 import re
 import secrets
 import time
@@ -49,12 +50,17 @@ _SUMMARY_CACHE = OrderedDict()
 _SUMMARY_TTL = 15
 _SUMMARY_KEYS = 128
 _CONNECTOR_KINDS_CACHE = OrderedDict()
-_CONNECTOR_KINDS_MEM_TTL = 120.0
-_CONNECTOR_KINDS_DB_TTL = 300.0
-_CONNECTOR_SUMMARY_MEM_TTL = 25.0
-_CONNECTOR_SUMMARY_DB_TTL = 90.0
+_CONNECTOR_KINDS_MEM_TTL = 180.0
+_CONNECTOR_KINDS_DB_TTL = 900.0
+_CONNECTOR_SUMMARY_MEM_TTL = 60.0
+_CONNECTOR_SUMMARY_DB_TTL = 600.0
 _CONNECTOR_NODE_CACHE = OrderedDict()
-_CONNECTOR_NODE_MEM_TTL = 20.0
+_CONNECTOR_NODE_MEM_TTL = 45.0
+_CONNECTOR_BG_TASKS: dict[str, asyncio.Task] = {}
+
+
+def _bounded_cache_key(raw_key: str) -> str:
+    return raw_key if len(raw_key) <= 120 else hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
 
 
 def _lru_get(cache: OrderedDict, key: Any, ttl: float):
@@ -72,32 +78,36 @@ def _lru_set(cache: OrderedDict, key: Any, value: Any, max_keys: int = 128) -> N
         cache.popitem(last=False)
 
 
-def _db_cache_get(cache_key: str, max_age_seconds: float):
+def _db_cache_get(cache_key: str, max_age_seconds: float, *, include_age: bool = False):
+    safe_key = _bounded_cache_key(cache_key)
     try:
         with get_db().session_scope() as session:
-            row = session.get(MetadataCacheRecord, cache_key)
+            row = session.get(MetadataCacheRecord, safe_key)
             if row and isinstance(row.payload_json, dict):
                 ts = float(row.payload_json.get("_ts") or 0)
-                if (time.time() - ts) < max_age_seconds:
+                age = time.time() - ts
+                if age < max_age_seconds:
                     data = row.payload_json.get("data")
                     if isinstance(data, dict):
-                        return copy.deepcopy(data)
+                        copied = copy.deepcopy(data)
+                        return (copied, age) if include_age else copied
     except Exception:
         pass
-    return None
+    return (None, 0.0) if include_age else None
 
 
 def _db_cache_set(cache_key: str, data: dict) -> None:
+    safe_key = _bounded_cache_key(cache_key)
     try:
         payload = {"_ts": time.time(), "data": data}
         now_iso = _now()
         with get_db().session_scope() as session:
-            row = session.get(MetadataCacheRecord, cache_key)
+            row = session.get(MetadataCacheRecord, safe_key)
             if row:
                 row.payload_json = payload
                 row.updated_at = now_iso
             else:
-                session.add(MetadataCacheRecord(cache_key=cache_key, payload_json=payload, updated_at=now_iso))
+                session.add(MetadataCacheRecord(cache_key=safe_key, payload_json=payload, updated_at=now_iso))
     except Exception:
         pass
 
@@ -849,12 +859,13 @@ def _effective(spec, category, resource):
 
 
 async def _fold_pages(access, path, consume):
+    page_limit = 500 if getattr(access, "mode", "enrolled") == "connector" else _SUMMARY_PAGE
     token = None
     seen = set()
     for _ in range(_SUMMARY_PAGES):
-        page = await access.api_request("GET", path, params=_page_params(_SUMMARY_PAGE, token))
+        page = await access.api_request("GET", path, params=_page_params(page_limit, token))
         items = _items(page)
-        if len(items) > _SUMMARY_PAGE:
+        if len(items) > page_limit:
             raise HTTPException(502, "Kubernetes ignored the requested summary bound.")
         for item in items:
             if not isinstance(item, dict):
@@ -984,10 +995,19 @@ async def cluster_summary(refresh: bool = False, access=Depends(get_cluster_acce
             _SUMMARY_CACHE.move_to_end(key)
             return copy.deepcopy(entry[1])
         if not refresh:
-            db_cached = await asyncio.to_thread(_db_cache_get, db_summary_key, _CONNECTOR_SUMMARY_DB_TTL)
+            db_cached, age = await asyncio.to_thread(_db_cache_get, db_summary_key, _CONNECTOR_SUMMARY_DB_TTL, include_age=True)
             if db_cached is not None:
                 _SUMMARY_CACHE[key] = (time.monotonic(), copy.deepcopy(db_cached))
                 _SUMMARY_CACHE.move_to_end(key)
+                if age >= _CONNECTOR_SUMMARY_MEM_TTL and db_summary_key not in _CONNECTOR_BG_TASKS:
+                    async def _bg_refresh_summary(acc=access, k=db_summary_key) -> None:
+                        try:
+                            await cluster_summary(refresh=True, access=acc)
+                        except Exception:
+                            pass
+                        finally:
+                            _CONNECTOR_BG_TASKS.pop(k, None)
+                    _CONNECTOR_BG_TASKS[db_summary_key] = asyncio.create_task(_bg_refresh_summary())
                 return db_cached
     elif entry and time.monotonic() - entry[0] < _SUMMARY_TTL and await _cache_permitted(access, entry[1]):
         data = dict(entry[1])

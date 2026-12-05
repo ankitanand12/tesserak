@@ -33,9 +33,11 @@ import {
 } from '@mui/icons-material';
 import { Cell, Pie, PieChart, Tooltip as RechartsTooltip } from 'recharts';
 import { useNavigate } from 'react-router-dom';
+import { invalidateSwrCache, readSwrCache, writeSwrCache } from '../../utils/swrCache';
 import {
   ClusterTarget,
   clusterApi,
+  currentSwrUser,
   errorMessage,
   request,
   scopePath,
@@ -443,19 +445,38 @@ export function KubernetesFleet() {
   useEffect(() => {
     if (!clusters?.length) return;
     const abort = new AbortController();
+    const swrUser = currentSwrUser();
+    const cachedEntries: Record<string, FleetEntry> = {};
+
+    if (revision > 0) {
+      clusters.forEach((c) => invalidateSwrCache(swrUser, `k8s::${clusterApi(c)}/summary`));
+    } else {
+      clusters.forEach((c) => {
+        const cachedSummary = readSwrCache<Summary>(swrUser, `k8s::${clusterApi(c)}/summary`, 30 * 60 * 1000);
+        if (cachedSummary) {
+          cachedEntries[scopePath(c)] = { cluster: c, summary: cachedSummary };
+        }
+      });
+      if (Object.keys(cachedEntries).length > 0) {
+        setBatch({ source: clusters, entries: cachedEntries });
+      }
+    }
+
     let index = 0;
     const worker = async () => {
       while (!abort.signal.aborted && index < clusters.length) {
         const cluster = clusters[index++];
+        const summaryPath = `${clusterApi(cluster)}/summary`;
+        const fetchUrl = revision > 0 ? `${summaryPath}?refresh=true` : summaryPath;
         let entry: FleetEntry;
         try {
-          entry = {
-            cluster,
-            summary: await request<Summary>(`${clusterApi(cluster)}/summary`, { signal: abort.signal }),
-          };
+          const summary = await request<Summary>(fetchUrl, { signal: abort.signal });
+          writeSwrCache(swrUser, `k8s::${summaryPath}`, summary);
+          entry = { cluster, summary };
         } catch (e) {
           if (abort.signal.aborted) return;
-          entry = { cluster, error: errorMessage(e) };
+          const fallbackCached = cachedEntries[scopePath(cluster)];
+          entry = fallbackCached ? fallbackCached : { cluster, error: errorMessage(e) };
         }
         if (!abort.signal.aborted) {
           setBatch((prev) => ({
@@ -470,12 +491,22 @@ export function KubernetesFleet() {
     };
     for (let i = 0; i < Math.min(3, clusters.length); ++i) void worker();
     return () => abort.abort();
-  }, [clusters]);
+  }, [clusters, revision]);
 
-  const entries = useMemo(
-    () => (batch?.source === clusters && batch ? batch.entries : {}),
-    [batch, clusters]
-  );
+  const entries = useMemo(() => {
+    if (!clusters?.length) return {};
+    if (batch?.source === clusters && batch) return batch.entries;
+    if (revision === 0) {
+      const swrUser = currentSwrUser();
+      const hydrated: Record<string, FleetEntry> = {};
+      clusters.forEach((c) => {
+        const cached = readSwrCache<Summary>(swrUser, `k8s::${clusterApi(c)}/summary`, 30 * 60 * 1000);
+        if (cached) hydrated[scopePath(c)] = { cluster: c, summary: cached };
+      });
+      if (Object.keys(hydrated).length > 0) return hydrated;
+    }
+    return {};
+  }, [batch, clusters, revision]);
   const summaries = Object.values(entries).flatMap((entry) => (entry.summary ? [entry.summary] : []));
 
   const visible = useMemo(() => {

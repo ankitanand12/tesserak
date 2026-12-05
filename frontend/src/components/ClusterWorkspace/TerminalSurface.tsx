@@ -94,7 +94,7 @@ export default function TerminalSurface({
     const term = new Terminal({
       cursorBlink: true,
       scrollback: 2000,
-      screenReaderMode: true,
+      screenReaderMode: false,
       fontSize: 13.5,
       fontFamily: '"JetBrains Mono", "Fira Code", Menlo, Monaco, "Courier New", monospace',
       theme: { background: '#09090b', foreground: '#f1f5f9', cursor: '#60a5fa' },
@@ -105,8 +105,27 @@ export default function TerminalSurface({
     term.loadAddon(fit);
     term.open(host.current);
 
+    const core = (term as unknown as {
+      _core?: {
+        viewport?: { syncScrollArea?: (...args: unknown[]) => void };
+        _renderService?: { _renderer?: { value?: unknown } };
+      };
+    })._core;
+    if (core?.viewport?.syncScrollArea) {
+      const origSyncScrollArea = core.viewport.syncScrollArea.bind(core.viewport);
+      core.viewport.syncScrollArea = (...args: unknown[]) => {
+        if (disposedRef.current || !core._renderService?._renderer?.value) return;
+        try {
+          origSyncScrollArea(...args);
+        } catch {
+          // Ignore xterm Viewport.syncScrollArea race when renderer is disposing
+        }
+      };
+    }
+
     const safeFit = () => {
       if (disposedRef.current || !host.current) return;
+      if (core && !core._renderService?._renderer?.value) return;
       if (host.current.offsetWidth <= 0 || host.current.offsetHeight <= 0) return;
       try {
         fit.fit();
@@ -209,6 +228,9 @@ export default function TerminalSurface({
       observer.disconnect();
       keypress.dispose();
       resize.dispose();
+      if (core?.viewport) {
+        core.viewport.syncScrollArea = () => {};
+      }
       if (socket) {
         socket.onopen = null;
         socket.onclose = null;

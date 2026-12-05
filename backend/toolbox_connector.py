@@ -25,12 +25,12 @@ from k8s_ws import TERMINAL_SUBPROTOCOL, relay_k8s_exec
 
 log = logging.getLogger("tesserak.toolbox.connector")
 _OPTIONS_CACHE: dict[str, tuple[float, tuple[list[str], list[str]]]] = {}
-_OPTIONS_MEM_TTL = 60.0
-_OPTIONS_DB_TTL = 180.0
+_OPTIONS_MEM_TTL = 120.0
+_OPTIONS_DB_TTL = 600.0
 
-IDLE_TIMEOUT_SECONDS = 300  # 5 minutes inactivity expiration
+IDLE_TIMEOUT_SECONDS = 300  # 5 minutes inactivity expiration (starts once pod is ready/interactive)
 HARD_TIMEOUT_SECONDS = 3600
-START_TIMEOUT_SECONDS = 180
+START_TIMEOUT_SECONDS = 900  # Allow up to 15 minutes for node provisioning and image pulls
 TICKET_TTL_SECONDS = 25
 DEAD_STATUSES = {"ended", "expired", "failed"}
 
@@ -169,22 +169,32 @@ class ConnectorSessionRecord(ConnectorBase):
 
     @property
     def deadline(self) -> float:
+        if self.status == "starting":
+            return float(self.created_at) + START_TIMEOUT_SECONDS
         return min(float(self.last_activity) + IDLE_TIMEOUT_SECONDS, float(self.hard_deadline))
 
     def is_expired(self, now: Optional[float] = None) -> bool:
         ts = now if now is not None else time.time()
         if self.status in DEAD_STATUSES:
             return True
+        if self.status == "starting":
+            return ts >= float(self.created_at) + START_TIMEOUT_SECONDS
         if ts >= self.deadline:
-            return True
-        if self.status == "starting" and ts >= float(self.created_at) + START_TIMEOUT_SECONDS:
             return True
         return False
 
     def snapshot(self, now: Optional[float] = None) -> dict[str, Any]:
         ts = now if now is not None else time.time()
+        is_starting = self.status == "starting"
         dl = self.deadline
-        remaining = max(0, int(dl - ts)) if self.status not in DEAD_STATUSES else 0
+        if is_starting:
+            remaining = None
+            idle_iso = None
+            idle_ts = None
+        else:
+            remaining = max(0, int(dl - ts)) if self.status not in DEAD_STATUSES else 0
+            idle_iso = _iso_from_ts(dl)
+            idle_ts = dl
         return {
             "id": self.id,
             "mode": "connector",
@@ -203,8 +213,8 @@ class ConnectorSessionRecord(ConnectorBase):
             "podUid": self.pod_uid,
             "cleanupPending": self.status in DEAD_STATUSES and not self.cleanup_done,
             "idleSeconds": IDLE_TIMEOUT_SECONDS,
-            "idleDeadline": _iso_from_ts(dl),
-            "idleDeadlineTs": dl,
+            "idleDeadline": idle_iso,
+            "idleDeadlineTs": idle_ts,
             "remainingSeconds": remaining,
             "events": list(self.events_json or []),
             "manifest": self.manifest_json,
@@ -518,13 +528,14 @@ async def _expire_idle_sessions_once() -> None:
         for row in rows:
             changed = False
             if row.status not in DEAD_STATUSES:
-                if now >= row.deadline:
+                if row.status == "starting":
+                    if now >= float(row.created_at) + START_TIMEOUT_SECONDS:
+                        row.status = "failed"
+                        row.reason = "Terminal pod startup timed out."
+                        changed = True
+                elif now >= row.deadline:
                     row.status = "expired"
                     row.reason = "Session expired after 5 minutes of inactivity."
-                    changed = True
-                elif row.status == "starting" and now >= float(row.created_at) + START_TIMEOUT_SECONDS:
-                    row.status = "failed"
-                    row.reason = "Terminal pod startup timed out."
                     changed = True
             if row.status in DEAD_STATUSES and not row.cleanup_done:
                 to_cleanup.append((

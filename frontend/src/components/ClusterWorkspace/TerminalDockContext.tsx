@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { Chip } from '@mui/material';
 import { ClusterTarget, errorMessage, request, workspacePath } from './api';
 import { QueuedCommand, TerminalStatusFrame } from './TerminalSurface';
 
@@ -79,6 +80,73 @@ export function formatIdleCountdown(seconds: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+export interface IdleCountdownChipProps {
+  status?: string;
+  idleDeadline?: string;
+  compact?: boolean;
+  isConnector?: boolean;
+  size?: 'small' | 'medium';
+}
+
+/** Leaf 1Hz countdown chip so idle timer ticks never re-render the app shell or xterm canvas. */
+export const IdleCountdownChip: React.FC<IdleCountdownChipProps> = ({
+  status,
+  idleDeadline,
+  compact = false,
+  isConnector = true,
+  size = 'small',
+}) => {
+  const [now, setNow] = useState(Date.now);
+  const counting = status === 'ready' && Boolean(idleDeadline);
+
+  useEffect(() => {
+    if (!counting) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [counting, idleDeadline]);
+
+  if (status === 'starting') {
+    return (
+      <Chip
+        size={size}
+        color="warning"
+        variant={compact ? 'filled' : 'outlined'}
+        label={compact ? 'Starting pod · idle paused' : 'Provisioning pod · idle timer starts once ready'}
+        sx={compact ? { height: 22, fontWeight: 700 } : undefined}
+      />
+    );
+  }
+
+  if (!counting || !idleDeadline) return null;
+
+  const remain = Math.max(0, Math.ceil((Date.parse(idleDeadline) - now) / 1000));
+  const countdown = formatIdleCountdown(remain);
+  const label = compact
+    ? `Idle ${countdown}`
+    : isConnector
+    ? `Idle timeout: ${countdown} (Idle time left: ${remain}s)`
+    : `Idle time left: ${remain}s`;
+
+  return (
+    <Chip
+      size={size}
+      color={remain <= 45 ? 'warning' : 'default'}
+      label={label}
+      sx={
+        compact
+          ? {
+              height: 22,
+              bgcolor: remain <= 45 ? undefined : 'rgba(255,255,255,0.1)',
+              color: '#e2e8f0',
+              fontWeight: 700,
+            }
+          : undefined
+      }
+    />
+  );
+};
+
 export function buildTerminalBanner(session: TerminalSession | undefined, shell: 'bash' | 'sh'): string[] {
   if (!session) return [];
   return [
@@ -108,7 +176,6 @@ interface TerminalDockContextValue {
   dockTall: boolean;
   reconnectSeq: number;
   commandQueue: QueuedCommand | null;
-  remainSeconds: number | null;
   workspaceUrl: string | null;
   bindWorkspace: (params: {
     cluster: ClusterTarget;
@@ -125,6 +192,7 @@ interface TerminalDockContextValue {
   setConfirmEnd: (open: boolean) => void;
   endSession: () => Promise<void>;
   setDockState: (next: DockState) => void;
+  dismissDock: () => void;
   setDockTall: React.Dispatch<React.SetStateAction<boolean>>;
   queueCommand: (cmd: string) => void;
   handleWsStatus: (frame: TerminalStatusFrame) => void;
@@ -166,7 +234,6 @@ export const TerminalDockProvider: React.FC<{
   const [dockTall, setDockTall] = useState(false);
   const [reconnectSeq, setReconnectSeq] = useState(0);
   const [commandQueue, setCommandQueue] = useState<QueuedCommand | null>(null);
-  const [clock, setClock] = useState(Date.now);
 
   const root = base ? `${base}/terminal` : '';
   const rootRef = useRef(root);
@@ -225,7 +292,11 @@ export const TerminalDockProvider: React.FC<{
     const wasTerminal = prev.endsWith('/terminal');
     const isTerminal = curr.endsWith('/terminal');
     if (wasTerminal && !isTerminal && sessionRef.current) {
-      setDockState((d) => (d === 'expanded' ? 'minimized' : d));
+      if (isTerminalSessionEnded(sessionRef.current.status)) {
+        setDockState('hidden');
+      } else {
+        setDockState((d) => (d === 'expanded' ? 'minimized' : d));
+      }
     } else if (isTerminal && sessionRef.current && !isTerminalSessionEnded(sessionRef.current.status)) {
       if (cluster && curr === workspacePath(cluster, 'terminal')) {
         setDockState('expanded');
@@ -239,7 +310,20 @@ export const TerminalDockProvider: React.FC<{
     setOptionsLoading(true);
     setOptionsError('');
     try {
-      const opts = await request<TerminalOptions>(`${currentRoot}/options${force ? '?refresh=true' : ''}`);
+      const url = `${currentRoot}/options${force ? '?refresh=true' : ''}`;
+      let opts: TerminalOptions;
+      try {
+        opts = await request<TerminalOptions>(url);
+      } catch (firstErr) {
+        const msg = errorMessage(firstErr);
+        const transient =
+          firstErr instanceof TypeError ||
+          /failed to fetch|networkerror|load failed|502|503|504|gateway|timed out/i.test(msg);
+        if (!transient) throw firstErr;
+        await new Promise((r) => setTimeout(r, 450));
+        if (!aliveRef.current || rootRef.current !== currentRoot) return null;
+        opts = await request<TerminalOptions>(url);
+      }
       if (!aliveRef.current || rootRef.current !== currentRoot) return null;
       settingsRef.current = opts;
       setSettings(opts);
@@ -443,10 +527,12 @@ export const TerminalDockProvider: React.FC<{
       }
 
       if (initialNode && initialNode !== configRef.current.node) {
-        setConfig((prev) => ({ ...prev, node: initialNode }));
+        configRef.current = { ...configRef.current, node: initialNode };
+        setConfig(configRef.current);
       }
       if (nsHint && nsHint !== configRef.current.namespace && !sessionRef.current) {
-        setConfig((prev) => ({ ...prev, namespace: nsHint }));
+        configRef.current = { ...configRef.current, namespace: nsHint };
+        setConfig(configRef.current);
       }
 
       if (launchIntent > 0) {
@@ -474,10 +560,13 @@ export const TerminalDockProvider: React.FC<{
     if (!path || !polling) return;
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
+    let pollFailures = 0;
     const update = async () => {
       try {
         const next = await request<TerminalSession>(path, { signal: abort.signal });
         if (!abort.signal.aborted) {
+          pollFailures = 0;
+          setError((prev) => (prev.startsWith('Terminal status sync') ? '' : prev));
           sessionRef.current = next;
           setSession(next);
           if (isTerminalSessionEnded(next.status)) {
@@ -486,8 +575,20 @@ export const TerminalDockProvider: React.FC<{
         }
       } catch (e) {
         if (!abort.signal.aborted) {
-          setError(errorMessage(e));
-          setConnected(false);
+          const msg = errorMessage(e);
+          if (/^(404|410)\b|not found|gone/i.test(msg)) {
+            setSession((prev) => {
+              const ended = prev ? { ...prev, status: 'ended', reason: msg } : prev;
+              sessionRef.current = ended;
+              return ended;
+            });
+            setConnected(false);
+            return;
+          }
+          pollFailures += 1;
+          if (pollFailures >= 3) {
+            setError(`Terminal status sync interrupted (${msg}). Retrying automatically...`);
+          }
         }
       }
       if (!abort.signal.aborted) timer = setTimeout(update, 2500);
@@ -498,12 +599,6 @@ export const TerminalDockProvider: React.FC<{
       clearTimeout(timer);
     };
   }, [path, polling]);
-
-  useEffect(() => {
-    if (!active) return;
-    const timer = setInterval(() => setClock(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [active]);
 
   const endSession = useCallback(async () => {
     if (!path || busyRef.current) return;
@@ -517,9 +612,7 @@ export const TerminalDockProvider: React.FC<{
         setSession(last);
         setConnected(false);
         setConfirmEnd(false);
-        if (!pathnameRef.current.endsWith('/terminal')) {
-          setDockState('hidden');
-        }
+        setDockState('hidden');
       }
     } catch (e) {
       if (aliveRef.current) {
@@ -573,49 +666,81 @@ export const TerminalDockProvider: React.FC<{
     setCommandQueue((prev) => ({ seq: (prev?.seq || 0) + 1, command }));
   }, []);
 
-  const remainSeconds = session?.idleDeadline
-    ? Math.max(0, Math.ceil((Date.parse(session.idleDeadline) - clock) / 1000))
-    : null;
+  const dismissDock = useCallback(() => setDockState('hidden'), []);
+  const clearError = useCallback(() => setError(''), []);
 
   const workspaceUrl = useMemo(
     () => (cluster ? workspacePath(cluster, 'terminal') : null),
     [cluster]
   );
 
-  const value: TerminalDockContextValue = {
-    cluster,
-    base,
-    root,
-    settings,
-    optionsLoading,
-    optionsError,
-    config,
-    session,
-    active,
-    connected,
-    busy,
-    error,
-    confirmEnd,
-    dockState,
-    dockTall,
-    reconnectSeq,
-    commandQueue,
-    remainSeconds,
-    workspaceUrl,
-    bindWorkspace,
-    refreshOptions,
-    updateConfig,
-    start,
-    reconnect,
-    setConfirmEnd,
-    endSession,
-    setDockState,
-    setDockTall,
-    queueCommand,
-    handleWsStatus,
-    handleWsDisconnect,
-    clearError: () => setError(''),
-  };
+  const value = useMemo<TerminalDockContextValue>(
+    () => ({
+      cluster,
+      base,
+      root,
+      settings,
+      optionsLoading,
+      optionsError,
+      config,
+      session,
+      active,
+      connected,
+      busy,
+      error,
+      confirmEnd,
+      dockState,
+      dockTall,
+      reconnectSeq,
+      commandQueue,
+      workspaceUrl,
+      bindWorkspace,
+      refreshOptions,
+      updateConfig,
+      start,
+      reconnect,
+      setConfirmEnd,
+      endSession,
+      setDockState,
+      dismissDock,
+      setDockTall,
+      queueCommand,
+      handleWsStatus,
+      handleWsDisconnect,
+      clearError,
+    }),
+    [
+      cluster,
+      base,
+      root,
+      settings,
+      optionsLoading,
+      optionsError,
+      config,
+      session,
+      active,
+      connected,
+      busy,
+      error,
+      confirmEnd,
+      dockState,
+      dockTall,
+      reconnectSeq,
+      commandQueue,
+      workspaceUrl,
+      bindWorkspace,
+      refreshOptions,
+      updateConfig,
+      start,
+      reconnect,
+      endSession,
+      dismissDock,
+      queueCommand,
+      handleWsStatus,
+      handleWsDisconnect,
+      clearError,
+    ]
+  );
 
   return <TerminalDockContext.Provider value={value}>{children}</TerminalDockContext.Provider>;
 };

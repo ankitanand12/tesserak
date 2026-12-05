@@ -30,6 +30,10 @@ const ClusterListManager: React.FC<ClusterListManagerProps> = ({ children }) => 
 
   const fetchClusters = useCallback(
     async (force: boolean = false) => {
+      if (!userEmail) {
+        setLoading(false);
+        return;
+      }
       const cached = readSwrCache<Cluster[]>(userEmail, 'clusters');
       if (cached !== undefined) {
         setClusters(cached);
@@ -39,13 +43,11 @@ const ClusterListManager: React.FC<ClusterListManagerProps> = ({ children }) => 
       }
 
       try {
+        const url = force ? apiUrl('/clusters?refresh=true') : apiUrl('/clusters');
         const list = await fetchWithSwr<Cluster[]>(
           userEmail,
           'clusters',
           async () => {
-            const url = force
-              ? apiUrl('/clusters?refresh=true')
-              : apiUrl('/clusters');
             const response = await fetch(url, {
               headers: {
                 'x-user-email': userEmail,
@@ -55,7 +57,7 @@ const ClusterListManager: React.FC<ClusterListManagerProps> = ({ children }) => 
 
             if (!response.ok) {
               if (response.status === 400) {
-                return [];
+                throw new Error('NO_CONNECTOR');
               }
               throw new Error('Failed to fetch clusters');
             }
@@ -69,6 +71,13 @@ const ClusterListManager: React.FC<ClusterListManagerProps> = ({ children }) => 
         setError(null);
         setLastUpdated(new Date());
       } catch (err: any) {
+        if (err?.message === 'NO_CONNECTOR') {
+          if (readSwrCache<Cluster[]>(userEmail, 'clusters') === undefined) {
+            setClusters([]);
+          }
+          setError(null);
+          return;
+        }
         if (readSwrCache<Cluster[]>(userEmail, 'clusters') === undefined) {
           setError(err?.message || 'Unable to reach EKS cluster service');
         }

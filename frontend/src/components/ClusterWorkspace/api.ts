@@ -45,7 +45,7 @@ export const errorMessage = (error: unknown) =>
 
 type ReadResult<T> = { data?: T; error?: string; loading: boolean };
 
-function currentSwrUser(): string {
+export function currentSwrUser(): string {
   try {
     return (typeof localStorage !== 'undefined' && localStorage.getItem('currentUser')) || 'anon';
   } catch {
@@ -79,7 +79,7 @@ export function useClusterRead<T>(url: string | null, revision = 0): ReadResult<
   const swrEligible = isSwrCacheableUrl(url);
   const swrUser = currentSwrUser();
   const swrKey = url ? `k8s::${url}` : '';
-  const initialCached = swrEligible && revision === 0 ? readSwrCache<T>(swrUser, swrKey) : undefined;
+  const initialCached = swrEligible && revision === 0 ? readSwrCache<T>(swrUser, swrKey, 30 * 60 * 1000) : undefined;
 
   const [result, setResult] = useState<{ key: string; data?: T; error?: string } | undefined>(() =>
     initialCached !== undefined ? { key, data: initialCached } : undefined
@@ -94,7 +94,7 @@ export function useClusterRead<T>(url: string | null, revision = 0): ReadResult<
     if (revision > 0 && swrEligible) {
       invalidateSwrCache(user, cacheKey);
     } else if (swrEligible) {
-      const cached = readSwrCache<T>(user, cacheKey);
+      const cached = readSwrCache<T>(user, cacheKey, 30 * 60 * 1000);
       if (cached !== undefined) {
         setResult((prev) => (prev?.key === key && prev.data !== undefined ? prev : { key, data: cached }));
       }

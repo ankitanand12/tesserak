@@ -598,8 +598,9 @@ _CONNECTOR_STATE = StateManager(base_path="cluster_states")
 _DESCRIBE_CACHE: dict[tuple[str, str, str, str], tuple[float, dict]] = {}
 _DESCRIBE_TTL = 45.0
 _FLEET_CACHE: dict[str, tuple[float, list[dict]]] = {}
-_FLEET_MEMORY_TTL = 45.0
-_FLEET_DB_TTL = 120.0
+_FLEET_MEMORY_TTL = 60.0
+_FLEET_DB_TTL = 600.0
+_FLEET_REVALIDATE_TASKS: dict[str, asyncio.Task] = {}
 _CONNECTOR_HTTP_CLIENTS: "OrderedDict[tuple[int, str, str], httpx.AsyncClient]" = OrderedDict()
 _CONNECTOR_MAX_CLIENTS = 24
 _CONNECTOR_JSON_BYTES = 16 * 1024 * 1024
@@ -679,9 +680,19 @@ async def _list_connector_clusters(user_email: str, *, refresh: bool = False) ->
                 row = session.get(MetadataCacheRecord, db_key)
                 if row and isinstance(row.payload_json, dict):
                     cached_at = float(row.payload_json.get("ts") or 0)
+                    age = time.time() - cached_at
                     items = row.payload_json.get("clusters")
-                    if isinstance(items, list) and (time.time() - cached_at) < _FLEET_DB_TTL:
+                    if isinstance(items, list) and age < _FLEET_DB_TTL:
                         _FLEET_CACHE[clean_email] = (now_mono + _FLEET_MEMORY_TTL, items)
+                        if age >= _FLEET_MEMORY_TTL and clean_email not in _FLEET_REVALIDATE_TASKS:
+                            async def _bg_refresh_fleet(em: str = clean_email) -> None:
+                                try:
+                                    await _list_connector_clusters(em, refresh=True)
+                                except Exception:
+                                    pass
+                                finally:
+                                    _FLEET_REVALIDATE_TASKS.pop(em, None)
+                            _FLEET_REVALIDATE_TASKS[clean_email] = asyncio.create_task(_bg_refresh_fleet())
                         return items
         except Exception:
             pass

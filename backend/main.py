@@ -1667,8 +1667,8 @@ async def list_clusters(
                     if db_row and isinstance(db_row.payload_json, dict):
                         ts = float(db_row.payload_json.get("_ts") or 0)
                         items = db_row.payload_json.get("clusters")
-                        if isinstance(items, list) and (time.time() - ts) < 120.0:
-                            _CLUSTER_LIST_CACHE[cache_key] = (time.monotonic() + 45.0, items)
+                        if isinstance(items, list) and (time.time() - ts) < 300.0:
+                            _CLUSTER_LIST_CACHE[cache_key] = (time.monotonic() + 60.0, items)
                             return items
             except Exception:
                 pass
@@ -1677,7 +1677,7 @@ async def list_clusters(
 
         _, _, resolved_account_id = await connection_manager.test_connection(connection, use_cache=not refresh)
         clusters = await asyncio.to_thread(_list_clusters_sync, connection, x_user_email, resolved_account_id)
-        _CLUSTER_LIST_CACHE[cache_key] = (time.monotonic() + 45.0, clusters)
+        _CLUSTER_LIST_CACHE[cache_key] = (time.monotonic() + 60.0, clusters)
         try:
             serialized = [c.model_dump() if hasattr(c, "model_dump") else dict(c) for c in clusters]
             with get_db().session_scope() as session:

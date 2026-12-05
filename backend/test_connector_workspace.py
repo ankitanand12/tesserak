@@ -126,7 +126,11 @@ class FakeConnectorAccess:
             obj = {**(json or {}), "metadata": meta}
             if path.endswith("/pods"):
                 ns = path.split("/")[4]
-                obj["status"] = {"phase": "Running", "containerStatuses": [{"name": tc.CONTAINER_NAME, "ready": True}]}
+                ready = getattr(self, "pod_ready", True)
+                obj["status"] = {
+                    "phase": "Running" if ready else "Pending",
+                    "containerStatuses": [{"name": tc.CONTAINER_NAME, "ready": bool(ready)}],
+                }
                 self.objects[("v1", "pods", ns, meta["name"])] = obj
                 self.events.append({"type": "Normal", "reason": "Started", "message": f"Started {meta['name']}", "involvedObject": {"uid": meta["uid"]}})
             elif path.endswith("/configmaps"):
@@ -242,6 +246,35 @@ class ConnectorWorkspaceTests(unittest.TestCase):
         self.assertNotEqual(s2["id"], s1["id"])
         self.assertEqual(s2["image"], "quay.io/devtron/k9s-k8s-utils:latest")
         self.assertEqual(s2["status"], "ready")
+
+    def test_starting_pod_waits_beyond_5m_and_starts_idle_timer_once_ready(self):
+        self.access.pod_ready = False
+        s1 = self.client.post(f"{self.base}/terminal/sessions", json={
+            "preset": "ubuntu",
+            "namespace": "default",
+        }).json()
+        self.assertEqual(s1["status"], "starting")
+        self.assertIsNone(s1["idleDeadline"])
+        self.assertIsNone(s1["remainingSeconds"])
+
+        # Advance 400s (>300s idle limit) while still Pending/starting -> must NOT expire!
+        with tc._db_session() as db:
+            rec = db.get(tc.ConnectorSessionRecord, s1["id"])
+            rec.created_at = time.time() - 400
+            rec.last_activity = time.time() - 400
+            db.commit()
+        still_starting = self.client.get(f"{self.base}/terminal/sessions/{s1['id']}").json()
+        self.assertEqual(still_starting["status"], "starting")
+        self.assertIsNone(still_starting["idleDeadline"])
+
+        # Pod becomes ready -> transitions to ready & starts fresh 300s idle countdown
+        pod_obj = self.access.objects[("v1", "pods", "default", s1["podName"])]
+        pod_obj["status"] = {"phase": "Running", "containerStatuses": [{"name": tc.CONTAINER_NAME, "ready": True}]}
+        became_ready = self.client.get(f"{self.base}/terminal/sessions/{s1['id']}").json()
+        self.assertEqual(became_ready["status"], "ready")
+        self.assertIsNotNone(became_ready["idleDeadline"])
+        self.assertGreater(became_ready["remainingSeconds"], 250)
+        self.assertLessEqual(became_ready["remainingSeconds"], 300)
 
     def test_fleet_discovery_uses_state_manager_caches_and_supports_refresh(self):
         fake_state = SimpleNamespace(

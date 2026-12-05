@@ -95,15 +95,19 @@ class ConnectionManager:
             error_message = str(e)
             if "InvalidClientTokenId" in error_message:
                 result = (False, "Invalid AWS Access Key ID", None)
+                if use_cache:
+                    self._sts_cache[cache_key] = (time.monotonic() + 10.0, *result)
             elif "SignatureDoesNotMatch" in error_message:
                 result = (False, "Invalid AWS Secret Access Key", None)
+                if use_cache:
+                    self._sts_cache[cache_key] = (time.monotonic() + 10.0, *result)
             elif "InvalidAccessKeyId" in error_message:
                 result = (False, "Invalid AWS Access Key ID", None)
+                if use_cache:
+                    self._sts_cache[cache_key] = (time.monotonic() + 10.0, *result)
             else:
                 print(f"Connection test failed: {error_message}")
                 result = (False, f"Connection failed: {error_message}", None)
-            if use_cache:
-                self._sts_cache[cache_key] = (time.monotonic() + 10.0, *result)
             return result
 
     def _upsert_connection_sync(

@@ -236,3 +236,81 @@ test('persistent minimizable bottom dock keeps terminal alive when navigating aw
   expect(await screen.findByText('Terminal stream')).toBeVisible();
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
 });
+
+test('displays Auto select node, pauses idle timer while starting, and dismisses dock on end', async () => {
+  const clusterObj = { accountId: '111111111111', region: 'us-east-1', name: 'demo' };
+  const connectorSettings = {
+    enabled: true,
+    mode: 'connector',
+    presets: [
+      { id: 'ubuntu', label: 'Ubuntu: Kubernetes utilities', image: 'quay.io/devtron/ubuntu-k8s-utils:latest', defaultShell: 'bash', available: true },
+    ],
+    namespaces: ['default'],
+    nodes: ['ip-10-0-0-1.ec2.internal'],
+    accessLevel: 'admin',
+    idleSeconds: 300,
+    hostingNamespace: 'default',
+    activeSession: null,
+  };
+  let ended = false;
+  const fetcher = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/options')) return json(connectorSettings);
+    if (url.endsWith('/sessions') && init?.method === 'POST') {
+      return json({
+        ...session,
+        id: 'start-1',
+        mode: 'connector',
+        status: 'starting',
+        podName: 'tesserak-term-start1',
+        image: 'quay.io/devtron/ubuntu-k8s-utils:latest',
+        namespace: 'default',
+        idleDeadline: null,
+      });
+    }
+    if (url.endsWith('/sessions/start-1') && init?.method === 'DELETE') {
+      ended = true;
+      return json({
+        ...session,
+        id: 'start-1',
+        mode: 'connector',
+        status: 'ended',
+        image: 'quay.io/devtron/ubuntu-k8s-utils:latest',
+        namespace: 'default',
+        idleDeadline: null,
+      });
+    }
+    if (url.endsWith('/sessions/start-1')) {
+      return json({
+        ...session,
+        id: 'start-1',
+        mode: 'connector',
+        status: ended ? 'ended' : 'starting',
+        podName: 'tesserak-term-start1',
+        image: 'quay.io/devtron/ubuntu-k8s-utils:latest',
+        namespace: 'default',
+        idleDeadline: null,
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  global.fetch = fetcher;
+
+  const terminalPath = '/clusters/111111111111/us-east-1/demo/terminal';
+  render(
+    <TerminalDockProvider userEmail="devops@tesserak.io" currentPathname={terminalPath}>
+      <ClusterToolbox cluster={clusterObj} base={base} namespace="default" launchIntent={1} consumeIntent={jest.fn()} />
+      <GlobalTerminalDrawer currentPathname={terminalPath} onNavigate={jest.fn()} />
+    </TerminalDockProvider>
+  );
+
+  expect(await screen.findByText('Provisioning pod · idle timer starts once ready')).toBeVisible();
+  expect(screen.getByText('Starting pod · idle paused')).toBeVisible();
+  expect(screen.getByText('Auto select')).toBeVisible();
+
+  fireEvent.click(screen.getByRole('button', { name: 'End' }));
+  const dialog = await screen.findByRole('dialog');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'End session' }));
+
+  await waitFor(() => expect(screen.queryByRole('region', { name: 'Persistent cluster terminal dock' })).not.toBeInTheDocument());
+});

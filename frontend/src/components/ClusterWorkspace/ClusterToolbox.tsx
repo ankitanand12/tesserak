@@ -38,7 +38,7 @@ import TerminalSurface, { QueuedCommand, TerminalStatusFrame } from './TerminalS
 import {
   TERMINAL_QUICK_COMMANDS,
   buildTerminalBanner,
-  formatIdleCountdown,
+  IdleCountdownChip,
   isTerminalSessionEnded,
   TerminalLaunchConfig,
   TerminalOptions,
@@ -116,7 +116,6 @@ export default function ClusterToolbox({
   const [localBusy, setLocalBusy] = useState(false);
   const [localConfirm, setLocalConfirm] = useState(false);
   const [localConnected, setLocalConnected] = useState(false);
-  const [localClock, setLocalClock] = useState(Date.now);
   const [localCommandQueue, setLocalCommandQueue] = useState<QueuedCommand | null>(null);
   const [localReconnectSeq, setLocalReconnectSeq] = useState(0);
 
@@ -256,12 +255,6 @@ export default function ClusterToolbox({
     };
   }, [localPath, localPolling]);
 
-  useEffect(() => {
-    if (!localActive || dock) return;
-    const timer = setInterval(() => setLocalClock(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [localActive, dock]);
-
   const updateLocalConfig = (patch: Partial<TerminalLaunchConfig>, options?: { autoApply?: boolean }) => {
     let nextCfg = { ...localConfig, ...patch };
     if (patch.pickedImage !== undefined) setLocalPickedImage(patch.pickedImage);
@@ -380,12 +373,6 @@ export default function ClusterToolbox({
     [settings?.presets, effectivePresetId]
   );
 
-  const remain = dock
-    ? dock.remainSeconds
-    : localSession?.idleDeadline
-    ? Math.max(0, Math.ceil((Date.parse(localSession.idleDeadline) - localClock) / 1000))
-    : null;
-
   const updateCfg = dock ? dock.updateConfig : updateLocalConfig;
   const launchPod = (forceNew = false) => (dock ? dock.start(forceNew) : startLocal(forceNew));
   const reconnectStream = () => {
@@ -478,15 +465,11 @@ export default function ClusterToolbox({
                   }
                 />
               )}
-              {active && remain != null && (
-                <Chip
-                  size="small"
-                  label={
-                    isConnector
-                      ? `Idle timeout: ${formatIdleCountdown(remain)} (Idle time left: ${remain}s)`
-                      : `Idle time left: ${remain}s`
-                  }
-                  color={remain <= 45 ? 'warning' : 'default'}
+              {active && (
+                <IdleCountdownChip
+                  status={session?.status}
+                  idleDeadline={session?.idleDeadline}
+                  isConnector={isConnector}
                 />
               )}
               {isConnector && active && (
@@ -505,6 +488,11 @@ export default function ClusterToolbox({
                 disabled={lockPodFields}
                 value={config.node}
                 onChange={(e) => updateCfg({ node: e.target.value })}
+                InputLabelProps={{ shrink: true }}
+                SelectProps={{
+                  displayEmpty: true,
+                  renderValue: (v) => (v ? String(v) : 'Auto select'),
+                }}
               >
                 <MenuItem value="">Auto select</MenuItem>
                 {settings.nodes.map((n) => (
