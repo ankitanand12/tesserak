@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v1.2.0] - 2026-12-06
+
 ### Added
 - **2026-12-06** — Consolidated Kubernetes fleet summary & background warmer (`backend/cluster_explorer.py`, `backend/main.py`, `frontend/src/components/ClusterWorkspace/{Capacity.tsx,api.ts}`):
   - Added `GET /api/kubernetes/fleet-summary` (`fleet_summary`) to aggregate cluster discovery and per-cluster capacity summaries in a single bounded concurrent request (`asyncio.Semaphore(6)`), isolating per-cluster errors (`summaryError`) across both connector and enrolled modes.
