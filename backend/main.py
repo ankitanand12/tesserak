@@ -23,7 +23,7 @@ from dotenv import load_dotenv
 from auth import require_auth_if_configured
 from state_manager import StateManager
 from state_management import StateData
-from connections import ConnectionManager, Connection, ConnectionBase
+from connections import ConnectionManager, Connection, ConnectionBase, _bump_pool_epoch, get_boto_client
 from db import AwsCatalogCacheRecord, MetadataCacheRecord, get_db
 from pipelines_service import (
     _cli_env as _pip_cli_env,
@@ -55,6 +55,30 @@ connection_manager = ConnectionManager(storage_path="connections")
 AWS_FAST_CFG = Config(connect_timeout=4, read_timeout=10, retries={"max_attempts": 1})
 _EKS_META_CACHE: Dict[str, tuple[float, Any]] = {}
 _CLUSTER_LIST_CACHE: Dict[str, tuple[float, List[Any]]] = {}
+_LAST_BOTO3_CLIENT = boto3.client
+_BOTO_PATCH_LOCK = threading.Lock()
+
+
+def _pooled_boto_client(
+    service: str,
+    connection: Any,
+    *,
+    region: Optional[str] = None,
+    config: Optional[Config] = None,
+) -> Any:
+    global _LAST_BOTO3_CLIENT
+    if boto3.client is not _LAST_BOTO3_CLIENT:
+        with _BOTO_PATCH_LOCK:
+            if boto3.client is not _LAST_BOTO3_CLIENT:
+                _LAST_BOTO3_CLIENT = boto3.client
+                _bump_pool_epoch()
+    return get_boto_client(
+        service,
+        access_key=connection.accessKey,
+        secret_key=connection.secretKey,
+        region=region or getattr(connection, "region", None) or "us-east-1",
+        config=config or AWS_FAST_CFG,
+    )
 _COMMUNITY_ADDON_REPOS = {
     "ingress-nginx": {
         "repo": "kubernetes/ingress-nginx",
@@ -449,13 +473,7 @@ def _get_eks_supported_versions_sync(conn: Any, region: Optional[str] = None) ->
     if cached and cached[0] > time.monotonic():
         return cached[1]
 
-    eks = boto3.client(
-        "eks",
-        aws_access_key_id=conn.accessKey,
-        aws_secret_access_key=conn.secretKey,
-        region_name=target_region,
-        config=AWS_FAST_CFG,
-    )
+    eks = _pooled_boto_client("eks", conn, region=target_region, config=AWS_FAST_CFG)
 
     items: List[Dict[str, Any]] = []
     if hasattr(eks, "describe_cluster_versions"):
@@ -563,13 +581,7 @@ def _fetch_all_addon_versions_sync(conn: Any, eks_version: str, region: Optional
 
     def _fetch_one(frontend_id: str, addon_info: Dict[str, str]):
         aws_name = addon_info['name']
-        eks_client = boto3.client(
-            'eks',
-            aws_access_key_id=conn.accessKey,
-            aws_secret_access_key=conn.secretKey,
-            region_name=target_region,
-            config=AWS_FAST_CFG,
-        )
+        eks_client = _pooled_boto_client("eks", conn, region=target_region, config=AWS_FAST_CFG)
         paginator = eks_client.get_paginator('describe_addon_versions')
         all_versions = []
         try:
@@ -776,13 +788,7 @@ def _install_community_addon_sync(
         }
 
     if not cluster_info:
-        eks_client = boto3.client(
-            "eks",
-            aws_access_key_id=conn.accessKey,
-            aws_secret_access_key=conn.secretKey,
-            region_name=region,
-            config=AWS_FAST_CFG,
-        )
+        eks_client = _pooled_boto_client("eks", conn, region=region, config=AWS_FAST_CFG)
         cluster_info = eks_client.describe_cluster(name=cluster_name).get("cluster", {})
 
     endpoint = cluster_info.get("endpoint")
@@ -1100,11 +1106,10 @@ async def root():
     return {"message": "Tesserak | EKS Cluster Management API"}
 
 def _create_vpc_sync(conn: Any, payload: VpcCreateRequest) -> Dict[str, Any]:
-    ec2 = boto3.client(
+    ec2 = _pooled_boto_client(
         "ec2",
-        aws_access_key_id=conn.accessKey,
-        aws_secret_access_key=conn.secretKey,
-        region_name=payload.region or conn.region or "us-east-1",
+        conn,
+        region=payload.region or conn.region or "us-east-1",
         config=AWS_FAST_CFG,
     )
     vpc_cidr = (payload.cidr or "10.0.0.0/16").strip()
@@ -1245,15 +1250,10 @@ def _resolve_cluster_subnets(ec2_client, vpc_id: Optional[str], availability_zon
 
 def _create_eks_cluster_sync(conn: Any, cluster: ClusterRequest, user_email: str):
     region = cluster.region or conn.region or "us-east-1"
-    sess = boto3.Session(
-        aws_access_key_id=conn.accessKey,
-        aws_secret_access_key=conn.secretKey,
-        region_name=region,
-    )
-    sts_client = sess.client("sts", config=AWS_FAST_CFG)
-    eks_client = sess.client("eks", config=AWS_FAST_CFG)
-    ec2_client = sess.client("ec2", config=AWS_FAST_CFG)
-    iam_client = sess.client("iam", config=AWS_FAST_CFG)
+    sts_client = _pooled_boto_client("sts", conn, region=region, config=AWS_FAST_CFG)
+    eks_client = _pooled_boto_client("eks", conn, region=region, config=AWS_FAST_CFG)
+    ec2_client = _pooled_boto_client("ec2", conn, region=region, config=AWS_FAST_CFG)
+    iam_client = _pooled_boto_client("iam", conn, region=region, config=AWS_FAST_CFG)
 
     account_id = cluster.accountId or sts_client.get_caller_identity()["Account"]
 
@@ -1356,13 +1356,7 @@ async def _finalize_cluster_addons(
     if not addons and not nodegroup_req:
         return
     try:
-        eks_client = boto3.client(
-            "eks",
-            aws_access_key_id=conn.accessKey,
-            aws_secret_access_key=conn.secretKey,
-            region_name=region,
-            config=AWS_FAST_CFG,
-        )
+        eks_client = _pooled_boto_client("eks", conn, region=region, config=AWS_FAST_CFG)
         await asyncio.to_thread(
             lambda: eks_client.get_waiter("cluster_active").wait(
                 name=cluster_name,
@@ -1513,21 +1507,9 @@ def _parse_utc_naive(val: Any) -> Optional[datetime]:
 
 def _list_clusters_sync(connection: Any, x_user_email: str, account_id: Optional[str] = None) -> List[ClusterResponse]:
     region = connection.region or "us-east-1"
-    eks_client = boto3.client(
-        "eks",
-        aws_access_key_id=connection.accessKey,
-        aws_secret_access_key=connection.secretKey,
-        region_name=region,
-        config=AWS_FAST_CFG,
-    )
+    eks_client = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
     if not account_id:
-        sts_client = boto3.client(
-            "sts",
-            aws_access_key_id=connection.accessKey,
-            aws_secret_access_key=connection.secretKey,
-            region_name=region,
-            config=AWS_FAST_CFG,
-        )
+        sts_client = _pooled_boto_client("sts", connection, region=region, config=AWS_FAST_CFG)
         account_id = sts_client.get_caller_identity()["Account"]
 
     response = eks_client.list_clusters()
@@ -1557,13 +1539,7 @@ def _list_clusters_sync(connection: Any, x_user_email: str, account_id: Optional
                     pass
                 return None
 
-        local_eks = boto3.client(
-            "eks",
-            aws_access_key_id=connection.accessKey,
-            aws_secret_access_key=connection.secretKey,
-            region_name=region,
-            config=AWS_FAST_CFG,
-        )
+        local_eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
         try:
             cluster_info = local_eks.describe_cluster(name=cname)["cluster"]
             try:
@@ -2100,16 +2076,11 @@ def _merge_nodes_and_compute_allocations(
 
 def _get_cluster_details_sync(connection: Any, x_user_email: str, cluster_name: str, account_id: Optional[str] = None) -> Dict[str, Any]:
     region = connection.region or "us-east-1"
-    sess = boto3.Session(
-        aws_access_key_id=connection.accessKey,
-        aws_secret_access_key=connection.secretKey,
-        region_name=region,
-    )
-    eks = sess.client("eks", config=AWS_FAST_CFG)
-    ec2 = sess.client("ec2", config=AWS_FAST_CFG)
+    eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
+    ec2 = _pooled_boto_client("ec2", connection, region=region, config=AWS_FAST_CFG)
 
     if not account_id:
-        account_id = sess.client("sts", config=AWS_FAST_CFG).get_caller_identity()["Account"]
+        account_id = _pooled_boto_client("sts", connection, region=region, config=AWS_FAST_CFG).get_caller_identity()["Account"]
 
     local_wrapper = state_manager.get_cluster_state(x_user_email, cluster_name)
     local_state = dict(local_wrapper.get("state", local_wrapper)) if local_wrapper else None
@@ -2159,7 +2130,7 @@ def _get_cluster_details_sync(connection: Any, x_user_email: str, cluster_name: 
         ng_names = eks.list_nodegroups(clusterName=cluster_name).get("nodegroups", [])
         if not ng_names:
             return []
-        local_eks = boto3.client("eks", aws_access_key_id=connection.accessKey, aws_secret_access_key=connection.secretKey, region_name=region, config=AWS_FAST_CFG)
+        local_eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
         results = []
         for n in ng_names[:20]:
             ng = local_eks.describe_nodegroup(clusterName=cluster_name, nodegroupName=n)["nodegroup"]
@@ -2181,34 +2152,28 @@ def _get_cluster_details_sync(connection: Any, x_user_email: str, cluster_name: 
         addon_names = eks.list_addons(clusterName=cluster_name).get("addons", [])
         if not addon_names:
             return []
-        local_eks = boto3.client("eks", aws_access_key_id=connection.accessKey, aws_secret_access_key=connection.secretKey, region_name=region, config=AWS_FAST_CFG)
+        local_eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
         return [local_eks.describe_addon(clusterName=cluster_name, addonName=a)["addon"] for a in addon_names[:25]]
 
     def _fetch_fargate():
         fp_names = eks.list_fargate_profiles(clusterName=cluster_name).get("fargateProfileNames", [])
         if not fp_names:
             return []
-        local_eks = boto3.client("eks", aws_access_key_id=connection.accessKey, aws_secret_access_key=connection.secretKey, region_name=region, config=AWS_FAST_CFG)
+        local_eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
         return [local_eks.describe_fargate_profile(clusterName=cluster_name, fargateProfileName=f)["fargateProfile"] for f in fp_names[:10]]
 
     def _fetch_updates():
         upd_ids = eks.list_updates(name=cluster_name).get("updateIds", [])
         if not upd_ids:
             return []
-        local_eks = boto3.client("eks", aws_access_key_id=connection.accessKey, aws_secret_access_key=connection.secretKey, region_name=region, config=AWS_FAST_CFG)
+        local_eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
         updates = [local_eks.describe_update(name=cluster_name, updateId=uid)["update"] for uid in upd_ids[:15]]
         updates.sort(key=lambda u: str(u.get("createdAt", "")), reverse=True)
         return updates
 
     def _fetch_worker_nodes():
         try:
-            local_ec2 = boto3.client(
-                "ec2",
-                aws_access_key_id=connection.accessKey,
-                aws_secret_access_key=connection.secretKey,
-                region_name=region,
-                config=AWS_FAST_CFG,
-            )
+            local_ec2 = _pooled_boto_client("ec2", connection, region=region, config=AWS_FAST_CFG)
             resp = local_ec2.describe_instances(
                 Filters=[
                     {"Name": "tag:eks:cluster-name", "Values": [cluster_name]},
@@ -2584,14 +2549,9 @@ def _create_nodegroup_sync(
         )
 
     region = region_override or connection.region or "us-east-1"
-    sess = boto3.Session(
-        aws_access_key_id=connection.accessKey,
-        aws_secret_access_key=connection.secretKey,
-        region_name=region,
-    )
-    eks = sess.client("eks", config=AWS_FAST_CFG)
-    iam = sess.client("iam", config=AWS_FAST_CFG)
-    ec2 = sess.client("ec2", config=AWS_FAST_CFG)
+    eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
+    iam = _pooled_boto_client("iam", connection, region=region, config=AWS_FAST_CFG)
+    ec2 = _pooled_boto_client("ec2", connection, region=region, config=AWS_FAST_CFG)
 
     cluster_info = eks.describe_cluster(name=cluster_name)["cluster"]
     subnets = [s for s in (req.subnets or []) if s] or (cluster_info.get("resourcesVpcConfig", {}).get("subnetIds") or [])
@@ -2693,13 +2653,7 @@ async def scale_cluster_nodegroup(
         connection = await _resolve_account_connection(x_user_email, account_id)
 
         def _scale_sync():
-            eks = boto3.client(
-                "eks",
-                aws_access_key_id=connection.accessKey,
-                aws_secret_access_key=connection.secretKey,
-                region_name=connection.region or "us-east-1",
-                config=AWS_FAST_CFG,
-            )
+            eks = _pooled_boto_client("eks", connection, region=connection.region or "us-east-1", config=AWS_FAST_CFG)
             resp = eks.update_nodegroup_config(
                 clusterName=cluster_name,
                 nodegroupName=nodegroup_name,
@@ -2730,13 +2684,7 @@ async def delete_cluster_nodegroup(
         connection = await _resolve_account_connection(x_user_email, account_id)
 
         def _delete_ng_sync():
-            eks = boto3.client(
-                "eks",
-                aws_access_key_id=connection.accessKey,
-                aws_secret_access_key=connection.secretKey,
-                region_name=connection.region or "us-east-1",
-                config=AWS_FAST_CFG,
-            )
+            eks = _pooled_boto_client("eks", connection, region=connection.region or "us-east-1", config=AWS_FAST_CFG)
             resp = eks.delete_nodegroup(clusterName=cluster_name, nodegroupName=nodegroup_name)
             return json.loads(json.dumps(resp.get("nodegroup", {}), default=str))
 
@@ -2878,13 +2826,7 @@ def _fetch_pod_events_sync(
     pod_name: str,
 ) -> Dict[str, Any]:
     region = connection.region or "us-east-1"
-    eks = boto3.client(
-        "eks",
-        aws_access_key_id=connection.accessKey,
-        aws_secret_access_key=connection.secretKey,
-        region_name=region,
-        config=AWS_FAST_CFG,
-    )
+    eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
     cluster_info = eks.describe_cluster(name=cluster_name).get("cluster", {})
     endpoint = cluster_info.get("endpoint")
     ca_data = (cluster_info.get("certificateAuthority") or {}).get("data")
@@ -3022,13 +2964,7 @@ async def sync_cluster_state(
         region = connection.region or "us-east-1"
 
         def _sync_pull():
-            eks_client = boto3.client(
-                "eks",
-                aws_access_key_id=connection.accessKey,
-                aws_secret_access_key=connection.secretKey,
-                region_name=region,
-                config=AWS_FAST_CFG,
-            )
+            eks_client = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
             cluster_info = eks_client.describe_cluster(name=cluster_name)["cluster"]
             try:
                 ng_names = eks_client.list_nodegroups(clusterName=cluster_name).get("nodegroups", [])
@@ -3175,13 +3111,7 @@ def _get_cluster_endpoint_info(connection: Any, region: str, cluster_name: str) 
     cached = _EKS_META_CACHE.get(cache_key)
     if cached and cached[0] > time.monotonic():
         return cached[1]
-    eks = boto3.client(
-        "eks",
-        aws_access_key_id=connection.accessKey,
-        aws_secret_access_key=connection.secretKey,
-        region_name=region,
-        config=AWS_FAST_CFG,
-    )
+    eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
     cluster_info = eks.describe_cluster(name=cluster_name).get("cluster", {})
     _cache_cluster_endpoint_info(connection, region, cluster_name, cluster_info)
     return {
@@ -3715,13 +3645,7 @@ async def get_aws_regions(account_id: str, x_user_email: str = Header(...)):
         connection = await _resolve_account_connection(x_user_email, account_id)
 
         def _fetch_regions_sync():
-            client = boto3.client(
-                'ec2',
-                aws_access_key_id=connection.accessKey,
-                aws_secret_access_key=connection.secretKey,
-                region_name='us-east-1',
-                config=AWS_FAST_CFG,
-            )
+            client = _pooled_boto_client("ec2", connection, region="us-east-1", config=AWS_FAST_CFG)
             return [r['RegionName'] for r in client.describe_regions()['Regions']]
 
         regions = await asyncio.to_thread(_fetch_regions_sync)
@@ -3744,13 +3668,7 @@ async def get_aws_vpcs(account_id: str, region: str, x_user_email: str = Header(
         connection = await _resolve_account_connection(x_user_email, account_id)
 
         def _fetch_vpcs_sync():
-            client = boto3.client(
-                'ec2',
-                aws_access_key_id=connection.accessKey,
-                aws_secret_access_key=connection.secretKey,
-                region_name=region,
-                config=AWS_FAST_CFG,
-            )
+            client = _pooled_boto_client("ec2", connection, region=region, config=AWS_FAST_CFG)
             vpcs = []
             for vpc in client.describe_vpcs().get('Vpcs', []):
                 name = ''
@@ -3786,13 +3704,7 @@ async def get_aws_availability_zones(account_id: str, region: str, x_user_email:
         connection = await _resolve_account_connection(x_user_email, account_id)
 
         def _fetch_zones_sync():
-            client = boto3.client(
-                'ec2',
-                aws_access_key_id=connection.accessKey,
-                aws_secret_access_key=connection.secretKey,
-                region_name=region,
-                config=AWS_FAST_CFG,
-            )
+            client = _pooled_boto_client("ec2", connection, region=region, config=AWS_FAST_CFG)
             response = client.describe_availability_zones(
                 Filters=[
                     {'Name': 'region-name', 'Values': [region]},
@@ -3829,13 +3741,7 @@ async def get_aws_vpc_subnets(account_id: str, region: str, vpc_id: str, x_user_
         connection = await _resolve_account_connection(x_user_email, account_id)
 
         def _fetch_subnets_sync():
-            client = boto3.client(
-                "ec2",
-                aws_access_key_id=connection.accessKey,
-                aws_secret_access_key=connection.secretKey,
-                region_name=region,
-                config=AWS_FAST_CFG,
-            )
+            client = _pooled_boto_client("ec2", connection, region=region, config=AWS_FAST_CFG)
             subnets = []
             for sub in client.describe_subnets(Filters=[{"Name": "vpc-id", "Values": [vpc_id]}]).get("Subnets", []):
                 name = next((t.get("Value", "") for t in sub.get("Tags", []) if t.get("Key") == "Name"), "")
@@ -3884,13 +3790,7 @@ def _get_eks_ami_sync(
     if cached and cached[0] > time.monotonic():
         return cached[1]
 
-    ssm = boto3.client(
-        "ssm",
-        aws_access_key_id=connection.accessKey,
-        aws_secret_access_key=connection.secretKey,
-        region_name=region,
-        config=AWS_FAST_CFG,
-    )
+    ssm = _pooled_boto_client("ssm", connection, region=region, config=AWS_FAST_CFG)
 
     candidate_versions = [target_k8s]
     if not kubernetes_version:
@@ -4124,11 +4024,10 @@ def _load_ec2_catalog_sync(connection: Any, region: str, refresh: bool = False) 
         if cached_hit:
             return cached_hit
 
-    ec2 = boto3.client(
+    ec2 = _pooled_boto_client(
         "ec2",
-        aws_access_key_id=connection.accessKey,
-        aws_secret_access_key=connection.secretKey,
-        region_name=clean_region,
+        connection,
+        region=clean_region,
         config=Config(connect_timeout=5, read_timeout=30, retries={"max_attempts": 2}),
     )
     paginator = ec2.get_paginator("describe_instance_types")
@@ -4227,7 +4126,11 @@ async def get_eks_compatible_instance_types(
 
 from tesserak_router import public_router as tesserak_public_router, router as tesserak_router
 from cluster_access import router as cluster_access_router
-from cluster_explorer import router as cluster_explorer_router
+from cluster_explorer import (
+    router as cluster_explorer_router,
+    shutdown_overview_refresher,
+    startup_overview_refresher,
+)
 from toolbox import router as toolbox_router, shutdown_toolbox, startup_toolbox
 app.include_router(tesserak_public_router)
 app.include_router(tesserak_router)
@@ -4236,3 +4139,5 @@ app.include_router(cluster_explorer_router)
 app.include_router(toolbox_router)
 app.add_event_handler("startup", startup_toolbox)
 app.add_event_handler("shutdown", shutdown_toolbox)
+app.add_event_handler("startup", startup_overview_refresher)
+app.add_event_handler("shutdown", shutdown_overview_refresher)

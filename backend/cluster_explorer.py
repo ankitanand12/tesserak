@@ -3,6 +3,9 @@
 import asyncio
 import copy
 import hashlib
+import json as jsonlib
+import logging
+import os
 import re
 import secrets
 import time
@@ -13,11 +16,20 @@ from typing import Any, Optional
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from cluster_access import _connector_identity, build_connector_cluster_access, get_cluster_access
+from cache_backend import get_cache
+import cluster_access as ca
+from cluster_access import (
+    ClusterAccess,
+    build_connector_cluster_access,
+    get_cluster_access,
+)
 from db import MetadataCacheRecord, get_db
 from k8s_ws import relay_k8s_exec
+
+logger = logging.getLogger(__name__)
 
 
 async def _no_store(response: Response):
@@ -25,10 +37,8 @@ async def _no_store(response: Response):
     response.headers["X-Content-Type-Options"] = "nosniff"
 
 
-router = APIRouter(
-    prefix="/api/kubernetes/{account_id}/{region}/{cluster_name}",
-    tags=["Cluster explorer"], dependencies=[Depends(_no_store)],
-)
+router = APIRouter(tags=["Cluster explorer"], dependencies=[Depends(_no_store)])
+cluster_router = APIRouter(prefix="/api/kubernetes/{account_id}/{region}/{cluster_name}")
 
 _LABEL = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
 _VERSION = re.compile(r"v[0-9]{1,4}(?:(?:alpha|beta)[0-9]{1,4})?")
@@ -46,17 +56,95 @@ _RESOURCES = ("cpu", "memory")
 _LOG_BYTES = 64 * 1024
 _SUMMARY_PAGE = 50
 _SUMMARY_PAGES = 20
-_SUMMARY_CACHE = OrderedDict()
 _SUMMARY_TTL = 15
 _SUMMARY_KEYS = 128
-_CONNECTOR_KINDS_CACHE = OrderedDict()
 _CONNECTOR_KINDS_MEM_TTL = 180.0
 _CONNECTOR_KINDS_DB_TTL = 900.0
 _CONNECTOR_SUMMARY_MEM_TTL = 60.0
 _CONNECTOR_SUMMARY_DB_TTL = 600.0
-_CONNECTOR_NODE_CACHE = OrderedDict()
 _CONNECTOR_NODE_MEM_TTL = 45.0
+_CONNECTOR_GVR_TTL = 300.0
+_CONNECTOR_LIST_TTL = 10.0
+_CONNECTOR_METRICS_NEG_TTL = 120.0
 _CONNECTOR_BG_TASKS: dict[str, asyncio.Task] = {}
+_LOG_STREAM_MAX_SECONDS = 1800.0
+_LOG_STREAM_MAX_BYTES = 16 * 1024 * 1024
+_LOG_STREAM_KEEPALIVE_SECONDS = 15.0
+IMAGE_REF_RE = re.compile(
+    r"^[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127}|@sha256:[a-f0-9]{64})?\Z"
+)
+
+
+def _clear_cache_prefix_sync(cache: Any, prefix: str) -> None:
+    entries = getattr(cache, "_entries", None)
+    if isinstance(entries, dict):
+        for k in [k for k in list(entries.keys()) if isinstance(k, str) and k.startswith(prefix)]:
+            entries.pop(k, None)
+    fallback = getattr(cache, "_fallback", None)
+    fb_entries = getattr(fallback, "_entries", None) if fallback is not None else None
+    if isinstance(fb_entries, dict):
+        for k in [k for k in list(fb_entries.keys()) if isinstance(k, str) and k.startswith(prefix)]:
+            fb_entries.pop(k, None)
+    if fallback is not None and hasattr(cache, "delete_prefix"):
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(cache.delete_prefix(prefix))
+        except RuntimeError:
+            pass
+
+
+class _BackedOrderedDict(OrderedDict):
+    """OrderedDict compat seam whose .clear() also clears matching cache_backend keys."""
+
+    def __init__(self, cache_prefix: str, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._cache_prefix = cache_prefix
+
+    def clear(self) -> None:
+        super().clear()
+        _clear_cache_prefix_sync(get_cache(), self._cache_prefix)
+
+
+_SUMMARY_CACHE = _BackedOrderedDict("ce:summary:")
+_CONNECTOR_KINDS_CACHE = _BackedOrderedDict("ce:kinds:")
+_CONNECTOR_NODE_CACHE = _BackedOrderedDict("ce:node:")
+
+
+def _caller_scope(access: Any) -> str:
+    conn = getattr(access, "connection", None)
+    access_key = getattr(conn, "accessKey", None) if conn is not None else None
+    if isinstance(access_key, str) and access_key:
+        iam_digest = hashlib.sha256(access_key.encode("utf-8")).hexdigest()[:16]
+    else:
+        iam_digest = "none"
+    subject = getattr(access, "subject", None) or "anon"
+    return f"{subject}:{iam_digest}"
+
+
+def _short_hash(value: str) -> str:
+    return hashlib.sha256((value or "").encode("utf-8")).hexdigest()[:16]
+
+
+async def _invalidate_cluster_caches(access: Any) -> None:
+    cache = get_cache()
+    arn = getattr(access, "cluster_arn", "") or ""
+    if arn:
+        await cache.delete_prefix(f"ce:list:{arn}:")
+        await cache.delete_prefix(f"ce:summary:{arn}:")
+        await cache.delete_prefix(f"ce:node:{arn}:")
+    for k in [k for k in list(_SUMMARY_CACHE.keys()) if isinstance(k, tuple) and len(k) >= 2 and k[1] == arn]:
+        _SUMMARY_CACHE.pop(k, None)
+    for k in [k for k in list(_CONNECTOR_NODE_CACHE.keys()) if isinstance(k, tuple) and len(k) >= 1 and k[0] == arn]:
+        _CONNECTOR_NODE_CACHE.pop(k, None)
+    if arn:
+        try:
+            short_arn = _short_hash(arn)
+            with get_db().session_scope() as session:
+                session.query(MetadataCacheRecord).filter(
+                    MetadataCacheRecord.cache_key.like(f"k8s_summary::{short_arn}::%")
+                ).delete(synchronize_session=False)
+        except Exception:
+            pass
 
 
 def _bounded_cache_key(raw_key: str) -> str:
@@ -210,9 +298,24 @@ def _definitions(document, group, version):
     return records
 
 
-async def _definition(access, group, version, resource, verb):
+async def _definition(access, group, version, resource, verb, *, refresh: bool = False):
     base = _gvr(group, version, resource)
-    records = _definitions(await access.api_request("GET", base), group, version)
+    is_connector = getattr(access, "mode", "enrolled") == "connector"
+    if is_connector:
+        scope = _caller_scope(access)
+        gvr_key = f"ce:gvr:{access.cluster_arn}:{scope}:{group}:{version}"
+        cache = get_cache()
+
+        async def _load_records():
+            return _definitions(await access.api_request("GET", base), group, version)
+
+        if refresh:
+            records = await _load_records()
+            await cache.set(gvr_key, records, _CONNECTOR_GVR_TTL)
+        else:
+            records = await cache.singleflight(gvr_key, _CONNECTOR_GVR_TTL, _load_records)
+    else:
+        records = _definitions(await access.api_request("GET", base), group, version)
     for record in records:
         if record["resource"] == resource and record[f"can_{verb}"]:
             return base, record
@@ -266,20 +369,23 @@ async def _fanout(values, operation, *, deadline, concurrency=8):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-@router.get("/kinds")
+@cluster_router.get("/kinds")
 async def list_kinds(namespace: Optional[str] = None, refresh: bool = False, access=Depends(get_cluster_access)):
     namespace = _namespace(access, namespace)
     is_connector = getattr(access, "mode", "enrolled") == "connector"
-    kinds_mem_key = (access.cluster_arn, namespace)
-    kinds_db_key = f"k8s_kinds::{access.cluster_arn}::{namespace or '*'}"
-    if is_connector and not refresh:
-        cached = _lru_get(_CONNECTOR_KINDS_CACHE, kinds_mem_key, _CONNECTOR_KINDS_MEM_TTL)
-        if cached is not None:
-            return cached
-        db_cached = await asyncio.to_thread(_db_cache_get, kinds_db_key, _CONNECTOR_KINDS_DB_TTL)
-        if db_cached is not None:
-            _lru_set(_CONNECTOR_KINDS_CACHE, kinds_mem_key, db_cached)
-            return db_cached
+    if is_connector:
+        scope = _caller_scope(access)
+        kinds_cache_key = f"ce:kinds:{access.cluster_arn}:{scope}:{namespace or '*'}"
+        kinds_db_key = f"k8s_kinds::{_short_hash(access.cluster_arn)}::{_short_hash(scope)}::{namespace or '*'}"
+        cache = get_cache()
+        if not refresh:
+            cached = await cache.get(kinds_cache_key)
+            if cached is not None:
+                return copy.deepcopy(cached)
+            db_cached = await asyncio.to_thread(_db_cache_get, kinds_db_key, _CONNECTOR_KINDS_DB_TTL)
+            if db_cached is not None:
+                await cache.set(kinds_cache_key, db_cached, _CONNECTOR_KINDS_MEM_TTL)
+                return db_cached
     deadline = time.monotonic() + 20
     apis, errors = await _fanout(
         ["/api", "/apis"], lambda p: access.api_request("GET", p), deadline=deadline)
@@ -318,7 +424,7 @@ async def list_kinds(namespace: Optional[str] = None, refresh: bool = False, acc
             code = 403 if all(c == 403 for c in codes) else (504 if 504 in codes else 503)
             raise HTTPException(code, "Kubernetes API discovery unavailable.")
         payload = {"items": candidates, "partial": partial or bool(failed), "namespace": namespace}
-        _lru_set(_CONNECTOR_KINDS_CACHE, kinds_mem_key, payload)
+        await cache.set(kinds_cache_key, payload, _CONNECTOR_KINDS_MEM_TTL)
         await asyncio.to_thread(_db_cache_set, kinds_db_key, payload)
         return payload
 
@@ -724,30 +830,82 @@ def _connector_row(obj: dict, record: dict) -> dict:
     return {k: v for k, v in row.items() if v is not None or k in ("name", "namespace", "uid", "created_at", "kind", "status")}
 
 
-@router.get("/resources/{group}/{version}/{resource}")
-async def list_resources(group: str, version: str, resource: str, namespace: Optional[str] = None,
-                         limit: int = Query(50, ge=1, le=200), continue_token: Optional[str] = Query(None, max_length=8192),
-                         access=Depends(get_cluster_access)):
+def _filter_rows_by_q(items: list[dict], q: Optional[str]) -> list[dict]:
+    needle = (q or "").strip().lower()
+    if not needle:
+        return items
+    fields = ("name", "namespace", "status", "node", "reason", "message")
+    return [
+        row for row in items
+        if any(needle in str(row.get(f) or "").lower() for f in fields)
+    ]
+
+
+@cluster_router.get("/resources/{group}/{version}/{resource}")
+async def list_resources(
+    group: str,
+    version: str,
+    resource: str,
+    namespace: Optional[str] = None,
+    limit: int = Query(50, ge=1, le=500),
+    continue_token: Optional[str] = Query(None, max_length=8192),
+    refresh: bool = False,
+    q: Optional[str] = Query(None, max_length=128),
+    access=Depends(get_cluster_access),
+):
     namespace = _namespace(access, namespace)
     is_connector = getattr(access, "mode", "enrolled") == "connector"
-    base, record = await _definition(access, group, version, resource, "list")
+    if not is_connector and limit > 200:
+        raise HTTPException(422, "Page limit cannot exceed 200 in enrolled mode.")
+    base, record = await _definition(access, group, version, resource, "list", refresh=refresh)
     path = _collection(base, resource, record["namespaced"], namespace, access)
+    if is_connector:
+        scope = _caller_scope(access)
+        token_hash = _short_hash(continue_token) if continue_token else ""
+        list_key = f"ce:list:{access.cluster_arn}:{scope}:{group}:{version}:{resource}:{namespace or '*'}:{limit}:{token_hash}"
+        cache = get_cache()
+
+        async def _load_connector_page():
+            page = await access.api_request(
+                "GET",
+                path,
+                params=_page_params(limit, continue_token),
+                metadata_only=False,
+            )
+            items = _items(page)
+            return {
+                "items": [_connector_row(item, record) for item in items if isinstance(item, dict)],
+                "continue_token": _token(page),
+                "observed_at": _now(),
+            }
+
+        if refresh:
+            payload = await _load_connector_page()
+            await cache.set(list_key, payload, _CONNECTOR_LIST_TTL)
+        else:
+            payload = await cache.singleflight(list_key, _CONNECTOR_LIST_TTL, _load_connector_page)
+
+        rows = copy.deepcopy(payload.get("items") or [])
+        if q and q.strip():
+            rows = _filter_rows_by_q(rows, q)
+        return {
+            "items": rows,
+            "continue_token": payload.get("continue_token"),
+            "observed_at": payload.get("observed_at"),
+        }
+
     page = await access.api_request(
         "GET", path,
         params=_page_params(limit, continue_token),
-        metadata_only=(False if is_connector else not _known(record)),
+        metadata_only=not _known(record),
     )
-    if is_connector:
-        items = _items(page)
-        return {
-            "items": [_connector_row(item, record) for item in items if isinstance(item, dict)],
-            "continue_token": _token(page),
-            "observed_at": _now(),
-        }
-    return _page(page, record, namespace, limit)
+    result = _page(page, record, namespace, limit)
+    if q and q.strip():
+        result["items"] = _filter_rows_by_q(result["items"], q)
+    return result
 
 
-@router.get("/resources/{group}/{version}/{resource}/{name}")
+@cluster_router.get("/resources/{group}/{version}/{resource}/{name}")
 async def resource_detail(group: str, version: str, resource: str, name: str, namespace: Optional[str] = None,
                           uid: Optional[str] = None, access=Depends(get_cluster_access)):
     namespace = _namespace(access, namespace)
@@ -788,7 +946,7 @@ async def resource_detail(group: str, version: str, resource: str, name: str, na
     return {"summary": _row(manifest), "manifest": manifest, "metadata_only": not _known(record), "containers": containers}
 
 
-@router.get("/events")
+@cluster_router.get("/events")
 async def object_events(uid: Optional[str] = None, namespace: Optional[str] = None, limit: int = Query(50, ge=1, le=200),
                         continue_token: Optional[str] = Query(None, max_length=8192), access=Depends(get_cluster_access)):
     namespace = _namespace(access, namespace)
@@ -815,7 +973,7 @@ async def object_events(uid: Optional[str] = None, namespace: Optional[str] = No
     return result
 
 
-@router.get("/logs")
+@cluster_router.get("/logs")
 async def pod_logs(namespace: str, pod: str, container: str, previous: bool = False,
                    tail: int = Query(100, ge=1, le=1000), access=Depends(get_cluster_access)):
     namespace = _namespace(access, namespace)
@@ -828,6 +986,136 @@ async def pod_logs(namespace: str, pod: str, container: str, previous: bool = Fa
     if not isinstance(text, str) or len(text.encode("utf-8")) > _LOG_BYTES:
         raise HTTPException(502, "Invalid or oversized Kubernetes log response.")
     return {"text": text, "container": container, "previous": previous, "tail": tail, "limit_bytes": _LOG_BYTES}
+
+
+def _sse_frame(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {jsonlib.dumps(data, separators=(',', ':'))}\n\n"
+
+
+@cluster_router.get("/logs/stream")
+async def pod_logs_stream(
+    request: Request,
+    namespace: str,
+    pod: str,
+    container: str,
+    previous: bool = False,
+    tail: int = Query(200, ge=1, le=2000),
+    timestamps: bool = True,
+    access=Depends(get_cluster_access),
+):
+    namespace = _namespace(access, namespace)
+    _validated(pod, _dns(pod), "pod name")
+    _validated(container, _string(container, _LABEL), "container name")
+    is_connector = getattr(access, "mode", "enrolled") == "connector"
+    log_path = f"/api/v1/namespaces/{namespace}/pods/{pod}/log"
+    sse_headers = {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "private, no-store",
+        "X-Accel-Buffering": "no",
+    }
+
+    if not is_connector:
+        text = await access.api_request(
+            "GET",
+            log_path,
+            params={
+                "container": container,
+                "previous": str(previous).lower(),
+                "follow": "false",
+                "tailLines": min(tail, 2000),
+                "limitBytes": _LOG_BYTES,
+                "timestamps": str(timestamps).lower(),
+            },
+        )
+        if not isinstance(text, str) or len(text.encode("utf-8")) > _LOG_BYTES:
+            raise HTTPException(502, "Invalid or oversized Kubernetes log response.")
+
+        async def _enrolled_stream():
+            total_bytes = 0
+            for raw_line in text.splitlines():
+                if await request.is_disconnected():
+                    return
+                frame = _sse_frame("log", {"line": raw_line})
+                frame_bytes = len(frame.encode("utf-8"))
+                if total_bytes + frame_bytes > _LOG_STREAM_MAX_BYTES:
+                    yield _sse_frame("end", {"reason": "limit"})
+                    return
+                total_bytes += frame_bytes
+                yield frame
+            yield _sse_frame("end", {"reason": "eof"})
+
+        return StreamingResponse(_enrolled_stream(), media_type="text/event-stream", headers=sse_headers)
+
+    log_params = {
+        "container": container,
+        "previous": str(previous).lower(),
+        "follow": "true",
+        "tailLines": tail,
+        "timestamps": str(timestamps).lower(),
+    }
+    ctx = access.stream_log(log_path, params=log_params)
+    lines_iter = await ctx.__aenter__()
+
+    async def _connector_stream():
+        started = time.monotonic()
+        total_bytes = 0
+        next_task: Optional[asyncio.Task] = None
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                elapsed = time.monotonic() - started
+                if elapsed >= _LOG_STREAM_MAX_SECONDS:
+                    yield _sse_frame("end", {"reason": "timeout"})
+                    break
+                if next_task is None:
+                    next_task = asyncio.create_task(lines_iter.__anext__())
+                wait_s = min(_LOG_STREAM_KEEPALIVE_SECONDS, _LOG_STREAM_MAX_SECONDS - elapsed)
+                done, _ = await asyncio.wait({next_task}, timeout=max(0.01, wait_s))
+                if not done:
+                    if await request.is_disconnected():
+                        break
+                    yield ": keepalive\n\n"
+                    continue
+                task = next_task
+                next_task = None
+                try:
+                    raw_line = task.result()
+                except StopAsyncIteration:
+                    yield _sse_frame("end", {"reason": "eof"})
+                    break
+                except HTTPException as exc:
+                    yield _sse_frame("error", {"message": str(exc.detail)})
+                    break
+                except Exception as exc:
+                    yield _sse_frame("error", {"message": str(exc)})
+                    break
+                line = str(raw_line).rstrip("\r\n")
+                frame = _sse_frame("log", {"line": line})
+                frame_bytes = len(frame.encode("utf-8"))
+                if total_bytes + frame_bytes > _LOG_STREAM_MAX_BYTES:
+                    yield _sse_frame("end", {"reason": "limit"})
+                    break
+                total_bytes += frame_bytes
+                yield frame
+        finally:
+            if next_task is not None and not next_task.done():
+                next_task.cancel()
+                try:
+                    await next_task
+                except BaseException:
+                    pass
+            if hasattr(lines_iter, "aclose"):
+                try:
+                    await lines_iter.aclose()
+                except Exception:
+                    pass
+            try:
+                await ctx.__aexit__(None, None, None)
+            except Exception:
+                pass
+
+    return StreamingResponse(_connector_stream(), media_type="text/event-stream", headers=sse_headers)
 
 
 def _container_amount(container, category, resource):
@@ -933,7 +1221,18 @@ async def _pods(access, namespace):
     return tally, quantities
 
 
-async def _metrics(access):
+async def _metrics(access, *, refresh: bool = False):
+    is_connector = getattr(access, "mode", "enrolled") == "connector"
+    neg_key: Optional[str] = None
+    cache = get_cache() if is_connector else None
+    if is_connector and cache is not None:
+        scope = _caller_scope(access)
+        neg_key = f"ce:metrics404:{access.cluster_arn}:{scope}"
+        if not refresh:
+            cached_neg = await cache.get(neg_key)
+            if cached_neg == "not_served":
+                raise HTTPException(404, "Kubernetes metrics API is not served.")
+
     samples = {}
 
     def consume(metric):
@@ -943,7 +1242,14 @@ async def _metrics(access):
         usage = _object(metric.get("usage"))
         samples[name] = {r: _quantity(usage[r]) if r in usage else None for r in _RESOURCES}
 
-    await _fold_pages(access, "/apis/metrics.k8s.io/v1beta1/nodes", consume)
+    try:
+        await _fold_pages(access, "/apis/metrics.k8s.io/v1beta1/nodes", consume)
+    except HTTPException as exc:
+        if is_connector and cache is not None and neg_key and exc.status_code == 404:
+            await cache.set(neg_key, "not_served", _CONNECTOR_METRICS_NEG_TTL)
+        raise
+    if is_connector and cache is not None and neg_key:
+        await cache.delete(neg_key)
     return samples
 
 
@@ -983,45 +1289,12 @@ async def _cache_permitted(access, cached):
     return bool(checks) and all(allowed is True and not error for allowed, error in await asyncio.gather(*checks))
 
 
-@router.get("/summary")
-async def cluster_summary(refresh: bool = False, access=Depends(get_cluster_access)):
-    namespace = _namespace(access, None)
+async def _compute_cluster_summary(access, namespace: Optional[str], *, refresh: bool = False) -> tuple[dict[str, Any], bool]:
     is_connector = getattr(access, "mode", "enrolled") == "connector"
-    key = (access.subject, access.cluster_arn, namespace)
-    db_summary_key = f"k8s_summary::{access.cluster_arn}::{namespace or '*'}"
-    entry = _SUMMARY_CACHE.get(key)
-    if is_connector:
-        if not refresh and entry and (time.monotonic() - entry[0]) < _CONNECTOR_SUMMARY_MEM_TTL:
-            _SUMMARY_CACHE.move_to_end(key)
-            return copy.deepcopy(entry[1])
-        if not refresh:
-            db_cached, age = await asyncio.to_thread(_db_cache_get, db_summary_key, _CONNECTOR_SUMMARY_DB_TTL, include_age=True)
-            if db_cached is not None:
-                _SUMMARY_CACHE[key] = (time.monotonic(), copy.deepcopy(db_cached))
-                _SUMMARY_CACHE.move_to_end(key)
-                if age >= _CONNECTOR_SUMMARY_MEM_TTL and db_summary_key not in _CONNECTOR_BG_TASKS:
-                    async def _bg_refresh_summary(acc=access, k=db_summary_key) -> None:
-                        try:
-                            await cluster_summary(refresh=True, access=acc)
-                        except Exception:
-                            pass
-                        finally:
-                            _CONNECTOR_BG_TASKS.pop(k, None)
-                    _CONNECTOR_BG_TASKS[db_summary_key] = asyncio.create_task(_bg_refresh_summary())
-                return db_cached
-    elif entry and time.monotonic() - entry[0] < _SUMMARY_TTL and await _cache_permitted(access, entry[1]):
-        data = dict(entry[1])
-        version, error = await _part(_version(access))
-        data["version"] = version
-        data["availability"] = {**data["availability"], "version": error or "available"}
-        data["unavailable"] = [k for k, v in data["availability"].items() if v != "available"]
-        data["partial"] = bool(data["unavailable"])
-        return data
-
     connector_node_items: Optional[list[dict]] = [] if is_connector else None
     operations = {"pods": _pods(access, namespace), "version": _version(access)}
     if not namespace:
-        operations.update(nodes=_nodes(access, connector_node_items), metrics=_metrics(access))
+        operations.update(nodes=_nodes(access, connector_node_items), metrics=_metrics(access, refresh=refresh))
     collected = dict(zip(operations, await asyncio.gather(*(_part(w) for w in operations.values()))))
     nodes, node_error = collected.get("nodes", (None, "namespace_scope"))
     pods, pod_error = collected["pods"]
@@ -1102,13 +1375,77 @@ async def cluster_summary(refresh: bool = False, access=Depends(get_cluster_acce
         result["node_items"] = node_rows
         if error_nodes and result["health"] == "healthy":
             result["health"] = "warning"
-    if nodes or pods:
+    return result, bool(nodes or pods)
+
+
+@cluster_router.get("/summary")
+async def cluster_summary(refresh: bool = False, access=Depends(get_cluster_access)):
+    namespace = _namespace(access, None)
+    is_connector = getattr(access, "mode", "enrolled") == "connector"
+    if is_connector:
+        user_email = getattr(access, "user_email", None)
+        issuer = getattr(access, "issuer", None) or "urn:tesserak:connector"
+        if user_email:
+            _record_active_fleet_user(user_email, issuer)
+        scope = _caller_scope(access)
+        summary_key = f"ce:summary:{access.cluster_arn}:{scope}:{namespace or '*'}"
+        db_summary_key = f"k8s_summary::{_short_hash(access.cluster_arn)}::{_short_hash(scope)}::{namespace or '*'}"
+        cache = get_cache()
+        if not refresh:
+            cached = await cache.get(summary_key)
+            if cached is not None:
+                return copy.deepcopy(cached)
+            db_cached, age = await asyncio.to_thread(_db_cache_get, db_summary_key, _CONNECTOR_SUMMARY_DB_TTL, include_age=True)
+            if db_cached is not None:
+                await cache.set(summary_key, db_cached, _CONNECTOR_SUMMARY_MEM_TTL)
+                if age >= _CONNECTOR_SUMMARY_MEM_TTL and db_summary_key not in _CONNECTOR_BG_TASKS:
+                    async def _bg_refresh_summary(acc=access, k=db_summary_key) -> None:
+                        try:
+                            await cluster_summary(refresh=True, access=acc)
+                        except Exception:
+                            pass
+                        finally:
+                            _CONNECTOR_BG_TASKS.pop(k, None)
+                    _CONNECTOR_BG_TASKS[db_summary_key] = asyncio.create_task(_bg_refresh_summary())
+                return db_cached
+
+        has_data = False
+
+        async def _load_summary():
+            nonlocal has_data
+            res, ok = await _compute_cluster_summary(access, namespace, refresh=refresh)
+            has_data = ok
+            if ok:
+                await asyncio.to_thread(_db_cache_set, db_summary_key, res)
+            return res
+
+        if refresh:
+            result = await _load_summary()
+            if has_data:
+                await cache.set(summary_key, result, _CONNECTOR_SUMMARY_MEM_TTL)
+        else:
+            result = await cache.singleflight(summary_key, _CONNECTOR_SUMMARY_MEM_TTL, _load_summary)
+            if not (result.get("nodes") or result.get("pods")):
+                await cache.delete(summary_key)
+        return copy.deepcopy(result)
+
+    key = (access.subject, access.cluster_arn, namespace)
+    entry = _SUMMARY_CACHE.get(key)
+    if entry and time.monotonic() - entry[0] < _SUMMARY_TTL and await _cache_permitted(access, entry[1]):
+        data = dict(entry[1])
+        version, error = await _part(_version(access))
+        data["version"] = version
+        data["availability"] = {**data["availability"], "version": error or "available"}
+        data["unavailable"] = [k for k, v in data["availability"].items() if v != "available"]
+        data["partial"] = bool(data["unavailable"])
+        return data
+
+    result, has_data = await _compute_cluster_summary(access, namespace, refresh=refresh)
+    if has_data:
         _SUMMARY_CACHE[key] = (time.monotonic(), copy.deepcopy(result))
         _SUMMARY_CACHE.move_to_end(key)
         if len(_SUMMARY_CACHE) > _SUMMARY_KEYS:
             _SUMMARY_CACHE.popitem(last=False)
-        if is_connector:
-            await asyncio.to_thread(_db_cache_set, db_summary_key, result)
     return result
 
 
@@ -1137,17 +1474,23 @@ def _fmt_mem_gib(bytes_val: Decimal) -> str:
     return f"{float(gib):.2f} GiB"
 
 
-@router.get("/nodes/{node_name}/detail")
+@cluster_router.get("/nodes/{node_name}/detail")
 async def node_detail(node_name: str, refresh: bool = False, access=Depends(get_cluster_access)):
     _require_connector(access)
     _validated(node_name, _dns(node_name), "node name")
-    nc_key = (access.cluster_arn, node_name)
+    scope = _caller_scope(access)
+    node_cache_key = f"ce:node:{access.cluster_arn}:{scope}:{node_name}"
+    cache = get_cache()
     if not refresh:
-        cached_node = _lru_get(_CONNECTOR_NODE_CACHE, nc_key, _CONNECTOR_NODE_MEM_TTL)
+        cached_node = await cache.get(node_cache_key)
         if cached_node is not None:
-            return cached_node
+            return copy.deepcopy(cached_node)
+
+    neg_key = f"ce:metrics404:{access.cluster_arn}:{scope}"
 
     async def _fetch_metric():
+        if not refresh and await cache.get(neg_key) == "not_served":
+            return None
         try:
             return await access.api_request("GET", f"/apis/metrics.k8s.io/v1beta1/nodes/{node_name}")
         except HTTPException:
@@ -1295,11 +1638,11 @@ async def node_detail(node_name: str, refresh: bool = False, access=Depends(get_
         "pods": pod_rows,
         "manifest": node,
     }
-    _lru_set(_CONNECTOR_NODE_CACHE, nc_key, detail_payload, max_keys=64)
+    await cache.set(node_cache_key, detail_payload, _CONNECTOR_NODE_MEM_TTL)
     return detail_payload
 
 
-@router.patch("/nodes/{node_name}/cordon")
+@cluster_router.patch("/nodes/{node_name}/cordon")
 async def cordon_node(node_name: str, body: CordonRequest, access=Depends(get_cluster_access)):
     _require_connector(access)
     _validated(node_name, _dns(node_name), "node name")
@@ -1309,12 +1652,11 @@ async def cordon_node(node_name: str, body: CordonRequest, access=Depends(get_cl
         json={"spec": {"unschedulable": body.unschedulable}},
         content_type="application/merge-patch+json",
     )
-    _CONNECTOR_NODE_CACHE.pop((access.cluster_arn, node_name), None)
-    _SUMMARY_CACHE.clear()
+    await _invalidate_cluster_caches(access)
     return {"name": node_name, "unschedulable": bool(_object(updated.get("spec")).get("unschedulable"))}
 
 
-@router.delete("/resources/{group}/{version}/{resource}/{name}")
+@cluster_router.delete("/resources/{group}/{version}/{resource}/{name}")
 async def delete_resource(
     group: str,
     version: str,
@@ -1328,7 +1670,9 @@ async def delete_resource(
     _validated(name, _dns(name) or _string(name, re.compile(r"[a-z0-9][a-z0-9:.-]{0,251}[a-z0-9]")), "resource name")
     base, record = await _definition(access, group, version, resource, "get")
     path = _collection(base, resource, record["namespaced"], namespace, access, detail=True)
-    return await access.api_request("DELETE", f"{path}/{name}")
+    res = await access.api_request("DELETE", f"{path}/{name}")
+    await _invalidate_cluster_caches(access)
+    return res
 
 
 async def _resolve_apply_target(access, doc: dict, default_ns: str) -> tuple[str, dict]:
@@ -1356,7 +1700,7 @@ async def _resolve_apply_target(access, doc: dict, default_ns: str) -> tuple[str
     return base, doc
 
 
-@router.post("/resources/apply")
+@cluster_router.post("/resources/apply")
 async def apply_resources(body: ApplyYamlRequest, access=Depends(get_cluster_access)):
     _require_connector(access)
     try:
@@ -1391,19 +1735,89 @@ async def apply_resources(body: ApplyYamlRequest, access=Depends(get_cluster_acc
             "namespace": rmeta.get("namespace"),
             "action": action,
         })
+    await _invalidate_cluster_caches(access)
     return {"applied": applied}
 
 
-_EXEC_TICKETS: dict[str, dict[str, Any]] = {}
+class EphemeralContainerRequest(BaseModel):
+    image: str
+    targetContainer: Optional[str] = None
+    namePrefix: str = "debugger"
+    command: Optional[list[str]] = None
 
 
-def _prune_exec_tickets():
-    now = time.time()
-    for k in [t for t, v in _EXEC_TICKETS.items() if v["exp"] <= now]:
-        _EXEC_TICKETS.pop(k, None)
+@cluster_router.post("/pods/{namespace}/{pod}/ephemeral-containers")
+async def create_ephemeral_container(
+    namespace: str,
+    pod: str,
+    body: EphemeralContainerRequest,
+    access=Depends(get_cluster_access),
+):
+    _require_connector(access)
+    namespace = _namespace(access, namespace)
+    _validated(pod, _dns(pod), "pod name")
+    image = (body.image or "").strip()
+    if not image or len(image) > 512 or not IMAGE_REF_RE.fullmatch(image):
+        raise HTTPException(422, "Invalid container image reference.")
+    prefix = (body.namePrefix or "debugger").strip()
+    if not _string(prefix, _LABEL) or len(prefix) > 48:
+        raise HTTPException(422, "Invalid ephemeral container namePrefix.")
+    target = body.targetContainer.strip() if isinstance(body.targetContainer, str) and body.targetContainer.strip() else None
+    if target is not None:
+        _validated(target, _string(target, _LABEL), "targetContainer")
+    if body.command is not None:
+        if not isinstance(body.command, list) or not (1 <= len(body.command) <= 32):
+            raise HTTPException(422, "Command must contain between 1 and 32 arguments.")
+        for arg in body.command:
+            if not isinstance(arg, str) or not (1 <= len(arg) <= 512) or not all(c.isprintable() for c in arg):
+                raise HTTPException(422, "Command arguments must be printable strings of length 1..512.")
+
+    pod_path = f"/api/v1/namespaces/{namespace}/pods/{pod}"
+    pod_obj = await access.api_request("GET", pod_path)
+    spec = _object(pod_obj.get("spec"))
+    existing_names = {
+        c.get("name")
+        for key in ("containers", "initContainers", "ephemeralContainers")
+        for c in _array(spec.get(key))
+        if isinstance(c, dict) and c.get("name")
+    }
+    container_name = ""
+    for _ in range(8):
+        cand = f"{prefix}-{secrets.token_hex(2)}"
+        if cand not in existing_names:
+            container_name = cand
+            break
+    if not container_name:
+        container_name = f"{prefix[:40]}-{secrets.token_hex(4)}"
+
+    ec_entry: dict[str, Any] = {
+        "name": container_name,
+        "image": image,
+        "imagePullPolicy": "IfNotPresent",
+        "stdin": True,
+        "tty": True,
+    }
+    if target:
+        ec_entry["targetContainerName"] = target
+    if body.command:
+        ec_entry["command"] = list(body.command)
+
+    existing_ephem = list(_array(spec.get("ephemeralContainers")))
+    patch_body = {"spec": {"ephemeralContainers": existing_ephem + [ec_entry]}}
+    await access.api_request(
+        "PATCH",
+        f"{pod_path}/ephemeralcontainers",
+        json=patch_body,
+        content_type="application/strategic-merge-patch+json",
+    )
+    await _invalidate_cluster_caches(access)
+    return {"name": container_name, "image": image, "targetContainerName": target}
 
 
-@router.post("/pods/{namespace}/{pod}/exec-ticket")
+_EXEC_TICKETS = _BackedOrderedDict("exec_ticket:")
+
+
+@cluster_router.post("/pods/{namespace}/{pod}/exec-ticket")
 async def create_pod_exec_ticket(
     namespace: str,
     pod: str,
@@ -1414,9 +1828,8 @@ async def create_pod_exec_ticket(
     _require_connector(access)
     _validated(namespace, _string(namespace, _LABEL), "namespace")
     _validated(pod, _dns(pod), "pod name")
-    _prune_exec_tickets()
     ticket = secrets.token_urlsafe(32)
-    _EXEC_TICKETS[ticket] = {
+    payload = {
         "user_email": access.user_email,
         "issuer": access.issuer,
         "account_id": access.account_id,
@@ -1428,23 +1841,23 @@ async def create_pod_exec_ticket(
         "shell": "sh" if shell == "sh" else "bash",
         "exp": time.time() + 25.0,
     }
+    await get_cache().set(f"exec_ticket:{ticket}", payload, 25.0)
     return {"ticket": ticket, "expiresIn": 25}
 
 
-@router.websocket("/pods/{namespace}/{pod}/exec")
+@cluster_router.websocket("/pods/{namespace}/{pod}/exec")
 async def pod_exec_ws(account_id: str, region: str, cluster_name: str, namespace: str, pod: str, ws: WebSocket):
     offers = ws.scope.get("subprotocols", [])
     ticket = offers[1][7:] if len(offers) == 2 and offers[0] == "tesserak.terminal.v1" and offers[1].startswith("ticket.") else None
-    _prune_exec_tickets()
-    meta = _EXEC_TICKETS.pop(ticket, None) if ticket else None
+    meta = await get_cache().pop_once(f"exec_ticket:{ticket}") if ticket else None
     if (
-        not meta
-        or meta["account_id"] != account_id
-        or meta["region"] != region
-        or meta["cluster_name"] != cluster_name
-        or meta["namespace"] != namespace
-        or meta["pod"] != pod
-        or meta["exp"] <= time.time()
+        not isinstance(meta, dict)
+        or meta.get("account_id") != account_id
+        or meta.get("region") != region
+        or meta.get("cluster_name") != cluster_name
+        or meta.get("namespace") != namespace
+        or meta.get("pod") != pod
+        or float(meta.get("exp") or 0) <= time.time()
     ):
         await ws.close(code=1008)
         return
@@ -1463,3 +1876,193 @@ async def pod_exec_ws(account_id: str, region: str, cluster_name: str, namespace
         shell=meta["shell"],
         container=meta.get("container"),
     )
+
+
+# --- Consolidated Fleet Summary & Background Overview Refresher ---
+
+_ACTIVE_FLEET_MAX_USERS = 64
+_ACTIVE_FLEET_WINDOW_SECONDS = 900.0
+_ACTIVE_FLEET_USERS: "OrderedDict[str, tuple[float, str, str]]" = OrderedDict()
+_OVERVIEW_REFRESH_INTERVAL_SECONDS = 60.0
+_OVERVIEW_REFRESHER_TASK: Optional[asyncio.Task] = None
+_OVERVIEW_REFRESHER_STOP: Optional[asyncio.Event] = None
+
+
+def _record_active_fleet_user(user_email: str, issuer: str) -> None:
+    clean = (user_email or "").strip().lower()
+    if not clean:
+        return
+    now_mono = time.monotonic()
+    _ACTIVE_FLEET_USERS[clean] = (now_mono, clean, issuer or "urn:tesserak:connector")
+    _ACTIVE_FLEET_USERS.move_to_end(clean)
+    while len(_ACTIVE_FLEET_USERS) > _ACTIVE_FLEET_MAX_USERS:
+        _ACTIVE_FLEET_USERS.popitem(last=False)
+
+
+@router.get("/api/kubernetes/fleet-summary")
+async def fleet_summary(request: Request, response: Response, refresh: bool = False):
+    response.headers["Cache-Control"] = "private, no-store"
+    sem = asyncio.Semaphore(6)
+
+    if os.environ.get("TESSERAK_CLUSTER_ACCESS_FILE"):
+        principal = await ca._verified_principal(request)
+        records = await asyncio.to_thread(ca._bindings)
+        ca._live(principal.expires_at)
+        owned = [b for (owner, _), b in sorted(records.items()) if owner == principal.subject]
+
+        async def _enrolled_entry(b):
+            async with sem:
+                acc = ClusterAccess(b, principal.expires_at)
+                key = (acc.subject, acc.cluster_arn, acc.namespace)
+                was_cached = (not refresh) and (key in _SUMMARY_CACHE)
+                try:
+                    summ = await cluster_summary(refresh=refresh, access=acc)
+                    err = None
+                except HTTPException as exc:
+                    summ = None
+                    err = f"{exc.status_code} {exc.detail}"
+                except Exception as exc:
+                    summ = None
+                    err = f"500 {exc}"
+                return {
+                    "accountId": b.account,
+                    "region": b.region,
+                    "name": b.name,
+                    "accessMode": "read",
+                    "namespace": b.namespace,
+                    "status": "ACTIVE",
+                    "version": (summ or {}).get("version") or "",
+                    "summary": summ,
+                    "summaryError": err,
+                    "cached": bool(was_cached and summ is not None),
+                }
+
+        items = await asyncio.gather(*(_enrolled_entry(b) for b in owned))
+        return {"clusters": list(items), "observed_at": _now()}
+
+    user_email, exp, issuer = await ca._connector_identity(request)
+    _record_active_fleet_user(user_email, issuer)
+    clusters = await ca._list_connector_clusters(user_email, refresh=refresh)
+    cache = get_cache()
+
+    async def _connector_entry(c: dict[str, Any]) -> dict[str, Any]:
+        async with sem:
+            acct = c["accountId"]
+            reg = c["region"]
+            cname = c["name"]
+            was_cached = False
+            try:
+                access = await build_connector_cluster_access(user_email, issuer, acct, reg, cname, exp)
+                if not refresh:
+                    scope = _caller_scope(access)
+                    s_key = f"ce:summary:{access.cluster_arn}:{scope}:{access.namespace or '*'}"
+                    was_cached = (await cache.get(s_key)) is not None
+                summ = await cluster_summary(refresh=refresh, access=access)
+                err = None
+            except HTTPException as exc:
+                summ = None
+                err = f"{exc.status_code} {exc.detail}"
+            except Exception as exc:
+                summ = None
+                err = f"500 {exc}"
+            return {
+                "accountId": acct,
+                "region": reg,
+                "name": cname,
+                "accessMode": c.get("accessMode") or "admin",
+                "namespace": c.get("namespace"),
+                "status": c.get("status") or "UNKNOWN",
+                "version": (summ or {}).get("version") or c.get("version") or "",
+                "summary": summ,
+                "summaryError": err,
+                "cached": bool(was_cached and summ is not None),
+            }
+
+    items = await asyncio.gather(*(_connector_entry(c) for c in clusters))
+    return {"clusters": list(items), "observed_at": _now()}
+
+
+class ClusterOverviewRefresher:
+    """Periodic background summary warmer for recently active connector users."""
+
+    def __init__(self, interval_seconds: float = _OVERVIEW_REFRESH_INTERVAL_SECONDS) -> None:
+        self.interval_seconds = float(interval_seconds)
+
+    async def refresh_once(self) -> None:
+        if os.environ.get("TESSERAK_CLUSTER_ACCESS_FILE") or os.environ.get("TESSERAK_DISABLE_BG_REFRESH") == "1":
+            return
+        now_mono = time.monotonic()
+        stale_keys = [
+            k for k, (seen_at, _, _) in list(_ACTIVE_FLEET_USERS.items())
+            if (now_mono - seen_at) > _ACTIVE_FLEET_WINDOW_SECONDS
+        ]
+        for k in stale_keys:
+            _ACTIVE_FLEET_USERS.pop(k, None)
+        active = [(em, iss) for _, em, iss in list(_ACTIVE_FLEET_USERS.values())]
+        if not active:
+            return
+        sem = asyncio.Semaphore(4)
+        for user_email, issuer in active:
+            try:
+                clusters = await ca._list_connector_clusters(user_email, refresh=False)
+            except Exception:
+                continue
+
+            async def _warm_one(c: dict[str, Any], em: str = user_email, iss: str = issuer) -> None:
+                async with sem:
+                    try:
+                        acc = await build_connector_cluster_access(
+                            em, iss, c["accountId"], c["region"], c["name"]
+                        )
+                        await cluster_summary(refresh=True, access=acc)
+                    except Exception:
+                        pass
+
+            if clusters:
+                await asyncio.gather(*(_warm_one(c) for c in clusters), return_exceptions=True)
+
+    async def run_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=self.interval_seconds)
+                break
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await self.refresh_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("ClusterOverviewRefresher iteration failed: %s", exc)
+
+
+_OVERVIEW_REFRESHER = ClusterOverviewRefresher()
+
+
+async def startup_overview_refresher() -> None:
+    global _OVERVIEW_REFRESHER_TASK, _OVERVIEW_REFRESHER_STOP
+    if os.environ.get("TESSERAK_CLUSTER_ACCESS_FILE") or os.environ.get("TESSERAK_DISABLE_BG_REFRESH") == "1":
+        _OVERVIEW_REFRESHER_TASK = None
+        _OVERVIEW_REFRESHER_STOP = None
+        return
+    if _OVERVIEW_REFRESHER_TASK is not None and not _OVERVIEW_REFRESHER_TASK.done():
+        return
+    _OVERVIEW_REFRESHER_STOP = asyncio.Event()
+    _OVERVIEW_REFRESHER_TASK = asyncio.create_task(_OVERVIEW_REFRESHER.run_loop(_OVERVIEW_REFRESHER_STOP))
+
+
+async def shutdown_overview_refresher() -> None:
+    global _OVERVIEW_REFRESHER_TASK, _OVERVIEW_REFRESHER_STOP
+    if _OVERVIEW_REFRESHER_STOP is not None:
+        _OVERVIEW_REFRESHER_STOP.set()
+    if _OVERVIEW_REFRESHER_TASK is not None:
+        _OVERVIEW_REFRESHER_TASK.cancel()
+        try:
+            await _OVERVIEW_REFRESHER_TASK
+        except BaseException:
+            pass
+    _OVERVIEW_REFRESHER_TASK = None
+    _OVERVIEW_REFRESHER_STOP = None
+
+
+router.include_router(cluster_router)

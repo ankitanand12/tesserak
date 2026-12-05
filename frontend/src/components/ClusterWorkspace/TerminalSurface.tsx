@@ -143,6 +143,7 @@ export default function TerminalSurface({
 
     let socket: WebSocket | undefined;
     let attached = false;
+    let exitedCleanly = false;
     function send(data: object) {
       if (attached && socket?.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify(data));
@@ -174,6 +175,7 @@ export default function TerminalSurface({
           return;
         }
         attached = true;
+        statusCb.current?.({ type: 'status', status: 'connected' });
         send({ type: 'resize', cols: Math.min(term.cols, 500), rows: Math.min(term.rows, 500) });
         term.focus();
       };
@@ -188,8 +190,18 @@ export default function TerminalSurface({
           if (frame.type === 'output' && typeof frame.data === 'string') {
             term.write(frame.data);
           } else if (frame.type === 'status') {
+            if (frame.code === 'SHELL_EXITED' || frame.status === 'exited') {
+              exitedCleanly = true;
+              setError('');
+            }
             statusCb.current?.(frame);
           } else if (frame.type === 'error') {
+            if (frame.code === 'SHELL_EXITED') {
+              exitedCleanly = true;
+              setError('');
+              statusCb.current?.(frame);
+              return;
+            }
             const msg = typeof frame.message === 'string' ? frame.message : 'Terminal stream failed.';
             setError(msg);
             if (frame.code === 'IDLE_EXPIRED' || frame.code === 'SESSION_GONE') {
@@ -201,14 +213,18 @@ export default function TerminalSurface({
           socket?.close();
         }
       };
-      socket.onerror = () =>
-        setError('Could not establish the terminal stream. Check WebSocket connectivity and reconnect.');
+      socket.onerror = () => {
+        if (!exitedCleanly) {
+          setError('Could not establish the terminal stream. Check WebSocket connectivity and reconnect.');
+        }
+      };
       socket.onclose = (event) => {
         attached = false;
         sendRef.current = null;
         if (!abort.signal.aborted) {
+          const cleanExit = exitedCleanly || event.wasClean || event.code === 1000;
           disconnect.current(
-            event.wasClean ? undefined : 'Terminal connection interrupted. Check session status and reconnect.'
+            cleanExit ? undefined : 'Terminal connection interrupted. Check session status and reconnect.'
           );
         }
       };

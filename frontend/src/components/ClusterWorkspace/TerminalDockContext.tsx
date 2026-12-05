@@ -632,6 +632,18 @@ export const TerminalDockProvider: React.FC<{
   }, []);
 
   const handleWsStatus = useCallback((frame: TerminalStatusFrame) => {
+    if (frame.code === 'SHELL_EXITED' || frame.status === 'exited') {
+      setError('');
+      setSession((prev) => {
+        const next = prev
+          ? { ...prev, status: 'ended', reason: frame.message || 'Shell exited cleanly.' }
+          : prev;
+        sessionRef.current = next;
+        return next;
+      });
+      setConnected(false);
+      return;
+    }
     if (frame.code === 'IDLE_EXPIRED' || frame.code === 'SESSION_GONE') {
       setSession((prev) => {
         const next = prev ? { ...prev, status: 'expired', reason: frame.message || prev.reason } : prev;

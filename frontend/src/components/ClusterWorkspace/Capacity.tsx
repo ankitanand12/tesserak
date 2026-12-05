@@ -35,6 +35,7 @@ import { Cell, Pie, PieChart, Tooltip as RechartsTooltip } from 'recharts';
 import { useNavigate } from 'react-router-dom';
 import { invalidateSwrCache, readSwrCache, writeSwrCache } from '../../utils/swrCache';
 import {
+  ApiError,
   ClusterTarget,
   clusterApi,
   currentSwrUser,
@@ -42,6 +43,7 @@ import {
   request,
   scopePath,
   useClusterRead,
+  withBackendRefreshParam,
   withQuery,
   workspacePath,
 } from './api';
@@ -427,6 +429,50 @@ export function ClusterSummaryPanel({
 
 type FleetEntry = { cluster: ExtendedClusterTarget; summary?: Summary; error?: string };
 
+interface FleetSummaryItem extends ExtendedClusterTarget {
+  accessMode?: string;
+  namespace?: string | null;
+  summary?: Summary | null;
+  summaryError?: string | null;
+  cached?: boolean;
+}
+
+interface FleetSummaryResponse {
+  clusters: FleetSummaryItem[];
+  observed_at?: string;
+}
+
+function mapFleetSummaryResponse(
+  fleet: FleetSummaryResponse,
+  swrUser?: string
+): { clusters: ExtendedClusterTarget[]; entries: Record<string, FleetEntry> } {
+  const clusters: ExtendedClusterTarget[] = [];
+  const entries: Record<string, FleetEntry> = {};
+  for (const item of fleet.clusters || []) {
+    const cluster: ExtendedClusterTarget = {
+      accountId: item.accountId,
+      region: item.region,
+      name: item.name,
+      status: item.status,
+      version: item.version,
+      endpoint: item.endpoint,
+    };
+    clusters.push(cluster);
+    const key = scopePath(cluster);
+    if (item.summaryError) {
+      entries[key] = { cluster, error: item.summaryError };
+    } else if (item.summary) {
+      entries[key] = { cluster, summary: item.summary };
+      if (swrUser) {
+        writeSwrCache(swrUser, `k8s::${clusterApi(cluster)}/summary`, item.summary);
+      }
+    } else {
+      entries[key] = { cluster, error: 'Cluster summary unavailable' };
+    }
+  }
+  return { clusters, entries };
+}
+
 export function KubernetesFleet() {
   const navigate = useNavigate();
   const [revision, setRevision] = useState(0);
@@ -435,78 +481,122 @@ export function KubernetesFleet() {
   const [countMode, setCountMode] = useState<'region' | 'version'>('region');
   const [nodeMode, setNodeMode] = useState<'cluster' | 'instance'>('cluster');
 
-  const { data, error, loading } = useClusterRead<{ clusters: ExtendedClusterTarget[] }>(
-    '/api/kubernetes/clusters',
-    revision
-  );
-  const clusters = data?.clusters;
-  const [batch, setBatch] = useState<{ source: ExtendedClusterTarget[]; entries: Record<string, FleetEntry> }>();
+  const [fleetState, setFleetState] = useState<{
+    clusters?: ExtendedClusterTarget[];
+    entries: Record<string, FleetEntry>;
+    loading: boolean;
+    error: string;
+  }>(() => {
+    const swrUser = currentSwrUser();
+    const cached = readSwrCache<FleetSummaryResponse>(swrUser, 'k8s::/api/kubernetes/fleet-summary', 30 * 60 * 1000);
+    if (cached) {
+      const mapped = mapFleetSummaryResponse(cached);
+      return { clusters: mapped.clusters, entries: mapped.entries, loading: false, error: '' };
+    }
+    return { clusters: undefined, entries: {}, loading: true, error: '' };
+  });
 
   useEffect(() => {
-    if (!clusters?.length) return;
     const abort = new AbortController();
     const swrUser = currentSwrUser();
-    const cachedEntries: Record<string, FleetEntry> = {};
+    const fleetCacheKey = 'k8s::/api/kubernetes/fleet-summary';
 
     if (revision > 0) {
-      clusters.forEach((c) => invalidateSwrCache(swrUser, `k8s::${clusterApi(c)}/summary`));
+      invalidateSwrCache(swrUser, fleetCacheKey);
+      invalidateSwrCache(swrUser, 'k8s::/api/kubernetes/clusters');
+      setFleetState((prev) => ({ ...prev, loading: true, error: '' }));
     } else {
-      clusters.forEach((c) => {
-        const cachedSummary = readSwrCache<Summary>(swrUser, `k8s::${clusterApi(c)}/summary`, 30 * 60 * 1000);
-        if (cachedSummary) {
-          cachedEntries[scopePath(c)] = { cluster: c, summary: cachedSummary };
-        }
-      });
-      if (Object.keys(cachedEntries).length > 0) {
-        setBatch({ source: clusters, entries: cachedEntries });
+      const cached = readSwrCache<FleetSummaryResponse>(swrUser, fleetCacheKey, 30 * 60 * 1000);
+      if (cached) {
+        const mapped = mapFleetSummaryResponse(cached);
+        setFleetState({ clusters: mapped.clusters, entries: mapped.entries, loading: false, error: '' });
       }
     }
 
-    let index = 0;
-    const worker = async () => {
-      while (!abort.signal.aborted && index < clusters.length) {
-        const cluster = clusters[index++];
-        const summaryPath = `${clusterApi(cluster)}/summary`;
-        const fetchUrl = revision > 0 ? `${summaryPath}?refresh=true` : summaryPath;
-        let entry: FleetEntry;
-        try {
-          const summary = await request<Summary>(fetchUrl, { signal: abort.signal });
-          writeSwrCache(swrUser, `k8s::${summaryPath}`, summary);
-          entry = { cluster, summary };
-        } catch (e) {
-          if (abort.signal.aborted) return;
-          const fallbackCached = cachedEntries[scopePath(cluster)];
-          entry = fallbackCached ? fallbackCached : { cluster, error: errorMessage(e) };
+    const loadLegacyFallback = async () => {
+      try {
+        const clustersUrl =
+          revision > 0 ? withBackendRefreshParam('/api/kubernetes/clusters') : '/api/kubernetes/clusters';
+        const data = await request<{ clusters: ExtendedClusterTarget[] }>(clustersUrl, { signal: abort.signal });
+        if (abort.signal.aborted) return;
+        const list = data?.clusters || [];
+        writeSwrCache(swrUser, 'k8s::/api/kubernetes/clusters', data);
+
+        const cachedEntries: Record<string, FleetEntry> = {};
+        if (revision > 0) {
+          list.forEach((c) => invalidateSwrCache(swrUser, `k8s::${clusterApi(c)}/summary`));
+        } else {
+          list.forEach((c) => {
+            const cachedSummary = readSwrCache<Summary>(swrUser, `k8s::${clusterApi(c)}/summary`, 30 * 60 * 1000);
+            if (cachedSummary) {
+              cachedEntries[scopePath(c)] = { cluster: c, summary: cachedSummary };
+            }
+          });
         }
-        if (!abort.signal.aborted) {
-          setBatch((prev) => ({
-            source: clusters,
-            entries: {
-              ...(prev?.source === clusters ? prev.entries : {}),
-              [scopePath(cluster)]: entry,
-            },
-          }));
-        }
+        setFleetState({ clusters: list, entries: cachedEntries, loading: false, error: '' });
+
+        if (!list.length) return;
+        let index = 0;
+        const worker = async () => {
+          while (!abort.signal.aborted && index < list.length) {
+            const cluster = list[index++];
+            const summaryPath = `${clusterApi(cluster)}/summary`;
+            const fetchUrl = revision > 0 ? withBackendRefreshParam(summaryPath) : summaryPath;
+            let entry: FleetEntry;
+            try {
+              const summary = await request<Summary>(fetchUrl, { signal: abort.signal });
+              writeSwrCache(swrUser, `k8s::${summaryPath}`, summary);
+              entry = { cluster, summary };
+            } catch (e) {
+              if (abort.signal.aborted) return;
+              const fallbackCached = cachedEntries[scopePath(cluster)];
+              entry = fallbackCached ? fallbackCached : { cluster, error: errorMessage(e) };
+            }
+            if (!abort.signal.aborted) {
+              setFleetState((prev) => ({
+                ...prev,
+                entries: {
+                  ...prev.entries,
+                  [scopePath(cluster)]: entry,
+                },
+              }));
+            }
+          }
+        };
+        for (let i = 0; i < Math.min(3, list.length); ++i) void worker();
+      } catch (e) {
+        if (abort.signal.aborted) return;
+        setFleetState((prev) => ({ ...prev, loading: false, error: errorMessage(e) }));
       }
     };
-    for (let i = 0; i < Math.min(3, clusters.length); ++i) void worker();
-    return () => abort.abort();
-  }, [clusters, revision]);
 
-  const entries = useMemo(() => {
-    if (!clusters?.length) return {};
-    if (batch?.source === clusters && batch) return batch.entries;
-    if (revision === 0) {
-      const swrUser = currentSwrUser();
-      const hydrated: Record<string, FleetEntry> = {};
-      clusters.forEach((c) => {
-        const cached = readSwrCache<Summary>(swrUser, `k8s::${clusterApi(c)}/summary`, 30 * 60 * 1000);
-        if (cached) hydrated[scopePath(c)] = { cluster: c, summary: cached };
-      });
-      if (Object.keys(hydrated).length > 0) return hydrated;
-    }
-    return {};
-  }, [batch, clusters, revision]);
+    const fleetUrl =
+      revision > 0 ? withBackendRefreshParam('/api/kubernetes/fleet-summary') : '/api/kubernetes/fleet-summary';
+
+    request<FleetSummaryResponse>(fleetUrl, { signal: abort.signal }).then(
+      (fleet) => {
+        if (abort.signal.aborted) return;
+        writeSwrCache(swrUser, fleetCacheKey, fleet);
+        const mapped = mapFleetSummaryResponse(fleet, swrUser);
+        setFleetState({ clusters: mapped.clusters, entries: mapped.entries, loading: false, error: '' });
+      },
+      (err) => {
+        if (abort.signal.aborted) return;
+        const isNotFoundOrNotAllowed =
+          (err instanceof ApiError && (err.status === 404 || err.status === 405)) ||
+          /^(404|405)\b/.test(errorMessage(err));
+        if (isNotFoundOrNotAllowed) {
+          void loadLegacyFallback();
+          return;
+        }
+        setFleetState((prev) => ({ ...prev, loading: false, error: errorMessage(err) }));
+      }
+    );
+
+    return () => abort.abort();
+  }, [revision]);
+
+  const { clusters, entries, loading, error } = fleetState;
   const summaries = Object.values(entries).flatMap((entry) => (entry.summary ? [entry.summary] : []));
 
   const visible = useMemo(() => {

@@ -1,8 +1,11 @@
-from typing import Dict, List, Optional, Tuple
+from collections import OrderedDict
+from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel
 from datetime import datetime
 import asyncio
+import hashlib
 import os
+import threading
 import boto3
 from botocore.config import Config
 import time
@@ -13,6 +16,108 @@ from db import AwsConnectionRecord, DatabaseManager, get_db, normalize_email
 STS_BOTO_CONFIG = Config(connect_timeout=4, read_timeout=6, retries={"max_attempts": 1})
 AWS_CLIENT_CONFIG = Config(connect_timeout=5, read_timeout=15, retries={"max_attempts": 1})
 STS_CACHE_TTL_SECONDS = 60.0
+
+_ACCOUNT_CONN_CACHE_TTL_SECONDS = 30.0
+_ACCOUNT_CONN_CACHE_MAX_ENTRIES = 1024
+_ACCOUNT_CONN_CACHE: "OrderedDict[tuple[int, str, str], tuple[float, Connection]]" = OrderedDict()
+
+_POOL_LOCK = threading.Lock()
+_POOL_EPOCH = 0
+_LAST_BOTO3_CLIENT = boto3.client
+_BOTO_POOL_LOCAL = threading.local()
+_BOTO_POOL_MAX_PER_THREAD = 16
+
+
+def _secret_digest(secret_key: str) -> str:
+    return hashlib.sha256((secret_key or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _current_pool_epoch() -> int:
+    with _POOL_LOCK:
+        return _POOL_EPOCH
+
+
+def _bump_pool_epoch() -> int:
+    global _POOL_EPOCH
+    with _POOL_LOCK:
+        _POOL_EPOCH += 1
+        return _POOL_EPOCH
+
+
+def _clear_boto_pool_for_tests() -> None:
+    global _LAST_BOTO3_CLIENT, _POOL_EPOCH
+    with _POOL_LOCK:
+        _LAST_BOTO3_CLIENT = boto3.client
+        _POOL_EPOCH += 1
+    pool = getattr(_BOTO_POOL_LOCAL, "clients", None)
+    if isinstance(pool, OrderedDict):
+        pool.clear()
+
+
+def _invalidate_account_conn_cache(
+    engine_id: int,
+    *,
+    user_email: Optional[str] = None,
+    access_key: Optional[str] = None,
+) -> None:
+    norm_email = normalize_email(user_email) if user_email else None
+    with _POOL_LOCK:
+        keys_to_drop = []
+        for k, (_, conn) in _ACCOUNT_CONN_CACHE.items():
+            if k[0] != engine_id:
+                continue
+            if norm_email is not None and k[1] != norm_email:
+                continue
+            if access_key is not None and conn.accessKey != access_key:
+                continue
+            keys_to_drop.append(k)
+        for k in keys_to_drop:
+            _ACCOUNT_CONN_CACHE.pop(k, None)
+
+
+def get_boto_client(
+    service: str,
+    *,
+    access_key: str,
+    secret_key: str,
+    region: Optional[str] = None,
+    config: Optional[Config] = None,
+) -> Any:
+    """Return a thread-local pooled boto3 client keyed by credentials digest, region, service, and epoch."""
+    global _LAST_BOTO3_CLIENT, _POOL_EPOCH
+    clean_region = region or "us-east-1"
+    with _POOL_LOCK:
+        if boto3.client is not _LAST_BOTO3_CLIENT:
+            _LAST_BOTO3_CLIENT = boto3.client
+            _POOL_EPOCH += 1
+        epoch = _POOL_EPOCH
+    key = (access_key, _secret_digest(secret_key), clean_region, service, epoch)
+    pool = getattr(_BOTO_POOL_LOCAL, "clients", None)
+    if not isinstance(pool, OrderedDict):
+        pool = OrderedDict()
+        _BOTO_POOL_LOCAL.clients = pool
+
+    client = pool.get(key)
+    if client is not None:
+        pool.move_to_end(key)
+        return client
+
+    client = boto3.client(
+        service,
+        aws_access_key_id=access_key,
+        aws_secret_access_key=secret_key,
+        region_name=clean_region,
+        config=config or AWS_CLIENT_CONFIG,
+    )
+    pool[key] = client
+    pool.move_to_end(key)
+    while len(pool) > _BOTO_POOL_MAX_PER_THREAD:
+        _, evicted = pool.popitem(last=False)
+        try:
+            evicted.close()
+        except Exception:
+            pass
+    return client
 
 class ConnectionBase(BaseModel):
     accessKey: str
@@ -50,6 +155,8 @@ class ConnectionManager:
         )
 
     def invalidate_cache(self, access_key: Optional[str] = None) -> None:
+        _bump_pool_epoch()
+        _invalidate_account_conn_cache(id(self.db.engine), access_key=access_key)
         if not access_key:
             self._sts_cache.clear()
             return
@@ -59,11 +166,11 @@ class ConnectionManager:
 
     @staticmethod
     def _test_sts_sync(access_key: str, secret_key: str, region: Optional[str]) -> str:
-        client = boto3.client(
+        client = get_boto_client(
             'sts',
-            aws_access_key_id=access_key,
-            aws_secret_access_key=secret_key,
-            region_name=region or 'us-east-1',
+            access_key=access_key,
+            secret_key=secret_key,
+            region=region or 'us-east-1',
             config=STS_BOTO_CONFIG,
         )
         identity = client.get_caller_identity()
@@ -153,7 +260,10 @@ class ConnectionManager:
                 )
                 session.add(row)
             session.flush()
-            return self._row_to_connection(row)
+            result = self._row_to_connection(row)
+        self.invalidate_cache(normalized_key)
+        _invalidate_account_conn_cache(id(self.db.engine), user_email=normalized_email)
+        return result
 
     def _list_connections_sync(self, user_email: Optional[str] = None) -> List[Connection]:
         with self.db.session_scope() as session:
@@ -164,13 +274,18 @@ class ConnectionManager:
             return [self._row_to_connection(r) for r in rows]
 
     def _delete_connection_sync(self, connection_id: str) -> bool:
+        row_key: Optional[str] = None
+        row_email: Optional[str] = None
         with self.db.session_scope() as session:
             row = session.get(AwsConnectionRecord, connection_id)
             if not row:
                 return False
-            self.invalidate_cache(row.access_key)
+            row_key = row.access_key
+            row_email = row.user_email
             session.delete(row)
-            return True
+        self.invalidate_cache(row_key)
+        _invalidate_account_conn_cache(id(self.db.engine), user_email=row_email)
+        return True
 
     def _get_connection_sync(self, connection_id: str) -> Optional[Connection]:
         with self.db.session_scope() as session:
@@ -220,6 +335,18 @@ class ConnectionManager:
         if not clean_acct:
             return await self.get_valid_connection(user_email)
 
+        engine_id = id(self.db.engine)
+        norm_email = normalize_email(user_email)
+        cache_key = (engine_id, norm_email, clean_acct)
+        now_mono = time.monotonic()
+        with _POOL_LOCK:
+            cached = _ACCOUNT_CONN_CACHE.get(cache_key)
+            if cached is not None:
+                if cached[0] > now_mono:
+                    _ACCOUNT_CONN_CACHE.move_to_end(cache_key)
+                    return cached[1]
+                _ACCOUNT_CONN_CACHE.pop(cache_key, None)
+
         connections = await self.list_connections(user_email)
         sorted_conns = sorted(
             connections,
@@ -229,6 +356,14 @@ class ConnectionManager:
         for conn in sorted_conns:
             is_valid, _, verified_acct = await self.test_connection(conn, use_cache=True)
             if is_valid and verified_acct == clean_acct:
+                with _POOL_LOCK:
+                    _ACCOUNT_CONN_CACHE[cache_key] = (
+                        time.monotonic() + _ACCOUNT_CONN_CACHE_TTL_SECONDS,
+                        conn,
+                    )
+                    _ACCOUNT_CONN_CACHE.move_to_end(cache_key)
+                    while len(_ACCOUNT_CONN_CACHE) > _ACCOUNT_CONN_CACHE_MAX_ENTRIES:
+                        _ACCOUNT_CONN_CACHE.popitem(last=False)
                 return conn
         return None
 
@@ -274,17 +409,17 @@ class ConnectionManager:
         service: str = 'eks',
         region: Optional[str] = None,
         account_id: Optional[str] = None,
-    ) -> Optional[boto3.client]:
-        """Get a boto3 client using valid credentials strictly scoped when `account_id` is given."""
+    ) -> Optional[Any]:
+        """Get a pooled boto3 client using valid credentials strictly scoped when `account_id` is given."""
         conn = await self.get_connection_for_account(user_email, account_id)
         if not conn:
             return None
 
-        return boto3.client(
+        return get_boto_client(
             service,
-            aws_access_key_id=conn.accessKey,
-            aws_secret_access_key=conn.secretKey,
-            region_name=region or conn.region or 'us-east-1',
+            access_key=conn.accessKey,
+            secret_key=conn.secretKey,
+            region=region or conn.region or 'us-east-1',
             config=AWS_CLIENT_CONFIG,
         )
 

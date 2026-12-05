@@ -30,6 +30,7 @@ import stat
 import time
 from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -47,7 +48,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.exc import SQLAlchemyError
 
 import auth
-from connections import ConnectionManager
+from connections import ConnectionManager, get_boto_client
 from db import MetadataCacheRecord, get_db, normalize_email
 from state_manager import StateManager
 
@@ -605,6 +606,7 @@ _CONNECTOR_HTTP_CLIENTS: "OrderedDict[tuple[int, str, str], httpx.AsyncClient]" 
 _CONNECTOR_MAX_CLIENTS = 24
 _CONNECTOR_JSON_BYTES = 16 * 1024 * 1024
 _CONNECTOR_LOG_BYTES = 512 * 1024
+_EKS_BOTO_CONFIG = Config(connect_timeout=4, read_timeout=10, retries={"max_attempts": 1})
 
 
 def invalidate_connector_fleet_cache(user_email: Optional[str] = None) -> None:
@@ -648,12 +650,12 @@ def _describe_eks_cluster_cached(connection: Any, account_id: str, region: str, 
     cached = _DESCRIBE_CACHE.get(key)
     if cached and cached[0] > now:
         return cached[1]
-    eks = boto3.client(
+    eks = get_boto_client(
         "eks",
-        aws_access_key_id=connection.accessKey,
-        aws_secret_access_key=connection.secretKey,
-        region_name=region,
-        config=Config(connect_timeout=4, read_timeout=10, retries={"max_attempts": 1}),
+        access_key=connection.accessKey,
+        secret_key=connection.secretKey,
+        region=region,
+        config=_EKS_BOTO_CONFIG,
     )
     try:
         info = eks.describe_cluster(name=cluster_name)["cluster"]
@@ -661,8 +663,6 @@ def _describe_eks_cluster_cached(connection: Any, account_id: str, region: str, 
         code = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
         detail = exc.response.get("Error", {}).get("Message") or "Unable to describe EKS cluster."
         raise HTTPException(code if code in (400, 403, 404) else 502, detail) from None
-    finally:
-        eks.close()
     _DESCRIBE_CACHE[key] = (now + _DESCRIBE_TTL, info)
     return info
 
@@ -721,12 +721,12 @@ async def _list_connector_clusters(user_email: str, *, refresh: bool = False) ->
         return []
 
     def _scan_region(account_id: str, conn: Any, reg: str) -> list[dict]:
-        eks = boto3.client(
+        eks = get_boto_client(
             "eks",
-            aws_access_key_id=conn.accessKey,
-            aws_secret_access_key=conn.secretKey,
-            region_name=reg,
-            config=Config(connect_timeout=4, read_timeout=10, retries={"max_attempts": 1}),
+            access_key=conn.accessKey,
+            secret_key=conn.secretKey,
+            region=reg,
+            config=_EKS_BOTO_CONFIG,
         )
         rows = []
         try:
@@ -757,8 +757,6 @@ async def _list_connector_clusters(user_email: str, *, refresh: bool = False) ->
                     })
         except Exception:
             pass
-        finally:
-            eks.close()
         return rows
 
     tasks = [
@@ -1036,6 +1034,55 @@ class ConnectorClusterAccess:
             content_type=content_type,
             raw_body=raw_body,
         )
+
+    @asynccontextmanager
+    async def stream_log(self, path: str, *, params: Optional[dict] = None):
+        if not isinstance(path, str) or not path.startswith("/") or ".." in path.split("/") or "\x00" in path:
+            raise _denied()
+        query = urlencode({k: v for k, v in (params or {}).items() if v is not None}) if params else ""
+        conn_ctx = await self.eks_connection()
+        headers = {
+            "Accept": "text/plain",
+            "Authorization": "Bearer " + conn_ctx.token,
+            "Accept-Encoding": "identity",
+        }
+        target = self.endpoint.rstrip("/") + path + ("?" + query if query else "")
+        timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
+        try:
+            async with httpx.AsyncClient(verify=conn_ctx.tls, timeout=timeout) as client:
+                async with client.stream("GET", target, headers=headers) as res:
+                    if not 200 <= res.status_code < 300:
+                        err_bytes = (await res.aread())[:65536]
+                        detail_msg = f"Kubernetes API returned HTTP {res.status_code}."
+                        try:
+                            err_obj = jsonlib.loads(err_bytes)
+                            if isinstance(err_obj, dict) and err_obj.get("message"):
+                                detail_msg = str(err_obj["message"])
+                        except Exception:
+                            pass
+                        code = (
+                            res.status_code
+                            if res.status_code in {400, 401, 403, 404, 405, 409, 410, 413, 415, 422, 429, 502, 503, 504}
+                            else 502
+                        )
+                        raise HTTPException(code, detail_msg)
+
+                    async def _iter_lines():
+                        try:
+                            async for line in res.aiter_lines():
+                                yield line
+                        except httpx.TimeoutException:
+                            raise HTTPException(504, "The Kubernetes API log stream timed out.") from None
+                        except httpx.HTTPError as exc:
+                            raise HTTPException(502, f"Unable to stream from Kubernetes cluster API: {exc}") from None
+
+                    yield _iter_lines()
+        except HTTPException:
+            raise
+        except httpx.TimeoutException:
+            raise HTTPException(504, "The Kubernetes API timed out.") from None
+        except httpx.HTTPError as exc:
+            raise HTTPException(502, f"Unable to reach Kubernetes cluster API: {exc}") from None
 
 
 async def get_connector_cluster_access(

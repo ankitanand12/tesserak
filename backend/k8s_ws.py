@@ -1,9 +1,10 @@
 """Shared Kubernetes v4.channel.k8s.io WebSocket exec PTY relay for FastAPI WebSockets."""
 import asyncio
 import codecs
+import inspect
 import json
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import urlencode
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -32,6 +33,7 @@ async def relay_k8s_exec(
     idle_deadline_fn: Optional[Callable[[], Optional[float]]] = None,
     on_user_input: Optional[Callable[[], None]] = None,
     on_tick_check: Optional[Callable[[], Optional[dict]]] = None,
+    on_disconnect: Optional[Callable[[], Any]] = None,
 ) -> None:
     """Connect to Kubernetes /exec WebSocket and bi-directionally relay TTY bytes & resizes."""
     cmd = build_exec_cmd(shell)
@@ -65,6 +67,8 @@ async def relay_k8s_exec(
             max_queue=16,
             open_timeout=8,
             close_timeout=2,
+            ping_interval=20,
+            ping_timeout=20,
         ) as upstream:
             await client_ws.accept(subprotocol=TERMINAL_SUBPROTOCOL)
             accepted = True
@@ -116,7 +120,14 @@ async def relay_k8s_exec(
                         if err_text:
                             try:
                                 parsed = json.loads(err_text)
-                                if parsed.get("status") == "Failure" and parsed.get("message"):
+                                if parsed.get("status") == "Success":
+                                    await send_frame({
+                                        "type": "status",
+                                        "status": "exited",
+                                        "code": "SHELL_EXITED",
+                                        "message": "Shell exited cleanly.",
+                                    })
+                                elif parsed.get("status") == "Failure" and parsed.get("message"):
                                     await send_frame({"type": "error", "message": str(parsed["message"])})
                             except Exception:
                                 pass
@@ -168,6 +179,13 @@ async def relay_k8s_exec(
             t.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if on_disconnect is not None:
+            try:
+                res = on_disconnect()
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:
+                pass
         try:
             await client_ws.close(code=1000 if accepted else 1008)
         except Exception:

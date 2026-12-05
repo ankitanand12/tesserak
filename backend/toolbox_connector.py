@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +28,10 @@ log = logging.getLogger("tesserak.toolbox.connector")
 _OPTIONS_CACHE: dict[str, tuple[float, tuple[list[str], list[str]]]] = {}
 _OPTIONS_MEM_TTL = 120.0
 _OPTIONS_DB_TTL = 600.0
+_ACTIVITY_TIMESTAMPS: dict[str, float] = {}
+_SESSION_SNAP_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_ACTIVITY_DB_DEBOUNCE_SECONDS = 10.0
+_SNAP_CACHE_TTL_SECONDS = 5.0
 
 IDLE_TIMEOUT_SECONDS = 300  # 5 minutes inactivity expiration (starts once pod is ready/interactive)
 HARD_TIMEOUT_SECONDS = 3600
@@ -129,6 +134,41 @@ def _digest(token: str) -> str:
 
 def _iso_from_ts(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _effective_last_activity(row: "ConnectorSessionRecord") -> float:
+    return max(float(row.last_activity), float(_ACTIVITY_TIMESTAMPS.get(row.id, 0.0)))
+
+
+def _effective_deadline(row: "ConnectorSessionRecord") -> float:
+    if row.status == "starting":
+        return float(row.created_at) + START_TIMEOUT_SECONDS
+    return min(_effective_last_activity(row) + IDLE_TIMEOUT_SECONDS, float(row.hard_deadline))
+
+
+def _effective_is_expired(row: "ConnectorSessionRecord", now: Optional[float] = None) -> bool:
+    ts = now if now is not None else time.time()
+    if row.status in DEAD_STATUSES:
+        return True
+    if row.status == "starting":
+        return ts >= float(row.created_at) + START_TIMEOUT_SECONDS
+    return ts >= _effective_deadline(row)
+
+
+def _effective_snapshot(row: "ConnectorSessionRecord", now: Optional[float] = None) -> dict[str, Any]:
+    ts = now if now is not None else time.time()
+    snap = row.snapshot(ts)
+    if row.status not in DEAD_STATUSES and row.status != "starting":
+        dl = _effective_deadline(row)
+        snap["idleDeadline"] = _iso_from_ts(dl)
+        snap["idleDeadlineTs"] = dl
+        snap["remainingSeconds"] = max(0, int(dl - ts))
+    return snap
+
+
+def _prune_session_caches(sid: str) -> None:
+    _ACTIVITY_TIMESTAMPS.pop(sid, None)
+    _SESSION_SNAP_CACHE.pop(sid, None)
 
 
 class ConnectorBase(DeclarativeBase):
@@ -427,7 +467,7 @@ async def _refresh_pod_state(access, row_id: str) -> Optional[dict[str, Any]]:
         if not row:
             return None
         now = time.time()
-        if row.status not in DEAD_STATUSES and now >= row.deadline:
+        if row.status not in DEAD_STATUSES and now >= _effective_deadline(row):
             row.status = "expired"
             row.reason = "Session expired after 5 minutes of inactivity. Click Reconnect or re-open Terminal to start a new pod."
             db.commit()
@@ -435,18 +475,21 @@ async def _refresh_pod_state(access, row_id: str) -> Optional[dict[str, Any]]:
             row.status = "failed"
             row.reason = "Timed out waiting for terminal pod to become ready."
             db.commit()
-        snap = row.snapshot(now)
+        if row.status in DEAD_STATUSES:
+            _prune_session_caches(row_id)
+        snap = _effective_snapshot(row, now)
         pod_name, ns, st = row.pod_name, row.namespace, row.status
         pod_uid = row.pod_uid
 
     if st in DEAD_STATUSES:
+        _prune_session_caches(row_id)
         with _db_session() as db:
             r2 = db.get(ConnectorSessionRecord, row_id)
             if r2 and not r2.cleanup_done:
                 await _cleanup_k8s_resources(access, r2)
                 r2.cleanup_done = True
                 db.commit()
-                snap = r2.snapshot(time.time())
+                snap = _effective_snapshot(r2, time.time())
         return snap
 
     try:
@@ -460,7 +503,8 @@ async def _refresh_pod_state(access, row_id: str) -> Optional[dict[str, Any]]:
                     r2.reason = "Terminal pod was removed from the cluster."
                     r2.cleanup_done = True
                     db.commit()
-                    return r2.snapshot(time.time())
+                    _prune_session_caches(row_id)
+                    return _effective_snapshot(r2, time.time())
         return snap
 
     meta = pod.get("metadata") or {}
@@ -504,6 +548,7 @@ async def _refresh_pod_state(access, row_id: str) -> Optional[dict[str, Any]]:
             if meta.get("deletionTimestamp") or phase in ("Succeeded", "Failed"):
                 r2.status = "ended" if phase == "Succeeded" else "failed"
                 r2.reason = waiting_reason or f"Terminal pod exited ({phase})."
+                _prune_session_caches(row_id)
             elif phase == "Running" and container_ready:
                 if r2.status == "starting":
                     r2.status = "ready"
@@ -512,12 +557,15 @@ async def _refresh_pod_state(access, row_id: str) -> Optional[dict[str, Any]]:
             else:
                 r2.status = "starting"
                 r2.reason = waiting_reason or f"Pod phase: {phase}. Waiting for container to be ready..."
+        else:
+            _prune_session_caches(row_id)
         db.commit()
-        return r2.snapshot(now)
+        return _effective_snapshot(r2, now)
 
 
 async def _expire_idle_sessions_once() -> None:
     now = time.time()
+    mono_now = time.monotonic()
     with _db_session() as db:
         rows = db.scalars(
             select(ConnectorSessionRecord).where(
@@ -533,19 +581,21 @@ async def _expire_idle_sessions_once() -> None:
                         row.status = "failed"
                         row.reason = "Terminal pod startup timed out."
                         changed = True
-                elif now >= row.deadline:
+                elif now >= _effective_deadline(row):
                     row.status = "expired"
                     row.reason = "Session expired after 5 minutes of inactivity."
                     changed = True
-            if row.status in DEAD_STATUSES and not row.cleanup_done:
-                to_cleanup.append((
-                    row.id,
-                    row.user_email,
-                    row.issuer,
-                    row.account_id,
-                    row.region,
-                    row.cluster_name,
-                ))
+            if row.status in DEAD_STATUSES:
+                _prune_session_caches(row.id)
+                if not row.cleanup_done:
+                    to_cleanup.append((
+                        row.id,
+                        row.user_email,
+                        row.issuer,
+                        row.account_id,
+                        row.region,
+                        row.cluster_name,
+                    ))
             if changed:
                 db.add(row)
         db.commit()
@@ -559,12 +609,19 @@ async def _expire_idle_sessions_once() -> None:
                     await _cleanup_k8s_resources(access, row)
                     row.cleanup_done = True
                     db.commit()
+                    _prune_session_caches(sid)
         except Exception:
             with _db_session() as db:
                 row = db.get(ConnectorSessionRecord, sid)
                 if row and time.time() - float(row.created_at) > 1800:
                     row.cleanup_done = True
                     db.commit()
+                    _prune_session_caches(sid)
+
+    for stale_sid in [k for k, ts in list(_ACTIVITY_TIMESTAMPS.items()) if (now - ts) > HARD_TIMEOUT_SECONDS]:
+        _ACTIVITY_TIMESTAMPS.pop(stale_sid, None)
+    for stale_sid in [k for k, (cts, _) in list(_SESSION_SNAP_CACHE.items()) if (mono_now - cts) > (_SNAP_CACHE_TTL_SECONDS * 2)]:
+        _SESSION_SNAP_CACHE.pop(stale_sid, None)
 
 
 async def _connector_reaper_loop(stop_event: asyncio.Event) -> None:
@@ -679,12 +736,13 @@ async def connector_options(access, *, refresh: bool = False) -> dict[str, Any]:
             .order_by(ConnectorSessionRecord.created_at.desc())
         ).all()
         for row in rows:
-            if row.status not in DEAD_STATUSES and not row.is_expired(now):
-                active_snap = row.snapshot(now)
+            if row.status not in DEAD_STATUSES and not _effective_is_expired(row, now):
+                active_snap = _effective_snapshot(row, now)
                 break
-            if row.status not in DEAD_STATUSES and row.is_expired(now):
+            if row.status not in DEAD_STATUSES and _effective_is_expired(row, now):
                 row.status = "expired"
                 row.reason = "Session expired after 5 minutes of inactivity."
+                _prune_session_caches(row.id)
         db.commit()
 
     return {
@@ -749,7 +807,7 @@ async def connector_launch(
         for r in existing_rows:
             if (
                 not force_new
-                and not r.is_expired(now)
+                and not _effective_is_expired(r, now)
                 and r.image == image
                 and r.namespace == namespace
                 and (r.node or None) == node
@@ -759,10 +817,12 @@ async def connector_launch(
                 reuse_id = r.id
                 if r.shell != shell:
                     r.shell = shell
+                    _SESSION_SNAP_CACHE.pop(r.id, None)
             else:
                 r.status = "ended"
                 r.reason = "Replaced by a new terminal session configuration."
                 stale_to_cleanup.append(r.id)
+                _prune_session_caches(r.id)
         db.commit()
 
     if stale_to_cleanup:
@@ -841,6 +901,7 @@ async def connector_launch(
                 saved.status = "failed"
                 saved.reason = f"Failed to launch pod in cluster: {getattr(exc, 'detail', str(exc))}"
                 db.commit()
+        _prune_session_caches(sid)
         raise HTTPException(getattr(exc, "status_code", 502), getattr(exc, "detail", str(exc))) from None
 
     return await _refresh_pod_state(access, sid) or row.snapshot(time.time())
@@ -866,10 +927,12 @@ async def connector_end(access, sid: str) -> dict[str, Any]:
         row.reason = "Terminal pod session terminated by operator."
         row.ticket_hash = None
         db.commit()
+        _prune_session_caches(sid)
         await _cleanup_k8s_resources(access, row)
         row.cleanup_done = True
         db.commit()
-        return row.snapshot(time.time())
+        _prune_session_caches(sid)
+        return _effective_snapshot(row, time.time())
 
 
 async def connector_issue_ticket(access, sid: str, shell: Optional[str] = None) -> dict[str, Any]:
@@ -886,10 +949,12 @@ async def connector_issue_ticket(access, sid: str, shell: Optional[str] = None) 
             raise HTTPException(404, "Terminal session not found.")
         if shell in ("bash", "sh"):
             row.shell = shell
+        eff_dl = _effective_deadline(row)
         row.ticket_hash = _digest(ticket)
-        row.ticket_exp = min(now + TICKET_TTL_SECONDS, row.deadline)
+        row.ticket_exp = min(now + TICKET_TTL_SECONDS, eff_dl)
         row.last_activity = now
         db.commit()
+    _SESSION_SNAP_CACHE.pop(sid, None)
     return {"ticket": ticket, "expiresIn": TICKET_TTL_SECONDS}
 
 
@@ -915,7 +980,7 @@ async def connector_attach_ws(
             or row.region != region
             or row.cluster_name != cluster_name
             or row.status in DEAD_STATUSES
-            or row.is_expired(now)
+            or _effective_is_expired(row, now)
             or not row.ticket_hash
             or not row.ticket_exp
             or now >= float(row.ticket_exp)
@@ -930,53 +995,125 @@ async def connector_attach_ws(
         pod_name, ns, shell = row.pod_name, row.namespace, row.shell
         db.commit()
 
+    _SESSION_SNAP_CACHE.pop(sid, None)
+    last_flush_mono = time.monotonic()
+    flush_lock = threading.Lock()
+
     access = await build_connector_cluster_access(user_email, issuer, account_id, region, cluster_name)
     conn_ctx = await access.eks_connection()
 
     def record_activity() -> None:
-        with _db_session() as db:
-            cur = db.get(ConnectorSessionRecord, sid)
-            if cur and cur.status not in DEAD_STATUSES:
-                cur.last_activity = time.time()
-                db.commit()
+        nonlocal last_flush_mono
+        ts = time.time()
+        _ACTIVITY_TIMESTAMPS[sid] = ts
+        mono_now = time.monotonic()
+        if (mono_now - last_flush_mono) < _ACTIVITY_DB_DEBOUNCE_SECONDS:
+            return
+        with flush_lock:
+            mono_now = time.monotonic()
+            if (mono_now - last_flush_mono) < _ACTIVITY_DB_DEBOUNCE_SECONDS:
+                return
+            with _db_session() as db:
+                cur = db.get(ConnectorSessionRecord, sid)
+                if cur and cur.status not in DEAD_STATUSES:
+                    latest = _ACTIVITY_TIMESTAMPS.get(sid, ts)
+                    cur.last_activity = max(float(cur.last_activity), latest)
+                    db.commit()
+                    last_flush_mono = mono_now
+
+    def flush_activity() -> None:
+        nonlocal last_flush_mono
+        ts = _ACTIVITY_TIMESTAMPS.get(sid)
+        if ts is None:
+            return
+        try:
+            with flush_lock:
+                with _db_session() as db:
+                    cur = db.get(ConnectorSessionRecord, sid)
+                    if cur and cur.status not in DEAD_STATUSES:
+                        latest = _ACTIVITY_TIMESTAMPS.get(sid, ts)
+                        if latest > float(cur.last_activity):
+                            cur.last_activity = latest
+                            db.commit()
+                            last_flush_mono = time.monotonic()
+        except Exception:
+            pass
 
     def tick_status() -> Optional[dict[str, Any]]:
         ts = time.time()
+        mono_now = time.monotonic()
+        cached = _SESSION_SNAP_CACHE.get(sid)
+        if cached is not None and (mono_now - cached[0]) < _SNAP_CACHE_TTL_SECONDS:
+            snap = cached[1]
+            if snap["status"] not in DEAD_STATUSES:
+                if snap["status"] == "starting":
+                    dl = float(snap["created_at"]) + START_TIMEOUT_SECONDS
+                else:
+                    eff_last = max(float(snap["last_activity"]), float(_ACTIVITY_TIMESTAMPS.get(sid, 0.0)))
+                    dl = min(eff_last + IDLE_TIMEOUT_SECONDS, float(snap["hard_deadline"]))
+                if ts < dl:
+                    return {
+                        "type": "status",
+                        "status": snap["status"],
+                        "idleDeadline": _iso_from_ts(dl),
+                        "idleDeadlineTs": dl,
+                        "remainingSeconds": max(0, int(dl - ts)),
+                    }
+            _SESSION_SNAP_CACHE.pop(sid, None)
+
         with _db_session() as db:
             cur = db.get(ConnectorSessionRecord, sid)
             if not cur:
+                _prune_session_caches(sid)
                 return {"type": "error", "code": "SESSION_GONE", "message": "Session no longer exists."}
-            if cur.status in DEAD_STATUSES or ts >= cur.deadline:
+            eff_dl = _effective_deadline(cur)
+            if cur.status in DEAD_STATUSES or ts >= eff_dl:
                 if cur.status not in DEAD_STATUSES:
                     cur.status = "expired"
                     cur.reason = "Session expired after 5 minutes of inactivity. Re-open or click Terminal to start a new pod."
                     db.commit()
+                reason = cur.reason or "Session expired after 5 minutes of inactivity."
+                _prune_session_caches(sid)
                 return {
                     "type": "error",
                     "code": "IDLE_EXPIRED",
-                    "message": cur.reason or "Session expired after 5 minutes of inactivity.",
+                    "message": reason,
                 }
-            dl = cur.deadline
+            _SESSION_SNAP_CACHE[sid] = (
+                mono_now,
+                {
+                    "status": cur.status,
+                    "reason": cur.reason,
+                    "created_at": float(cur.created_at),
+                    "last_activity": float(cur.last_activity),
+                    "hard_deadline": float(cur.hard_deadline),
+                },
+            )
             return {
                 "type": "status",
                 "status": cur.status,
-                "idleDeadline": _iso_from_ts(dl),
-                "idleDeadlineTs": dl,
-                "remainingSeconds": max(0, int(dl - ts)),
+                "idleDeadline": _iso_from_ts(eff_dl),
+                "idleDeadlineTs": eff_dl,
+                "remainingSeconds": max(0, int(eff_dl - ts)),
             }
 
-    await relay_k8s_exec(
-        ws,
-        endpoint=access.endpoint,
-        tls_context=conn_ctx.tls,
-        bearer_token=conn_ctx.token,
-        namespace=ns,
-        pod_name=pod_name,
-        shell=shell,
-        container=CONTAINER_NAME,
-        on_user_input=record_activity,
-        on_tick_check=tick_status,
-    )
+    try:
+        await relay_k8s_exec(
+            ws,
+            endpoint=access.endpoint,
+            tls_context=conn_ctx.tls,
+            bearer_token=conn_ctx.token,
+            namespace=ns,
+            pod_name=pod_name,
+            shell=shell,
+            container=CONTAINER_NAME,
+            on_user_input=record_activity,
+            on_tick_check=tick_status,
+            on_disconnect=flush_activity,
+        )
+    finally:
+        flush_activity()
+        _SESSION_SNAP_CACHE.pop(sid, None)
 
 
 def owns_connector_session(sid: str) -> bool:

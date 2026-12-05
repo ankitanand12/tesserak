@@ -1,10 +1,14 @@
-import React, { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Box,
   Button,
   Checkbox,
   Chip,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
   FormControlLabel,
   Grid,
   IconButton,
@@ -29,6 +33,7 @@ import {
   Typography,
 } from '@mui/material';
 import {
+  BugReport as BugReportIcon,
   Close as CloseIcon,
   ContentCopy as CopyIcon,
   DeleteOutline as DeleteIcon,
@@ -36,14 +41,16 @@ import {
   MoreVert as MoreVertIcon,
   PauseCircleOutline as PauseIcon,
   PlayArrow as PlayIcon,
+  Refresh as RefreshIcon,
   Terminal as TerminalIcon,
   WarningAmber as WarningIcon,
 } from '@mui/icons-material';
 import { useNavigate } from 'react-router-dom';
 import { stringify } from 'yaml';
+import { apiUrl } from '../../config/api';
 import { formatClusterDateTime, getPodStatusChipColor } from '../Clusters/NodeDetailsDialog';
 import { ConfirmDeleteDialog } from '../ConfirmDeleteDialog';
-import { ClusterTarget, clusterApi, request, useClusterRead, withQuery, workspacePath } from './api';
+import { ClusterTarget, clusterApi, errorMessage, request, useClusterRead, withQuery, workspacePath } from './api';
 
 const TerminalSurface = lazy(() => import('./TerminalSurface'));
 
@@ -273,34 +280,257 @@ function ObjectEvents({ url }: { url: string }) {
   );
 }
 
+const MAX_LOG_LINES = 5000;
+
+function appendLogLines(prev: string[], incoming: string[]): string[] {
+  if (!incoming.length) return prev;
+  const combined = prev.length ? [...prev, ...incoming] : [...incoming];
+  return combined.length > MAX_LOG_LINES ? combined.slice(combined.length - MAX_LOG_LINES) : combined;
+}
+
+function decodeUtf8(bytes: Uint8Array, decoder: TextDecoder | null, stream: boolean): string {
+  if (decoder) return decoder.decode(bytes, { stream });
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += String.fromCharCode(bytes[i]);
+  }
+  return out;
+}
+
+function parseSseEventBlock(
+  block: string,
+  handlers: {
+    onLines: (lines: string[]) => void;
+    onError: (msg: string) => void;
+    onEnd: () => void;
+  }
+) {
+  let eventName = 'message';
+  const dataLines: string[] = [];
+  for (const rawLine of block.split('\n')) {
+    if (!rawLine || rawLine.startsWith(':')) continue;
+    const colonIdx = rawLine.indexOf(':');
+    const field = colonIdx === -1 ? rawLine : rawLine.slice(0, colonIdx);
+    let value = colonIdx === -1 ? '' : rawLine.slice(colonIdx + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+    if (field === 'event') eventName = value.trim();
+    else if (field === 'data') dataLines.push(value);
+  }
+  if (!dataLines.length) return;
+  const payload = dataLines.join('\n');
+
+  if (eventName === 'end') {
+    handlers.onEnd();
+    return;
+  }
+
+  if (eventName === 'error') {
+    let msg = payload;
+    try {
+      const parsed = JSON.parse(payload);
+      if (typeof parsed?.message === 'string') msg = parsed.message;
+    } catch {
+      // Keep raw payload message
+    }
+    handlers.onError(msg || 'Log stream error.');
+    return;
+  }
+
+  if (eventName === 'log' || eventName === 'message') {
+    let lineText = payload;
+    try {
+      const parsed = JSON.parse(payload);
+      if (typeof parsed?.line === 'string') {
+        lineText = parsed.line;
+      }
+    } catch {
+      // Raw line fallback
+    }
+    const normalized = lineText.replace(/\r\n/g, '\n').replace(/\n$/, '');
+    handlers.onLines(normalized ? normalized.split('\n') : ['']);
+  }
+}
+
+type LogStreamStatus = 'connecting' | 'streaming' | 'paused' | 'ended' | 'error';
+
 function PodLogs({ base, item }: { base: string; item: ResourceDetail }) {
   const [container, setContainer] = useState(item.containers?.[0] || '');
   const [previous, setPrevious] = useState(false);
-  const [follow, setFollow] = useState(false);
+  const [streaming, setStreaming] = useState(true);
+  const [streamSeq, setStreamSeq] = useState(0);
   const [tail, setTail] = useState('100');
   const [filter, setFilter] = useState('');
-  const [revision, setRevision] = useState(0);
+  const [lines, setLines] = useState<string[]>([]);
+  const [streamStatus, setStreamStatus] = useState<LogStreamStatus>('connecting');
+  const [error, setError] = useState('');
 
   useEffect(() => {
-    if (!follow) return;
-    const timer = window.setInterval(() => setRevision((n) => n + 1), 5000);
-    return () => window.clearInterval(timer);
-  }, [follow]);
+    if (!container) {
+      setLines([]);
+      setError('');
+      setStreamStatus('paused');
+      return;
+    }
+    if (!streaming) {
+      setStreamStatus((prev) => (prev === 'ended' ? 'ended' : 'paused'));
+      return;
+    }
 
-  const url = withQuery(`${base}/logs`, {
-    namespace: item.summary.namespace || undefined,
-    pod: item.summary.name,
-    container,
-    previous: String(previous),
-    tail,
-  });
-  const { data, loading, error } = useClusterRead<{ text: string }>(container ? url : null, revision);
-  const lines = data?.text.split('\n') || [];
-  const filteredLines = lines.filter((line) => !filter || line.toLowerCase().includes(filter.toLowerCase()));
+    const controller = new AbortController();
+    setLines([]);
+    setError('');
+    setStreamStatus('connecting');
+
+    const streamUrl = withQuery(`${base}/logs/stream`, {
+      namespace: item.summary.namespace || undefined,
+      pod: item.summary.name,
+      container,
+      previous: String(previous),
+      tail,
+      timestamps: 'true',
+    });
+
+    const fallbackUrl = withQuery(`${base}/logs`, {
+      namespace: item.summary.namespace || undefined,
+      pod: item.summary.name,
+      container,
+      previous: String(previous),
+      tail,
+    });
+
+    let ended = false;
+    const handlers = {
+      onLines: (incoming: string[]) => {
+        if (controller.signal.aborted) return;
+        setStreamStatus('streaming');
+        setLines((prev) => appendLogLines(prev, incoming));
+      },
+      onError: (msg: string) => {
+        if (controller.signal.aborted) return;
+        setError(msg);
+        setStreamStatus('error');
+        ended = true;
+      },
+      onEnd: () => {
+        if (controller.signal.aborted) return;
+        ended = true;
+        setStreamStatus('ended');
+      },
+    };
+
+    const run = async () => {
+      try {
+        const response = await fetch(apiUrl(streamUrl), {
+          cache: 'no-store',
+          signal: controller.signal,
+          headers: { Accept: 'text/event-stream' },
+        });
+        if (controller.signal.aborted) return;
+
+        if (!response.ok) {
+          if (response.status === 404 || response.status === 405) {
+            const legacy = await request<{ text: string }>(fallbackUrl, { signal: controller.signal });
+            if (controller.signal.aborted) return;
+            const textLines = (legacy?.text || '').split('\n');
+            setLines(textLines.length > MAX_LOG_LINES ? textLines.slice(textLines.length - MAX_LOG_LINES) : textLines);
+            setStreamStatus('ended');
+            return;
+          }
+          const body = await response.text();
+          let detail = '';
+          if (response.headers?.get('content-type')?.includes('application/json')) {
+            try {
+              const parsed = JSON.parse(body);
+              if (typeof parsed?.detail === 'string') detail = parsed.detail;
+              else if (typeof parsed?.detail?.message === 'string') detail = parsed.detail.message;
+            } catch {
+              detail = body.trim();
+            }
+          }
+          setError(`${response.status} ${detail || response.statusText || 'Log stream failed'}`);
+          setStreamStatus('error');
+          return;
+        }
+
+        const reader = response.body?.getReader ? response.body.getReader() : null;
+        if (!reader) {
+          const rawText = typeof response.text === 'function' ? await response.text() : '';
+          if (controller.signal.aborted) return;
+          if (
+            response.headers?.get('content-type')?.includes('application/json') ||
+            rawText.trim().startsWith('{')
+          ) {
+            try {
+              const parsed = JSON.parse(rawText);
+              if (typeof parsed?.text === 'string') {
+                setLines(appendLogLines([], parsed.text.split('\n')));
+                setStreamStatus('ended');
+                return;
+              }
+            } catch {
+              // Fall through to SSE parse
+            }
+          }
+          const normalized = rawText.replace(/\r\n/g, '\n');
+          const blocks = normalized.split('\n\n');
+          blocks.forEach((b) => {
+            if (b.trim() && !ended) parseSseEventBlock(b, handlers);
+          });
+          if (!ended) setStreamStatus('ended');
+          return;
+        }
+
+        setStreamStatus('streaming');
+        const decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
+        let buffer = '';
+        while (!controller.signal.aborted && !ended) {
+          const { done, value } = await reader.read();
+          if (done) {
+            buffer += decodeUtf8(new Uint8Array(), decoder, false);
+            break;
+          }
+          if (value) {
+            buffer += decodeUtf8(value, decoder, true);
+            buffer = buffer.replace(/\r\n/g, '\n');
+            let splitIdx = buffer.indexOf('\n\n');
+            while (splitIdx !== -1 && !ended) {
+              const block = buffer.slice(0, splitIdx);
+              buffer = buffer.slice(splitIdx + 2);
+              if (block.trim()) parseSseEventBlock(block, handlers);
+              splitIdx = buffer.indexOf('\n\n');
+            }
+          }
+        }
+        if (!controller.signal.aborted && !ended && buffer.trim()) {
+          parseSseEventBlock(buffer.replace(/\r\n/g, '\n'), handlers);
+        }
+        if (!controller.signal.aborted && !ended) {
+          setStreamStatus('ended');
+        }
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore stream cancel errors on close
+        }
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setError(errorMessage(err));
+        setStreamStatus('error');
+      }
+    };
+
+    void run();
+    return () => controller.abort();
+  }, [base, container, item.summary.name, item.summary.namespace, previous, streamSeq, streaming, tail]);
+
+  const filteredLines = useMemo(
+    () => lines.filter((line) => !filter || line.toLowerCase().includes(filter.toLowerCase())),
+    [filter, lines]
+  );
   const text = filteredLines.join('\n');
 
   const download = () => {
-    if (text == null) return;
+    if (!text) return;
     const blobUrl = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
     const link = document.createElement('a');
     link.href = blobUrl;
@@ -308,6 +538,26 @@ function PodLogs({ base, item }: { base: string; item: ResourceDetail }) {
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(blobUrl), 0);
   };
+
+  const toggleStream = () => {
+    if (streaming && streamStatus !== 'ended' && streamStatus !== 'error') {
+      setStreaming(false);
+    } else {
+      setStreaming(true);
+      setStreamSeq((n) => n + 1);
+    }
+  };
+
+  const statusChipProps: { label: string; color: 'success' | 'info' | 'default' | 'error' } =
+    streamStatus === 'streaming'
+      ? { label: 'Live stream', color: 'success' }
+      : streamStatus === 'connecting'
+      ? { label: 'Connecting', color: 'info' }
+      : streamStatus === 'error'
+      ? { label: 'Stream error', color: 'error' }
+      : streamStatus === 'ended'
+      ? { label: 'Stream ended', color: 'default' }
+      : { label: 'Paused', color: 'default' };
 
   return (
     <Stack spacing={1.5}>
@@ -327,7 +577,7 @@ function PodLogs({ base, item }: { base: string; item: ResourceDetail }) {
           ))}
         </TextField>
         <TextField select size="small" label="Tail lines" value={tail} onChange={(e) => setTail(e.target.value)}>
-          {['50', '100', '500', '1000'].map((n) => (
+          {['50', '100', '500', '1000', '2000'].map((n) => (
             <MenuItem key={n} value={n}>
               {n} lines
             </MenuItem>
@@ -339,13 +589,15 @@ function PodLogs({ base, item }: { base: string; item: ResourceDetail }) {
         />
         <Button
           size="small"
-          variant={follow ? 'contained' : 'outlined'}
-          color={follow ? 'warning' : 'primary'}
-          startIcon={follow ? <PauseIcon /> : <PlayIcon />}
-          onClick={() => setFollow((f) => !f)}
+          variant={streaming && streamStatus !== 'ended' ? 'contained' : 'outlined'}
+          color={streaming && streamStatus !== 'ended' ? 'warning' : 'primary'}
+          startIcon={streaming && streamStatus !== 'ended' ? <PauseIcon /> : <PlayIcon />}
+          onClick={toggleStream}
+          disabled={!container}
         >
-          {follow ? 'Pause live tail' : 'Refresh every 5s'}
+          {streaming && streamStatus !== 'ended' && streamStatus !== 'error' ? 'Pause stream' : 'Resume stream'}
         </Button>
+        <Chip size="small" label={statusChipProps.label} color={statusChipProps.color} />
         <TextField
           size="small"
           label="Filter displayed lines"
@@ -357,33 +609,256 @@ function PodLogs({ base, item }: { base: string; item: ResourceDetail }) {
           Download displayed logs
         </Button>
       </Stack>
-      {loading && <LinearProgress aria-label="Loading container output" />}
+      {streamStatus === 'connecting' && <LinearProgress aria-label="Loading container output" />}
       {error && <Alert severity="warning">{error}</Alert>}
       {!container && <Alert severity="info">No container is available for log inspection.</Alert>}
-      {data && <Box component="pre" sx={preStyle}>{text || 'No matching log lines.'}</Box>}
+      {container && (
+        <Box component="pre" sx={preStyle}>
+          {text || (streamStatus === 'connecting' ? 'Connecting to log stream…' : 'No matching log lines.')}
+        </Box>
+      )}
     </Stack>
   );
 }
+
+interface ContainerStatusItem {
+  name?: string;
+  state?: {
+    running?: Record<string, unknown>;
+    terminated?: Record<string, unknown>;
+    waiting?: { reason?: string; message?: string };
+  };
+}
+
+function getPodTerminalContainers(
+  manifest: Record<string, unknown> | undefined,
+  fallbackContainers: string[],
+  extraContainers: string[]
+): { attachable: string[]; targetOptions: string[] } {
+  const spec = (manifest?.spec as Record<string, unknown> | undefined) || undefined;
+  const status = (manifest?.status as Record<string, unknown> | undefined) || undefined;
+
+  const regularSpec = Array.isArray(spec?.containers)
+    ? (spec?.containers as Array<{ name?: string }>).map((c) => c.name).filter((n): n is string => Boolean(n))
+    : [];
+  const ephemeralSpec = Array.isArray(spec?.ephemeralContainers)
+    ? (spec?.ephemeralContainers as Array<{ name?: string }>).map((c) => c.name).filter((n): n is string => Boolean(n))
+    : [];
+  const initSpec = Array.isArray(spec?.initContainers)
+    ? (spec?.initContainers as Array<{ name?: string }>).map((c) => c.name).filter((n): n is string => Boolean(n))
+    : [];
+
+  if (!spec) {
+    const merged = Array.from(new Set([...extraContainers, ...fallbackContainers]));
+    return { attachable: merged, targetOptions: fallbackContainers };
+  }
+
+  const statusMap = new Map<string, ContainerStatusItem['state']>();
+  for (const key of ['containerStatuses', 'ephemeralContainerStatuses', 'initContainerStatuses'] as const) {
+    const arr = status?.[key];
+    if (Array.isArray(arr)) {
+      for (const entry of arr as ContainerStatusItem[]) {
+        if (entry?.name) statusMap.set(entry.name, entry.state);
+      }
+    }
+  }
+
+  const hasStatuses = statusMap.size > 0;
+  const isRunning = (name: string) => Boolean(statusMap.get(name)?.running);
+  const isTerminated = (name: string) => Boolean(statusMap.get(name)?.terminated);
+
+  const runningRegular = regularSpec.filter(isRunning);
+  const runningEphemeral = ephemeralSpec.filter(isRunning);
+  const runningInit = initSpec.filter(isRunning);
+
+  let attachable: string[];
+  if (hasStatuses) {
+    const runningAll = [...runningRegular, ...runningEphemeral, ...runningInit];
+    const nonTerminatedFallback = [...regularSpec, ...ephemeralSpec].filter((n) => !isTerminated(n));
+    attachable = Array.from(
+      new Set([...runningAll, ...extraContainers, ...(runningAll.length ? [] : nonTerminatedFallback)])
+    );
+  } else {
+    attachable = Array.from(new Set([...regularSpec, ...ephemeralSpec, ...extraContainers]));
+  }
+
+  const targetOptions = regularSpec.length ? regularSpec : fallbackContainers;
+  return { attachable, targetOptions };
+}
+
+type PodTerminalStatus = 'connecting' | 'connected' | 'exited' | 'error';
 
 function PodTerminalTab({
   base,
   namespace,
   podName,
   containers,
+  manifest,
+  onPodUpdated,
 }: {
   base: string;
   namespace: string;
   podName: string;
   containers: string[];
+  manifest?: Record<string, unknown>;
+  onPodUpdated?: () => void;
 }) {
-  const [container, setContainer] = useState(containers[0] || '');
+  const [extraContainers, setExtraContainers] = useState<string[]>([]);
+  const { attachable, targetOptions } = useMemo(
+    () => getPodTerminalContainers(manifest, containers, extraContainers),
+    [manifest, containers, extraContainers]
+  );
+
+  const [container, setContainer] = useState(() => attachable[0] || '');
   const [shell, setShell] = useState<'bash' | 'sh'>('bash');
   const [connSeq, setConnSeq] = useState(1);
+  const [termStatus, setTermStatus] = useState<PodTerminalStatus>('connecting');
   const [err, setErr] = useState('');
 
-  if (!container) {
-    return <Alert severity="info">No running container available to attach in this pod.</Alert>;
-  }
+  // Ephemeral debug container modal state
+  const [ephOpen, setEphOpen] = useState(false);
+  const [ephImage, setEphImage] = useState('nicolaka/netshoot:latest');
+  const [ephTarget, setEphTarget] = useState(() => targetOptions[0] || '');
+  const [ephPrefix, setEphPrefix] = useState('debugger');
+  const [ephCommand, setEphCommand] = useState('');
+  const [ephBusy, setEphBusy] = useState(false);
+  const [ephWaitMsg, setEphWaitMsg] = useState('');
+  const [ephError, setEphError] = useState('');
+  const ephAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if ((!container || !attachable.includes(container)) && attachable.length > 0) {
+      setContainer(attachable[0]);
+      setTermStatus('connecting');
+      setConnSeq((n) => n + 1);
+    }
+  }, [attachable, container]);
+
+  useEffect(() => {
+    if (!ephTarget && targetOptions.length > 0) {
+      setEphTarget(targetOptions[0]);
+    }
+  }, [ephTarget, targetOptions]);
+
+  useEffect(() => {
+    return () => {
+      ephAbortRef.current?.abort();
+    };
+  }, []);
+
+  const closeEphemeralModal = () => {
+    ephAbortRef.current?.abort();
+    ephAbortRef.current = null;
+    setEphBusy(false);
+    setEphWaitMsg('');
+    setEphError('');
+    setEphOpen(false);
+  };
+
+  const handleLaunchEphemeral = async () => {
+    const trimmedImage = ephImage.trim();
+    if (!trimmedImage || ephBusy) return;
+    ephAbortRef.current?.abort();
+    const controller = new AbortController();
+    ephAbortRef.current = controller;
+    setEphBusy(true);
+    setEphError('');
+    setEphWaitMsg('Creating ephemeral container...');
+
+    try {
+      const trimmedCmd = ephCommand.trim();
+      const commandParts = trimmedCmd ? trimmedCmd.split(/\s+/) : undefined;
+      const created = await request<{ name: string; image: string; targetContainerName?: string | null }>(
+        `${base}/pods/${encodeURIComponent(namespace)}/${encodeURIComponent(podName)}/ephemeral-containers`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            image: trimmedImage,
+            ...(ephTarget ? { targetContainer: ephTarget } : {}),
+            namePrefix: ephPrefix.trim() || 'debugger',
+            ...(commandParts?.length ? { command: commandParts } : {}),
+          }),
+          signal: controller.signal,
+        }
+      );
+      if (controller.signal.aborted) return;
+
+      const createdName = created.name;
+      setEphWaitMsg(`Waiting for ephemeral container ${createdName} to reach Running...`);
+
+      const podUrl = withQuery(`${base}/resources/core/v1/pods/${encodeURIComponent(podName)}`, {
+        namespace,
+      });
+
+      let isRunning = false;
+      for (let attempt = 0; attempt < 30; attempt += 1) {
+        if (controller.signal.aborted) return;
+        const detail = await request<ResourceDetail>(podUrl, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+
+        const podStatus = detail?.manifest?.status as Record<string, unknown> | undefined;
+        const ephStatuses = Array.isArray(podStatus?.ephemeralContainerStatuses)
+          ? (podStatus?.ephemeralContainerStatuses as ContainerStatusItem[])
+          : [];
+        const match = ephStatuses.find((s) => s?.name === createdName);
+        if (match?.state?.running) {
+          isRunning = true;
+          break;
+        }
+        if (match?.state?.terminated) {
+          throw new Error(`Ephemeral container ${createdName} terminated before becoming ready.`);
+        }
+        if (match?.state?.waiting?.reason && ['ErrImagePull', 'ImagePullBackOff', 'InvalidImageName'].includes(match.state.waiting.reason)) {
+          throw new Error(
+            `Ephemeral container ${createdName} failed: ${match.state.waiting.reason}${
+              match.state.waiting.message ? ` (${match.state.waiting.message})` : ''
+            }`
+          );
+        }
+        await new Promise<void>((resolve) => {
+          const timer = window.setTimeout(resolve, 1000);
+          controller.signal.addEventListener(
+            'abort',
+            () => {
+              window.clearTimeout(timer);
+              resolve();
+            },
+            { once: true }
+          );
+        });
+      }
+
+      if (controller.signal.aborted) return;
+      if (!isRunning) {
+        throw new Error(`Timed out waiting for ephemeral container ${createdName} to start.`);
+      }
+
+      setExtraContainers((prev) => (prev.includes(createdName) ? prev : [...prev, createdName]));
+      setContainer(createdName);
+      setErr('');
+      setTermStatus('connecting');
+      setConnSeq((n) => n + 1);
+      setEphBusy(false);
+      setEphWaitMsg('');
+      setEphOpen(false);
+      onPodUpdated?.();
+    } catch (e) {
+      if (controller.signal.aborted) return;
+      setEphError(errorMessage(e));
+      setEphWaitMsg('');
+      setEphBusy(false);
+    }
+  };
+
+  const chipMeta: { label: string; color: 'info' | 'success' | 'default' | 'warning' } =
+    termStatus === 'connected'
+      ? { label: 'Connected', color: 'success' }
+      : termStatus === 'exited'
+      ? { label: 'Shell exited', color: 'default' }
+      : termStatus === 'error'
+      ? { label: 'Disconnected', color: 'warning' }
+      : { label: 'Connecting', color: 'info' };
 
   return (
     <Stack spacing={1.5}>
@@ -393,13 +868,16 @@ function PodTerminalTab({
           size="small"
           label="Container"
           value={container}
+          disabled={!attachable.length}
           onChange={(e) => {
             setContainer(e.target.value);
+            setErr('');
+            setTermStatus('connecting');
             setConnSeq((n) => n + 1);
           }}
           sx={{ minWidth: 160 }}
         >
-          {containers.map((c) => (
+          {attachable.map((c) => (
             <MenuItem key={c} value={c}>
               {c}
             </MenuItem>
@@ -410,8 +888,11 @@ function PodTerminalTab({
           size="small"
           label="Shell"
           value={shell}
+          disabled={!attachable.length}
           onChange={(e) => {
             setShell(e.target.value as 'bash' | 'sh');
+            setErr('');
+            setTermStatus('connecting');
             setConnSeq((n) => n + 1);
           }}
           sx={{ minWidth: 110 }}
@@ -419,19 +900,134 @@ function PodTerminalTab({
           <MenuItem value="bash">bash</MenuItem>
           <MenuItem value="sh">sh</MenuItem>
         </TextField>
-        <Button size="small" variant="outlined" onClick={() => setConnSeq((n) => n + 1)}>
+        <Button
+          size="small"
+          variant="outlined"
+          disabled={!container}
+          onClick={() => {
+            setErr('');
+            setTermStatus('connecting');
+            setConnSeq((n) => n + 1);
+          }}
+        >
           Reconnect shell
         </Button>
+        <Button
+          size="small"
+          variant="outlined"
+          startIcon={<BugReportIcon />}
+          onClick={() => {
+            setEphError('');
+            setEphWaitMsg('');
+            setEphOpen(true);
+          }}
+        >
+          Launch Ephemeral Container
+        </Button>
+        {container && <Chip size="small" label={chipMeta.label} color={chipMeta.color} />}
       </Stack>
+
+      {!container && (
+        <Alert severity="info">
+          No running container available to attach in this pod. Use &quot;Launch Ephemeral Container&quot; to attach a debug shell.
+        </Alert>
+      )}
       {err && <Alert severity="warning">{err}</Alert>}
-      <Suspense fallback={<LinearProgress aria-label="Loading container terminal" />}>
-        <TerminalSurface
-          key={`${podName}-${container}-${shell}-${connSeq}`}
-          ticketPath={`${base}/pods/${encodeURIComponent(namespace)}/${encodeURIComponent(podName)}/exec-ticket?container=${encodeURIComponent(container)}&shell=${shell}`}
-          wsPath={`${base}/pods/${encodeURIComponent(namespace)}/${encodeURIComponent(podName)}/exec`}
-          onDisconnect={(reason) => setErr(reason || '')}
-        />
-      </Suspense>
+      {container && (
+        <Suspense fallback={<LinearProgress aria-label="Loading container terminal" />}>
+          <TerminalSurface
+            key={`${podName}-${container}-${shell}-${connSeq}`}
+            ticketPath={`${base}/pods/${encodeURIComponent(namespace)}/${encodeURIComponent(podName)}/exec-ticket?container=${encodeURIComponent(container)}&shell=${shell}`}
+            wsPath={`${base}/pods/${encodeURIComponent(namespace)}/${encodeURIComponent(podName)}/exec`}
+            onStatus={(frame) => {
+              if (frame.code === 'SHELL_EXITED' || frame.status === 'exited') {
+                setErr('');
+                setTermStatus('exited');
+              } else if (frame.status === 'connected') {
+                setErr('');
+                setTermStatus('connected');
+              } else if (frame.type === 'error') {
+                setTermStatus('error');
+              }
+            }}
+            onDisconnect={(reason) => {
+              if (reason) {
+                setErr(reason);
+                setTermStatus('error');
+              } else {
+                setErr('');
+                setTermStatus('exited');
+              }
+            }}
+          />
+        </Suspense>
+      )}
+
+      <Dialog open={ephOpen} onClose={() => (!ephBusy ? closeEphemeralModal() : undefined)} fullWidth maxWidth="sm">
+        <DialogTitle>Launch Ephemeral Container</DialogTitle>
+        <DialogContent>
+          <Stack spacing={2} sx={{ mt: 1 }}>
+            <TextField
+              fullWidth
+              size="small"
+              label="Image"
+              value={ephImage}
+              disabled={ephBusy}
+              onChange={(e) => setEphImage(e.target.value)}
+              helperText="OCI image for debugging (e.g. nicolaka/netshoot:latest, busybox:latest)"
+            />
+            <TextField
+              select
+              fullWidth
+              size="small"
+              label="Target container"
+              value={ephTarget}
+              disabled={ephBusy}
+              onChange={(e) => setEphTarget(e.target.value)}
+            >
+              <MenuItem value="">None (pod namespace)</MenuItem>
+              {targetOptions.map((c) => (
+                <MenuItem key={c} value={c}>
+                  {c}
+                </MenuItem>
+              ))}
+            </TextField>
+            <TextField
+              fullWidth
+              size="small"
+              label="Name prefix"
+              value={ephPrefix}
+              disabled={ephBusy}
+              onChange={(e) => setEphPrefix(e.target.value)}
+            />
+            <TextField
+              fullWidth
+              size="small"
+              label="Command (optional)"
+              placeholder="/bin/sh"
+              value={ephCommand}
+              disabled={ephBusy}
+              onChange={(e) => setEphCommand(e.target.value)}
+              helperText="Optional space-separated command arguments"
+            />
+            {ephBusy && (
+              <Stack spacing={1}>
+                <LinearProgress aria-label="Launching ephemeral container" />
+                <Typography variant="caption" color="text.secondary">
+                  {ephWaitMsg || 'Waiting for ephemeral container...'}
+                </Typography>
+              </Stack>
+            )}
+            {ephError && <Alert severity="error">{ephError}</Alert>}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={closeEphemeralModal}>Cancel</Button>
+          <Button variant="contained" disabled={ephBusy || !ephImage.trim()} onClick={handleLaunchEphemeral}>
+            Launch container
+          </Button>
+        </DialogActions>
+      </Dialog>
     </Stack>
   );
 }
@@ -892,7 +1488,7 @@ export default function ResourceExplorer({
 
   const list = useClusterRead<ResourcePage>(
     path && selection?.can_list && !object
-      ? withQuery(path, { namespace: selection.namespaced ? ns : '', limit: '50', continue_token: cursor })
+      ? withQuery(path, { namespace: selection.namespaced ? ns : '', limit: '200', continue_token: cursor })
       : null,
     effectiveRev
   );
@@ -1160,7 +1756,7 @@ export default function ResourceExplorer({
                 )}
               </Stack>
 
-              <Stack direction="row" gap={1} flexWrap="wrap">
+              <Stack direction="row" gap={1} flexWrap="wrap" alignItems="center">
                 <TextField
                   size="small"
                   label="Search this page"
@@ -1178,6 +1774,14 @@ export default function ResourceExplorer({
                   <MenuItem value="name">Name</MenuItem>
                   <MenuItem value="newest">Newest</MenuItem>
                 </TextField>
+                <Button
+                  size="small"
+                  variant="outlined"
+                  startIcon={<RefreshIcon />}
+                  onClick={() => setLocalRev((r) => r + 1)}
+                >
+                  Refresh
+                </Button>
               </Stack>
 
               {!!rows.length && (
@@ -1431,6 +2035,8 @@ export default function ResourceExplorer({
                   namespace={item.summary.namespace}
                   podName={item.summary.name}
                   containers={item.containers || []}
+                  manifest={item.manifest}
+                  onPodUpdated={() => setLocalRev((r) => r + 1)}
                 />
               )}
             </>

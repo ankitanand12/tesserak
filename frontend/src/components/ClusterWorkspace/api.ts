@@ -24,17 +24,31 @@ export function withQuery(path: string, values: Record<string, string | undefine
   return search.toString() ? `${path}?${search}` : path;
 }
 
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(apiUrl(path), { cache: 'no-store', ...init });
   if (!response.ok) {
     const body = await response.text();
     let detail = '';
     if (response.headers.get('content-type')?.includes('application/json')) {
-      const error = JSON.parse(body);
-      if (typeof error.detail === 'string') detail = error.detail;
-      else if (typeof error.detail?.message === 'string') detail = error.detail.message;
+      try {
+        const error = JSON.parse(body);
+        if (typeof error.detail === 'string') detail = error.detail;
+        else if (typeof error.detail?.message === 'string') detail = error.detail.message;
+      } catch {
+        detail = body.trim();
+      }
     }
-    throw new Error(`${response.status} ${detail || response.statusText || 'Request failed'}`);
+    throw new ApiError(response.status, `${response.status} ${detail || response.statusText || 'Request failed'}`);
   }
   if (response.status === 204) return undefined as T;
   return response.json();
@@ -56,19 +70,23 @@ export function currentSwrUser(): string {
 function isSwrCacheableUrl(url: string | null): url is string {
   if (!url) return false;
   if (url.includes('/terminal/')) return false;
-  if (url.includes('/logs?') || url.endsWith('/logs')) return false;
+  if (url.includes('/logs/stream') || url.includes('/logs?') || url.endsWith('/logs')) return false;
   return true;
 }
 
-function withBackendRefreshParam(url: string): string {
+export function withBackendRefreshParam(url: string): string {
   const supportsRefresh =
     url === '/api/kubernetes/clusters' ||
     url.startsWith('/api/kubernetes/clusters?') ||
+    url === '/api/kubernetes/fleet-summary' ||
+    url.startsWith('/api/kubernetes/fleet-summary?') ||
     /\/summary(\?|$)/.test(url) ||
     /\/kinds(\?|$)/.test(url) ||
+    /\/resources\//.test(url) ||
     /\/nodes\/[^/]+\/detail(\?|$)/.test(url) ||
     /\/terminal\/options(\?|$)/.test(url);
   if (!supportsRefresh) return url;
+  if (/[?&]refresh=/.test(url)) return url;
   return url.includes('?') ? `${url}&refresh=true` : `${url}?refresh=true`;
 }
 
@@ -81,8 +99,8 @@ export function useClusterRead<T>(url: string | null, revision = 0): ReadResult<
   const swrKey = url ? `k8s::${url}` : '';
   const initialCached = swrEligible && revision === 0 ? readSwrCache<T>(swrUser, swrKey, 30 * 60 * 1000) : undefined;
 
-  const [result, setResult] = useState<{ key: string; data?: T; error?: string } | undefined>(() =>
-    initialCached !== undefined ? { key, data: initialCached } : undefined
+  const [result, setResult] = useState<{ key: string; url: string | null; data?: T; error?: string } | undefined>(() =>
+    initialCached !== undefined ? { key, url, data: initialCached } : undefined
   );
 
   useEffect(() => {
@@ -96,7 +114,7 @@ export function useClusterRead<T>(url: string | null, revision = 0): ReadResult<
     } else if (swrEligible) {
       const cached = readSwrCache<T>(user, cacheKey, 30 * 60 * 1000);
       if (cached !== undefined) {
-        setResult((prev) => (prev?.key === key && prev.data !== undefined ? prev : { key, data: cached }));
+        setResult((prev) => (prev?.key === key && prev.data !== undefined ? prev : { key, url, data: cached }));
       }
     }
 
@@ -107,12 +125,12 @@ export function useClusterRead<T>(url: string | null, revision = 0): ReadResult<
         if (swrEligible) {
           writeSwrCache(user, cacheKey, data);
         }
-        setResult({ key, data });
+        setResult({ key, url, data });
       },
       (error) => {
         if (controller.signal.aborted) return;
         setResult((prev) =>
-          prev?.key === key && prev.data !== undefined ? prev : { key, error: errorMessage(error) }
+          prev?.key === key && prev.data !== undefined ? prev : { key, url, error: errorMessage(error) }
         );
       }
     );
@@ -122,6 +140,9 @@ export function useClusterRead<T>(url: string | null, revision = 0): ReadResult<
   if (url === null) return { loading: false };
   if (result?.key === key) {
     return { ...result, loading: false };
+  }
+  if (result?.url === url && result.data !== undefined) {
+    return { data: result.data, loading: true };
   }
   if (initialCached !== undefined) {
     return { data: initialCached, loading: false };
