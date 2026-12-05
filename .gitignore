@@ -13,3 +13,4 @@ postgresql
 *.mp4
 .agents/skills
 skills-lock.json
+.vscode

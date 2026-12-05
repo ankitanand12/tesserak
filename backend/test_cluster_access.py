@@ -1,0 +1,375 @@
+import base64
+import hashlib
+import json
+import os
+import ssl
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.x509.oid import NameOID
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.testclient import TestClient
+from fastapi_plugin import Auth0FastAPI
+
+import cluster_access as ca
+
+
+ISSUER = "https://issuer.example/"
+AUDIENCE = "https://api.example/"
+ACCOUNT = "111111111111"
+REGION = "us-west-2"
+NAME = "sample"
+ARN = f"arn:aws:eks:{REGION}:{ACCOUNT}:cluster/{NAME}"
+ENDPOINT = f"https://example.gr1.{REGION}.eks.amazonaws.com"
+BINDING = {
+    "issuer": ISSUER, "subject": "idp|operator", "clusterArn": ARN,
+    "roleArn": f"arn:aws:iam::{ACCOUNT}:role/dedicated-reader",
+    "endpoint": ENDPOINT, "caSha256": "a" * 64, "namespace": "workspace",
+}
+
+
+def b64(value):
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
+
+
+def request(token=None, extra=()):
+    headers = [] if token is None else [(b"authorization", ("Bearer " + token).encode())]
+    return Request({"type": "http", "scheme": "https", "app": FastAPI(), "http_version": "1.1", "method": "GET",
+                    "path": "/api/kubernetes/clusters", "query_string": b"", "server": ("app.example", 443),
+                    "headers": headers + list(extra)})
+
+
+def binding_config(*bindings):
+    return patch.object(ca, "_admin_file", return_value=json.dumps({"bindings": bindings}).encode())
+
+
+class VerifiedIdentityTests(unittest.IsolatedAsyncioTestCase):
+    """Exercise installed SDK signature/audience/issuer checks with local-only JWKS."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        numbers = cls.key.public_key().public_numbers()
+
+        def encoded_int(i):
+            return b64(i.to_bytes((i.bit_length() + 7) // 8, "big"))
+
+        cls.jwks = {"keys": [{"kty": "RSA", "kid": "fixture", "use": "sig", "alg": "RS256",
+                              "n": encoded_int(numbers.n), "e": encoded_int(numbers.e)}]}
+
+    def setUp(self):
+        verifier = Auth0FastAPI(domain="issuer.example", audience=AUDIENCE, dpop_enabled=False)
+        self.enter(patch.object(verifier.api_client, "_discover", AsyncMock(return_value={
+            "issuer": ISSUER, "jwks_uri": ISSUER + "jwks"
+        })))
+        self.enter(patch.object(verifier.api_client, "_fetch_jwks", AsyncMock(return_value=self.jwks)))
+        self.enter(patch.object(ca.auth, "auth0_verifier", verifier))
+        self.enter(patch.object(ca.auth, "_require_auth_dependency", verifier.require_auth()))
+        self.enter(patch.object(ca.auth, "AUTH0_DOMAIN", "issuer.example"))
+        self.enter(patch.dict(os.environ, {"TESSERAK_CLUSTER_ACCESS_FILE": "/enrolled/example.json"}))
+        self.exp = int(time.time()) + 600
+
+    def enter(self, context):
+        result = context.start()
+        self.addCleanup(context.stop)
+        return result
+
+    def jwt(self, **overrides):
+        attrs = {"iss": ISSUER, "sub": BINDING["subject"], "exp": self.exp, "iat": int(time.time()),
+                 "aud": AUDIENCE, "email": "mutable@example.test"}
+        attrs.update(overrides)
+        segments = [b64(json.dumps(headers).encode()) for headers in
+                    ({"alg": "RS256", "kid": "fixture"}, attrs)]
+        signed = ".".join(segments).encode()
+        return signed.decode() + "." + b64(self.key.sign(signed, padding.PKCS1v15(), hashes.SHA256()))
+
+    async def test_sdk_verified_subject_not_email_nickname_or_headers(self):
+        with binding_config(BINDING):
+            first = await ca.get_cluster_access(request(self.jwt()), ACCOUNT, REGION, NAME)
+            changed = await ca.get_cluster_access(request(self.jwt(email="new@example.test", nickname="new"),
+                                                  [(b"x-user-email", b"unrelated@example.test")]), ACCOUNT, REGION, NAME)
+            self.assertEqual((first.subject, first.issuer, first.principal_id),
+                             (changed.subject, ISSUER, BINDING["subject"]))
+            self.assertNotEqual(first.subject, ca._owner("https://other.example/", BINDING["subject"], None))
+            self.assertEqual((first.expires_at, first.cluster_arn, first.namespace), (self.exp, ARN, "workspace"))
+            with self.assertRaises(HTTPException) as ctx:
+                await ca.get_cluster_access(request(self.jwt(sub="idp|another")), ACCOUNT, REGION, NAME)
+            self.assertEqual(ctx.exception.status_code, 403)
+
+    async def test_invalid_claims_and_signature_are_never_accepted(self):
+        jwt = self.jwt()
+        tampered = jwt.rsplit(".", 1)[0] + "." + b64(b"bad signature")
+        for token in [tampered, self.jwt(iss="https://other.example/"), self.jwt(aud="wrong"), self.jwt(exp=0),
+                      self.jwt(sub=""), self.jwt(sub="service@clients"), self.jwt(act={"sub": "other"}),
+                      self.jwt(cnf={"jkt": "fixture"}), self.jwt(gty="client-credentials")]:
+            with self.subTest(token_case=token[:10]), self.assertRaises(HTTPException) as ctx:
+                await ca._verified_principal(request(token))
+            self.assertIn(ctx.exception.status_code, {400, 401})
+
+    async def test_dev_header_and_duplicate_credentials_do_not_resolve(self):
+        with patch.object(ca.auth, "auth0_verifier", None), patch.object(ca, "_bindings") as bindings:
+            for req in [request(extra=[(b"x-user-email", b"approved@example.test")]), request(self.jwt()),
+                        request(self.jwt(), [(b"authorization", b"Bearer another")])]:
+                with self.assertRaises(HTTPException) as ctx:
+                    await ca.get_cluster_access(req, ACCOUNT, REGION, NAME)
+                self.assertEqual(ctx.exception.status_code, 401)
+            bindings.assert_not_called()
+
+    async def test_email_session_requires_signature_production_delivery_and_pinned_user(self):
+        email = "operator@example.test"
+        created = int(time.time()) - 100
+        enrollment = {**BINDING, "issuer": ca.EMAIL_ISSUER, "subject": email, "emailUserCreatedAt": created}
+        with binding_config(enrollment), patch.object(ca.auth, "_get_session_secret", return_value=b"fixture"):
+            token = ca.auth.issue_email_session_token({"email": email})
+            with patch.dict(os.environ, {"SMTP_HOST": ""}), self.assertRaises(HTTPException) as ctx:
+                await ca.get_cluster_access(request(token), ACCOUNT, REGION, NAME)
+            self.assertEqual(ctx.exception.status_code, 401)
+            with patch.dict(os.environ, {"SMTP_HOST": "smtp.example"}), \
+                    patch.object(ca, "_email_record_created_at", return_value=created):
+                access = await ca.get_cluster_access(request(token), ACCOUNT, REGION, NAME)
+                self.assertEqual(access.issuer, ca.EMAIL_ISSUER)
+                with self.assertRaises(HTTPException) as ctx:
+                    await ca.get_cluster_access(request(token + "bad"), ACCOUNT, REGION, NAME)
+                self.assertEqual(ctx.exception.status_code, 401)
+                with patch.object(ca, "_email_record_created_at", return_value=created + 1):
+                    with self.assertRaises(HTTPException) as ctx:
+                        await ca.get_cluster_access(request(token), ACCOUNT, REGION, NAME)
+                    self.assertEqual(ctx.exception.status_code, 403)
+                    with self.assertRaises(HTTPException) as ctx:
+                        await ca.resume_cluster_access(access.subject, ACCOUNT, REGION, NAME, self.exp)
+                    self.assertEqual(ctx.exception.status_code, 403)
+
+    async def test_same_name_other_account_region_and_another_cluster_are_not_authorized(self):
+        with binding_config(BINDING), patch.object(ca, "_connect") as aws:
+            req = request(self.jwt())
+            for target in [("222222222222", REGION, NAME), (ACCOUNT, "us-east-1", NAME), (ACCOUNT, REGION, "other")]:
+                with self.assertRaises(HTTPException) as ctx:
+                    await ca.get_cluster_access(req, *target)
+                self.assertEqual(ctx.exception.status_code, 403)
+            with self.assertRaises(HTTPException) as ctx:
+                await ca.get_cluster_access(req, "default", REGION, NAME)
+            self.assertEqual(ctx.exception.status_code, 400)
+            aws.assert_not_called()
+
+    async def test_fleet_lists_only_enrolled_targets_and_never_touches_aws(self):
+        app = FastAPI()
+        app.include_router(ca.router)
+        other = {**BINDING, "clusterArn": ARN.replace(NAME, "other"), "subject": "idp|other",
+                 "roleArn": BINDING["roleArn"] + "-other"}
+        with TestClient(app) as client, binding_config(BINDING, other), patch.object(ca.boto3, "Session") as aws:
+            res = client.get("/api/kubernetes/clusters", headers={"Authorization": "Bearer " + self.jwt()})
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json(), {"clusters": [{"name": NAME, "region": REGION, "accountId": ACCOUNT,
+                                                        "namespace": "workspace", "accessMode": "read"}]})
+            self.assertIn("no-store", res.headers["cache-control"])
+            unenrolled = client.get("/api/kubernetes/clusters", headers={"Authorization": "Bearer " + self.jwt(sub="other")})
+            self.assertEqual(unenrolled.json(), {"clusters": []})
+            self.assertEqual(client.get("/api/kubernetes/clusters", headers={"X-User-Email": "other"}).status_code, 401)
+            aws.assert_not_called()
+
+
+class ReadPolicyTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.binding = ca._binding(BINDING)
+        self.access = ca.ClusterAccess(self.binding, int(time.time()) + 60)
+        self.config = patch.dict(os.environ, {"TESSERAK_CLUSTER_ACCESS_FILE": "/enrolled/example.json"})
+        self.config.start()
+        self.addCleanup(self.config.stop)
+
+    async def test_unsafe_paths_queries_methods_and_namespace_fail_before_aws(self):
+        with patch.object(ca, "_connect") as connect:
+            for method, path, params in [
+                ("GET", "https://other.example/api", {}), ("GET", "/api/v1/nodes", {}),
+                ("GET", "/api/v1/pods", {}), ("GET", "/api/v1/namespaces/other/pods", {}),
+                ("GET", "/api/v1/namespaces/workspace/../nodes", {}),
+                ("GET", "/api/v1/namespaces/workspace%2fother/pods", {}),
+                ("GET", "/api/v1/namespaces/workspace/pods/p/exec", {}),
+                ("GET", "/api/v1/namespaces/workspace/pods/p/proxy", {}),
+                ("GET", "/api/v1/namespaces/workspace/secrets", {}),
+                ("GET", "/api/v1/namespaces/workspace/status", {}),
+                ("PATCH", "/api/v1/namespaces/workspace/pods/p", {}),
+                ("GET", "/api/v1/namespaces/workspace/pods", {"watch": True}),
+                ("GET", "/api/v1/namespaces/workspace/pods/p/log", {"follow": True}),
+                ("GET", "/api/v1/namespaces/workspace/pods/p/log", {"tailLines": -1}),
+            ]:
+                with self.subTest(path=path, params=params), self.assertRaises(HTTPException) as ctx:
+                    await self.access.api_request(method, path, params=params)
+                self.assertEqual(ctx.exception.status_code, 403)
+            connect.assert_not_called()
+
+    async def test_revocation_and_expiry_apply_to_existing_handles_and_resume(self):
+        with binding_config(), patch.object(ca, "_connect") as connect:
+            with self.assertRaises(HTTPException) as ctx:
+                await self.access.api_request("GET", "/version")
+            self.assertEqual(ctx.exception.status_code, 403)
+            with self.assertRaises(HTTPException) as ctx:
+                await ca.resume_cluster_access(self.access.subject, ACCOUNT, REGION, NAME, self.access.expires_at)
+            self.assertEqual(ctx.exception.status_code, 403)
+            connect.assert_not_called()
+        with binding_config({**BINDING, "namespace": "changed"}), self.assertRaises(HTTPException):
+            await self.access.api_request("GET", "/api")
+        with patch.object(ca.time, "time", return_value=self.access.expires_at), patch.object(ca, "_bindings") as lookup:
+            for attempt in [self.access.api_request("GET", "/api"),
+                            ca.resume_cluster_access(self.access.subject, ACCOUNT, REGION, NAME, self.access.expires_at)]:
+                with self.assertRaises(HTTPException) as ctx:
+                    await attempt
+                self.assertEqual(ctx.exception.status_code, 401)
+            lookup.assert_not_called()
+
+    async def test_revocation_during_exchange_or_read_discards_authorization(self):
+        bound = json.dumps({"bindings": [BINDING]}).encode()
+        revoked = b'{"bindings":[]}'
+        conn = ca._Connection(None, "fixture", time.time() + 30)
+        for before, sends in [([bound, revoked], 0), ([bound, bound, revoked], 1)]:
+            with patch.object(ca, "_admin_file", side_effect=before), \
+                    patch.object(ca, "_connect", return_value=conn), patch.object(ca, "_call") as call:
+                with self.assertRaises(HTTPException) as ctx:
+                    await self.access.api_request("GET", "/version")
+                self.assertEqual(ctx.exception.status_code, 403)
+                self.assertEqual(call.call_count, sends)
+
+    async def test_discovery_self_review_and_scoped_pagination_share_per_request_identity(self):
+        conn = ca._Connection(None, "fixture", time.time() + 30)
+        with binding_config(BINDING), patch.object(ca, "_connect", return_value=conn) as connect, \
+                patch.object(ca, "_call", return_value={"allowed": True}) as call:
+            await self.access.api_request("GET", "/apis/apps/v1")
+            await self.access.api_request("GET", "/api/v1/namespaces/workspace/pods", params={"limit": 1})
+            self.assertEqual(call.call_args.args[4], "limit=1")
+            await self.access.api_request("GET", "/api/v1/namespaces/workspace/secrets", metadata_only=True)
+            self.assertTrue(call.call_args.args[-1])
+            review = {"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview",
+                      "spec": {"resourceAttributes": {"resource": "pods", "verb": "list", "namespace": "workspace"}}}
+            await self.access.api_request("POST", ca._SSAR, json=review)
+            self.assertEqual(call.call_args.args[5], review)
+            review["spec"]["resourceAttributes"]["namespace"] = "elsewhere"
+            with self.assertRaises(HTTPException) as ctx:
+                await self.access.api_request("POST", ca._SSAR, json=review)
+            self.assertEqual(ctx.exception.status_code, 403)
+            connect.assert_called_once()
+
+    def test_bad_or_ambiguous_enrollment_fails_closed(self):
+        for records in [
+            [BINDING, BINDING], [BINDING, {**BINDING, "subject": "idp|other"}],
+            [BINDING, {**BINDING, "subject": "idp|other", "roleArn": BINDING["roleArn"] + "2", "caSha256": "f" * 64}],
+            [{**BINDING, "endpoint": "https://metadata.invalid"}], [{**BINDING, "endpoint": ENDPOINT + "/api"}],
+            [{**BINDING, "caSha256": ""}], [{**BINDING, "roleArn": BINDING["roleArn"].replace(ACCOUNT, "222222222222")}],
+            [{**BINDING, "namespace": ""}], [{**BINDING, "accessMode": "write"}],
+            [{**BINDING, "issuer": ca.EMAIL_ISSUER}],
+        ]:
+            with self.subTest(records=len(records)), binding_config(*records), self.assertRaises(HTTPException) as ctx:
+                ca._bindings()
+            self.assertEqual(ctx.exception.status_code, 503)
+
+
+class TransportTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "offline-test-only")])
+        now = datetime.now(timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                .serial_number(1).not_valid_before(now).not_valid_after(now + timedelta(days=1))
+                .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+                .sign(key, hashes.SHA256()))
+        cls.ca_data = base64.b64encode(cert.public_bytes(serialization.Encoding.PEM)).decode()
+        cls.binding = ca._binding({**BINDING, "caSha256": hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()})
+
+    def connect(self, *, update=None, sts_identity=None, missing_session_key=False):
+        self.session = MagicMock()
+        sts, self.eks = MagicMock(), MagicMock()
+        self.session.client.side_effect = [sts, self.eks]
+        self.eks.describe_cluster.return_value = {"cluster": {"arn": ARN, "name": NAME, "endpoint": ENDPOINT,
+            "certificateAuthority": {"data": self.ca_data}, **(update or {})}}
+
+        def exchange(**kwargs):
+            self.assertEqual(kwargs["WebIdentityToken"], "synthetic-broker-assertion")
+            self.assertEqual(kwargs["RoleArn"], BINDING["roleArn"])
+            self.assertEqual(kwargs["DurationSeconds"], 900)
+            self.role_session = kwargs["RoleSessionName"]
+            return {"AssumedRoleUser": {"Arn": sts_identity or
+                f"arn:aws:sts::{ACCOUNT}:assumed-role/dedicated-reader/{self.role_session}"},
+                "Credentials": {"AccessKeyId": "fixture-key-id", "SecretAccessKey": "fixture-key",
+                                "SessionToken": "" if missing_session_key else "fixture-token",
+                                "Expiration": datetime.now(timezone.utc) + timedelta(minutes=15)}}
+
+        sts.assume_role_with_web_identity.side_effect = exchange
+        with patch.object(ca.boto3, "Session", return_value=self.session), \
+                patch.object(ca, "_admin_file", return_value=b"synthetic-broker-assertion"):
+            return ca._connect(self.binding)
+
+    def test_unsigned_exchange_and_eks_signer_use_only_delegated_temporary_keys(self):
+        conn = self.connect(update={"endpoint": ENDPOINT.replace("example.gr1", "EXAMPLE.gr1")})
+        sts, eks = self.session.client.call_args_list
+        self.assertIs(sts.kwargs["config"].signature_version, ca.UNSIGNED)
+        self.assertEqual(sts.kwargs["endpoint_url"], f"https://sts.{REGION}.amazonaws.com")
+        self.assertEqual(eks.kwargs["aws_access_key_id"], "fixture-key-id")
+        self.assertEqual(eks.kwargs["aws_session_token"], "fixture-token")
+        self.eks.describe_cluster.assert_called_once_with(name=NAME)
+        self.assertTrue(conn.tls.check_hostname)
+        self.assertEqual(conn.tls.verify_mode, ssl.CERT_REQUIRED)
+        raw = conn.token.split(".", 1)[1]
+        signed = urlsplit(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)).decode())
+        query = parse_qs(signed.query)
+        self.assertEqual(signed.hostname, f"sts.{REGION}.amazonaws.com")
+        self.assertEqual(query["Action"], ["GetCallerIdentity"])
+        self.assertEqual(query["X-Amz-Expires"], ["60"])
+        self.assertEqual(query["X-Amz-SignedHeaders"], ["host;x-k8s-aws-id"])
+        self.assertIn("fixture-key-id/", query["X-Amz-Credential"][0])
+        self.assertNotIn(conn.token, repr(conn))
+
+    def test_wrong_role_partial_credentials_and_recreated_cluster_are_rejected(self):
+        for update in [{"arn": ARN.replace(ACCOUNT, "222222222222")}, {"name": "other"},
+                       {"endpoint": ENDPOINT.replace("example", "other")}, {"certificateAuthority": {"data": "bogus"}}]:
+            with self.subTest(update=update), self.assertRaises(HTTPException) as ctx:
+                self.connect(update=update)
+            self.assertEqual(ctx.exception.status_code, 502)
+        with self.assertRaises(HTTPException) as ctx:
+            self.connect(sts_identity="arn:aws:sts::222222222222:assumed-role/unrelated/fixture")
+        self.assertEqual(ctx.exception.status_code, 403)
+        self.eks.describe_cluster.assert_not_called()
+        with self.assertRaises(HTTPException) as ctx:
+            self.connect(missing_session_key=True)
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.eks.describe_cluster.assert_not_called()
+        with patch.object(self, "binding", ca._binding(BINDING)), self.assertRaises(HTTPException) as ctx:
+            self.connect()
+        self.assertEqual(ctx.exception.status_code, 502)
+
+    def test_bounded_text_status_redaction_no_redirect_or_metadata_fallback(self):
+        conn = ca._Connection(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), "fixture", time.time() + 30)
+        http = MagicMock()
+        res = http.getresponse.return_value
+        with patch.object(ca.http.client, "HTTPSConnection", return_value=http):
+            def read(status=200, data=b"{}", kind="list", metadata_only=False):
+                res.status, res.read.return_value = status, data
+                return ca._call(ENDPOINT, conn, "GET", "/api/v1/pods", "", None, kind, metadata_only)
+
+            self.assertEqual(read(data=b"log line", kind="log"), "log line")
+            self.assertEqual(res.read.call_args.args[0], ca._LOG_BYTES + 1)
+            for status, expected in [(302, 502), (401, 401), (403, 403), (404, 404), (410, 410), (503, 503)]:
+                with self.assertRaises(HTTPException) as ctx:
+                    read(status, b"private cluster response")
+                self.assertEqual(ctx.exception.status_code, expected)
+                self.assertNotIn("private", str(ctx.exception.detail))
+            with self.assertRaises(HTTPException) as ctx:
+                read(data=b"x" * (ca._LOG_BYTES + 1), kind="log")
+            self.assertEqual(ctx.exception.status_code, 413)
+            with self.assertRaises(HTTPException):
+                read(data=b'{"apiVersion":"v1","kind":"SecretList","items":[]}', metadata_only=True)
+            obj = {"apiVersion": "meta.k8s.io/v1", "kind": "PartialObjectMetadataList", "metadata": {"continue": "abc"},
+                   "items": [{"metadata": {"uid": "123", "name": "example", "annotations": {"last-applied": "private"}}}]}
+            out = read(data=json.dumps(obj).encode(), metadata_only=True)
+            self.assertEqual(out["metadata"], {"continue": "abc"})
+            self.assertNotIn("private", json.dumps(out))
+            self.assertEqual(out["items"][0]["metadata"], {"uid": "123", "name": "example"})
+            self.assertIn("as=PartialObjectMetadataList", http.request.call_args.kwargs["headers"]["Accept"])
+
+
+if __name__ == "__main__":
+    unittest.main()

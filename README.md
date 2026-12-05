@@ -38,6 +38,16 @@ Tesserak is a full-stack Kubernetes and AWS cloud internal developer platform (I
 - **Safe Destructive Actions (`ConfirmDeleteDialog`)**: Consistent confirmation dialog across cluster, nodegroup, pipeline, resource, connector, and integration deletions.
 - **Authentication & Clean URLs**: Auth0 SSO integration (`@auth0/auth0-react` / `auth0-fastapi-api`) plus individual/organization email workspace sign-in, routed cleanly with React Router `BrowserRouter`.
 
+### Kubernetes fleet, resource browser and cluster terminal
+
+Open **Resource Browser** in the left navigation bar (`/clusters/workspaces/fleet`) or use **Browse** / **Terminal** directly from any active cluster row in **Clusters (EKS)** or inside Cluster Details.
+
+- **AWS IAM Connector Mode (Default):** Works out-of-the-box with your connected AWS accounts (`Integrations`) using STS-signed EKS authentication and CA-verified HTTPS/WSS transport.
+  - **Fleet & Cluster Overview**: Live CPU/Memory capacity, allocatable/requests/limits/usage breakdown, node error status, schedulable vs. unschedulable node donut charts, cluster counts by region/version, and per-node resource utilization tables.
+  - **Resource Browser**: Discover built-in Kubernetes kinds and CRDs (`Nodes`, `Events`, `Namespaces`, `Workloads`, `Config & Storage`, `Networking`, `RBAC`, `Custom Resource`), filter Events by Warning/Normal, inspect Node details (`Summary`, `YAML` with `Hide Managed Fields`, `Conditions`, Pods on Node, `Cordon`/`Uncordon`), inspect Pod logs & container shell (`Terminal` tab), and apply YAML manifests via **Create Resource**.
+  - **Cluster Terminal & Persistent Bottom Dock**: Renders an isolated pod from [`backend/toolbox/pod_manifest.yaml`](backend/toolbox/pod_manifest.yaml) with 5 built-in presets (`Ubuntu/Alpine/CentOS Kubernetes utilities`, `Alpine Netshoot`, `K9s`), custom public image entry, optional `TESSERAK_TERMINAL_CUSTOM_IMAGE` env preset, **on-the-go switching** for Node/Namespace/Image/`bash|sh`/Pod RBAC/Debug Mode while starting or running, a persistent VS Code-style minimizable bottom drawer accessible from any Tesserak page, and automatic pod + RBAC cleanup after **5 minutes (`300s`)** of inactivity (clicking Terminal again launches a fresh pod).
+- **Enterprise Enrollment Mode (Optional):** When `TESSERAK_CLUSTER_ACCESS_FILE` and `TESSERAK_TOOLBOX_ENROLLMENT_FILE` are set, access enforces signed per-operator IAM bindings, read-only metadata projection, digest-pinned toolbox images, and external runtime auditor attestation (see [the enterprise toolbox guide](backend/toolbox/README.md)).
+
 ---
 
 ## Architecture & Repository Layout
@@ -90,7 +100,7 @@ tesserak/
 
 ## Prerequisites
 
-- **Python**: 3.9+
+- **Python**: 3.9.2+ (the Auth0 API SDK requires at least 3.9.2)
 - **Node.js & npm**: Node 18+ recommended
 - **PostgreSQL**: Local or remote instance (default: `postgresql://tesserak:tesserak123@localhost:5432/tesserak`)
 - **CLI Tools (for CI/CD pipelines, pod inspection & community add-ons)**: `git`, `docker`, `aws`, `kubectl`, `helm`

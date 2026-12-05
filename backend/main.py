@@ -1,5 +1,6 @@
-from fastapi import Depends, FastAPI, HTTPException, Header
+from fastapi import Depends, FastAPI, HTTPException, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from typing import List, Optional, Dict, Any, Tuple
 from pydantic import BaseModel
 import asyncio
@@ -23,7 +24,7 @@ from auth import require_auth_if_configured
 from state_manager import StateManager
 from state_management import StateData
 from connections import ConnectionManager, Connection, ConnectionBase
-from db import AwsCatalogCacheRecord, get_db
+from db import AwsCatalogCacheRecord, MetadataCacheRecord, get_db
 from pipelines_service import (
     _cli_env as _pip_cli_env,
     build_eks_cli_env,
@@ -195,10 +196,30 @@ _SSM_AMI_TO_EKS_ENUM = {
 
 
 def invalidate_cluster_list_cache(user_email: Optional[str] = None) -> None:
+    try:
+        from cluster_access import invalidate_connector_fleet_cache
+        invalidate_connector_fleet_cache(user_email)
+    except Exception:
+        pass
     if not user_email:
         _CLUSTER_LIST_CACHE.clear()
         return
-    _CLUSTER_LIST_CACHE.pop(user_email.strip().lower(), None)
+    clean = user_email.strip().lower()
+    prefix = f"{clean}::"
+    for key in [k for k in _CLUSTER_LIST_CACHE if k == clean or k.startswith(prefix)]:
+        _CLUSTER_LIST_CACHE.pop(key, None)
+    _CLUSTER_LIST_CACHE.pop(clean, None)
+    try:
+        with get_db().session_scope() as session:
+            rows = (
+                session.query(MetadataCacheRecord)
+                .filter(MetadataCacheRecord.cache_key.like(f"eks_clusters::{clean}::%"))
+                .all()
+            )
+            for row in rows:
+                session.delete(row)
+    except Exception:
+        pass
 
 def get_cors_settings() -> Dict[str, Any]:
     """Build CORS origins and optional regex from CORS_ALLOWED_ORIGINS, FRONTEND_URL, and CORS_ALLOW_ORIGIN_REGEX."""
@@ -239,6 +260,12 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["*"],
 )
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled backend error on %s %s: %s", request.method, request.url.path, exc)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error."})
 
 # AWS client will be created per-request based on the user's credentials
 
@@ -1629,16 +1656,41 @@ async def list_clusters(
 ):
     try:
         cache_key = f"{x_user_email.strip().lower()}::{(account_id or 'default').strip()}"
+        db_cache_key = f"eks_clusters::{cache_key}"
         if not refresh:
             cached = _CLUSTER_LIST_CACHE.get(cache_key)
             if cached and cached[0] > time.monotonic():
                 return cached[1]
+            try:
+                with get_db().session_scope() as session:
+                    db_row = session.get(MetadataCacheRecord, db_cache_key)
+                    if db_row and isinstance(db_row.payload_json, dict):
+                        ts = float(db_row.payload_json.get("_ts") or 0)
+                        items = db_row.payload_json.get("clusters")
+                        if isinstance(items, list) and (time.time() - ts) < 120.0:
+                            _CLUSTER_LIST_CACHE[cache_key] = (time.monotonic() + 45.0, items)
+                            return items
+            except Exception:
+                pass
 
         connection = await _resolve_account_connection(x_user_email, account_id)
 
-        _, _, resolved_account_id = await connection_manager.test_connection(connection, use_cache=True)
+        _, _, resolved_account_id = await connection_manager.test_connection(connection, use_cache=not refresh)
         clusters = await asyncio.to_thread(_list_clusters_sync, connection, x_user_email, resolved_account_id)
-        _CLUSTER_LIST_CACHE[cache_key] = (time.monotonic() + 20.0, clusters)
+        _CLUSTER_LIST_CACHE[cache_key] = (time.monotonic() + 45.0, clusters)
+        try:
+            serialized = [c.model_dump() if hasattr(c, "model_dump") else dict(c) for c in clusters]
+            with get_db().session_scope() as session:
+                db_row = session.get(MetadataCacheRecord, db_cache_key)
+                payload = {"_ts": time.time(), "clusters": serialized}
+                now_iso = datetime.now(timezone.utc).isoformat()
+                if db_row:
+                    db_row.payload_json = payload
+                    db_row.updated_at = now_iso
+                else:
+                    session.add(MetadataCacheRecord(cache_key=db_cache_key, payload_json=payload, updated_at=now_iso))
+        except Exception:
+            pass
         return clusters
     except HTTPException:
         raise
@@ -4174,5 +4226,13 @@ async def get_eks_compatible_instance_types(
 
 
 from tesserak_router import public_router as tesserak_public_router, router as tesserak_router
+from cluster_access import router as cluster_access_router
+from cluster_explorer import router as cluster_explorer_router
+from toolbox import router as toolbox_router, shutdown_toolbox, startup_toolbox
 app.include_router(tesserak_public_router)
 app.include_router(tesserak_router)
+app.include_router(cluster_access_router)
+app.include_router(cluster_explorer_router)
+app.include_router(toolbox_router)
+app.add_event_handler("startup", startup_toolbox)
+app.add_event_handler("shutdown", shutdown_toolbox)

@@ -62,6 +62,7 @@ export interface LocalLoginOptions {
 }
 
 interface TesserakAuthContextValue {
+  sessionKey?: string;
   isAuthenticated: boolean;
   isLoading: boolean;
   userEmail: string | null;
@@ -420,6 +421,7 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
   }, [effectiveEmail, authProvider, auth0User?.picture, profileTick]);
 
   const value: TesserakAuthContextValue = {
+    sessionKey: auth0Authed ? `auth0:${auth0User?.sub || effectiveEmail}` : `email:${effectiveEmail}`,
     isAuthenticated: Boolean(auth0Authed || hasEmailSession),
     isLoading,
     userEmail: effectiveEmail,

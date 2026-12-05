@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from collections import OrderedDict
 import hashlib
 import hmac
 import json
@@ -13,9 +14,11 @@ import time
 from email.message import EmailMessage
 from typing import Any, Dict, Literal, Optional
 
+from auth0_api_python import CacheAdapter, InMemoryCache
 from dotenv import load_dotenv
 from fastapi import HTTPException, Request
 from fastapi_plugin import Auth0FastAPI
+import httpx
 
 from db import DatabaseManager, EmailVerificationRecord, UserRecord, get_db, normalize_email
 
@@ -32,11 +35,57 @@ is_auth0_enabled = bool(
     and "your-tenant" not in AUTH0_DOMAIN
 )
 
+class _LongLivedAuth0Cache(CacheAdapter):
+    """Floor OIDC discovery/JWKS cache TTL so short upstream Cache-Control headers do not stampede every 15s."""
+
+    def __init__(self, min_ttl_seconds: int = 600, max_entries: int = 256):
+        self._inner = InMemoryCache(max_entries=max_entries)
+        self._min_ttl = max(60, int(min_ttl_seconds))
+
+    def get(self, key: str) -> Optional[Any]:
+        return self._inner.get(key)
+
+    def set(self, key: str, value: Any, ttl_seconds: Optional[int] = None) -> None:
+        effective = max(self._min_ttl, int(ttl_seconds or 0))
+        self._inner.set(key, value, ttl_seconds=effective)
+
+    def delete(self, key: str) -> None:
+        self._inner.delete(key)
+
+    def clear(self) -> None:
+        self._inner.clear()
+
+
+_AUTH0_HTTP_CLIENTS: Dict[int, httpx.AsyncClient] = {}
+_AUTH0_FETCH_LOCKS: Dict[tuple[int, str], asyncio.Lock] = {}
+
+
+async def _auth0_custom_fetch(url: str) -> Dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    lid = id(loop)
+    lock_key = (lid, url)
+    lock = _AUTH0_FETCH_LOCKS.setdefault(lock_key, asyncio.Lock())
+    async with lock:
+        client = _AUTH0_HTTP_CLIENTS.get(lid)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient(
+                timeout=httpx.Timeout(10.0, connect=5.0),
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+            )
+            _AUTH0_HTTP_CLIENTS[lid] = client
+        resp = await client.get(url)
+        resp.raise_for_status()
+        return resp.json()
+
+
 auth0_verifier: Optional[Auth0FastAPI] = (
     Auth0FastAPI(
         domain=AUTH0_DOMAIN,
         audience=AUTH0_AUDIENCE,
         dpop_enabled=False,
+        custom_fetch=_auth0_custom_fetch,
+        cache_adapter=_LongLivedAuth0Cache(min_ttl_seconds=600, max_entries=256),
+        cache_ttl_seconds=600,
     )
     if is_auth0_enabled
     else None
@@ -541,23 +590,58 @@ def authenticate_email_user(
 
 _auth0_warmup_lock = asyncio.Lock()
 _auth0_warmed = False
+_VERIFIED_JWT_CACHE: "OrderedDict[tuple[int, str], tuple[float, Dict[str, Any]]]" = OrderedDict()
+_VERIFIED_JWT_TTL_CAP = 180.0
+_VERIFIED_JWT_MAX_ENTRIES = 512
 
 
 async def require_auth_if_configured(request: Request) -> Dict[str, Any]:
     """Accept either a verified Auth0 RS256 JWT or a backend-signed Email session token."""
     global _auth0_warmed
     auth_header = request.headers.get("authorization", "")
+    token = ""
     if auth_header.lower().startswith("bearer "):
         token = auth_header.split(" ", 1)[1].strip()
         if token.startswith("tesserak."):
             return verify_email_session_token(token)
 
-    if _require_auth_dependency is None:
+    dep = _require_auth_dependency
+    if dep is None:
         return {}
+
+    cache_key: Optional[tuple[int, str]] = None
+    if token:
+        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        cache_key = (id(dep), digest)
+        cached = _VERIFIED_JWT_CACHE.get(cache_key)
+        if cached:
+            mono_deadline, claims = cached
+            now_mono = time.monotonic()
+            exp = claims.get("exp")
+            if now_mono < mono_deadline and isinstance(exp, (int, float)) and time.time() < float(exp):
+                _VERIFIED_JWT_CACHE.move_to_end(cache_key)
+                return dict(claims)
+            _VERIFIED_JWT_CACHE.pop(cache_key, None)
+
     if not _auth0_warmed:
         async with _auth0_warmup_lock:
             if not _auth0_warmed:
-                result = await _require_auth_dependency(request)
+                result = await dep(request)
                 _auth0_warmed = True
-                return result
-    return await _require_auth_dependency(request)
+            else:
+                result = await dep(request)
+    else:
+        result = await dep(request)
+
+    if cache_key and isinstance(result, dict):
+        exp = result.get("exp")
+        if isinstance(exp, (int, float)):
+            remaining = float(exp) - time.time()
+            if remaining > 2:
+                ttl = min(_VERIFIED_JWT_TTL_CAP, remaining - 1)
+                _VERIFIED_JWT_CACHE[cache_key] = (time.monotonic() + ttl, dict(result))
+                _VERIFIED_JWT_CACHE.move_to_end(cache_key)
+                while len(_VERIFIED_JWT_CACHE) > _VERIFIED_JWT_MAX_ENTRIES:
+                    _VERIFIED_JWT_CACHE.popitem(last=False)
+
+    return result

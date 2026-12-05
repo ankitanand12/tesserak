@@ -28,6 +28,7 @@ import ClusterTable from '../components/ClusterTable';
 import { Perspective3DCard } from '../components/Perspective3DCard';
 import { Cluster } from '../types/cluster';
 import { apiUrl } from '../config/api';
+import { workspacePath } from '../components/ClusterWorkspace/api';
 import { invalidateSwrCache } from '../utils/swrCache';
 
 type ClusterFilter = 'all' | 'active' | 'synced' | 'drift' | 'deleted';
@@ -243,6 +244,9 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
         </Box>
 
         <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
+          <Button variant="outlined" onClick={() => onNavigate('/clusters/workspaces/fleet')}>
+            Kubernetes fleet
+          </Button>
           <Button
             variant="outlined"
             startIcon={helpers.loading ? <CircularProgress size={16} /> : <RefreshIcon />}
@@ -494,6 +498,16 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
           onDeleteCluster={onDeleteCluster}
           onSyncCluster={onSyncCluster}
           onSelectCluster={(name) => onNavigate(`/clusters/${encodeURIComponent(name)}`)}
+          onOpenBrowser={(cluster) =>
+            onNavigate(
+              workspacePath({ accountId: cluster.accountId, region: cluster.region, name: cluster.name }, 'browse')
+            )
+          }
+          onOpenTerminal={(cluster) =>
+            onNavigate(
+              `${workspacePath({ accountId: cluster.accountId, region: cluster.region, name: cluster.name }, 'terminal')}?autostart=1`
+            )
+          }
           syncingCluster={syncingCluster}
           emptyMessage={
             clusters.length === 0

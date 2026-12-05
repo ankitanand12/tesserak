@@ -49,6 +49,7 @@ import {
   Security as SecurityIcon,
   Storage as StorageIcon,
   Sync as SyncIcon,
+  Terminal as TerminalIcon,
   Tune as TuneIcon,
   Visibility as ObservabilityIcon,
 } from '@mui/icons-material';
@@ -79,6 +80,7 @@ import { InstanceTypeSelect } from '../components/CreateCluster/InstanceTypeSele
 import { NumericCountField } from '../components/CreateCluster/NumericCountField';
 import { Perspective3DCard } from '../components/Perspective3DCard';
 import { apiUrl } from '../config/api';
+import { withQuery, workspacePath } from '../components/ClusterWorkspace/api';
 import { fetchWithSwr, invalidateSwrCache, readSwrCache } from '../utils/swrCache';
 
 interface ClusterDetailResponse {
@@ -721,6 +723,50 @@ export const ClusterDetails: React.FC = () => {
         </Box>
 
         <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
+          {detail?.accountId && detail.region && !detail.awsMissing && (
+            <>
+              <Button
+                variant="outlined"
+                onClick={() =>
+                  navigate(
+                    workspacePath(
+                      { accountId: detail.accountId, region: detail.region, name: detail.name },
+                      'overview'
+                    )
+                  )
+                }
+              >
+                Cluster health
+              </Button>
+              <Button
+                variant="outlined"
+                onClick={() =>
+                  navigate(
+                    workspacePath(
+                      { accountId: detail.accountId, region: detail.region, name: detail.name },
+                      'browse'
+                    )
+                  )
+                }
+              >
+                Resource browser
+              </Button>
+              <Button
+                variant="outlined"
+                startIcon={<TerminalIcon />}
+                onClick={() =>
+                  navigate(
+                    `${workspacePath(
+                      { accountId: detail.accountId, region: detail.region, name: detail.name },
+                      'terminal'
+                    )}?autostart=1`
+                  )
+                }
+              >
+                Terminal
+              </Button>
+            </>
+          )}
           <Button
             variant="outlined"
             startIcon={<RefreshIcon />}
@@ -2044,6 +2090,8 @@ export const ClusterDetails: React.FC = () => {
         node={selectedNode}
         pods={detail?.pods || []}
         onClose={() => setSelectedNode(null)}
+        onInspectManifest={!detail?.accountId || detail.awsMissing ? undefined : nodeName => navigate(withQuery(
+          workspacePath(detail, 'browse'), { kind: 'nodes', object: nodeName, view: 'manifest' }))}
         onSelectPod={(pod) => {
           setSelectedNode(null);
           setSelectedPod(pod);
@@ -2084,6 +2132,8 @@ export const ClusterDetails: React.FC = () => {
         readOnly={Boolean(detail?.awsMissing)}
         actionPending={podActionSubmitting}
         onClose={() => setSelectedPod(null)}
+        onInspectLogs={!detail?.accountId || detail.awsMissing ? undefined : pod => navigate(withQuery(
+          workspacePath(detail, 'browse'), { kind: 'pods', ns: pod.namespace, objectNs: pod.namespace, object: pod.name, uid: pod.uid || undefined, view: 'logs' }))}
         onRestart={(pod) => setPodActionConfirm({ action: 'restart', pod })}
         onDelete={(pod) => setPodActionConfirm({ action: 'delete', pod })}
         onSelectNode={(nodeName) => {

@@ -8,7 +8,7 @@ This document captures the current architecture, design decisions, database sche
 
 | Layer | Technologies | Notes |
 | :--- | :--- | :--- |
-| **Backend API** | FastAPI `0.104.1`, Uvicorn `0.24.0`, Pydantic `2.4.2` | Serves on `http://localhost:8000` (`backend/main.py` + `backend/tesserak_router.py`) |
+| **Backend API** | FastAPI `0.128.8`, Uvicorn `0.39.0`, Pydantic `>=2.7,<3`, `httpx`, `websockets`, `PyYAML` | Serves HTTP & WebSockets on `http://localhost:8000` (`backend/main.py`, `tesserak_router.py`, `cluster_explorer.py`, `toolbox.py`) |
 | **AWS & Infra SDKs** | Boto3 `1.29.0`, CLI (`git`, `docker`, `aws`, `kubectl`) | Used for EKS, EC2, SSM, S3, SQS, STS, kubeconfig updates, and pod rollout verification |
 | **Database** | PostgreSQL + SQLAlchemy `>=2.0,<2.1` + `psycopg2-binary>=2.9.9` | Configured via `DATABASE_URL` (default: `postgresql://tesserak:tesserak123@localhost:5432/tesserak`) |
 | **Secret Encryption** | `cryptography>=41.0.0` (Fernet) | Encrypts AWS IAM secrets and integration tokens at rest in PostgreSQL |
@@ -26,6 +26,7 @@ This document captures the current architecture, design decisions, database sche
 | :--- | :--- |
 | `SettingRecord` | Platform key/value settings & encryption salt/key metadata |
 | `AwsCatalogCacheRecord` (`aws_catalog_cache`) | Persists JSON payloads keyed by `cache_key` (e.g., `ec2_instance_types:<region>`) with `updated_at` |
+| `MetadataCacheRecord` (`metadata_cache`) | Persists connector-mode EKS fleet discovery, API `/kinds`, `/summary`, and `/terminal/options` metadata JSON caches across reloads |
 | `UserRecord` | Verified user accounts & roles |
 | `EmailVerificationRecord` (`email_verifications`) | Pending 6-digit email OTP verification challenges and hashed signup payloads |
 | `AwsConnectionRecord` | Multi-account AWS IAM connectors per user with encrypted credentials & STS account validation |
@@ -35,6 +36,8 @@ This document captures the current architecture, design decisions, database sche
 | `ApprovalRecord` | Pending/resolved guardrail approval requests |
 | `PendingResourceRecord` | Provisioned or tracked AWS cloud resources & drift metadata |
 | `PipelineRecord` | GitOps pipeline definitions, target cluster references, and run logs |
+| `ConnectorSessionRecord` (`connector_terminal_sessions`) | Connector-mode cluster terminal pod/RBAC sessions and 300-second idle expiry tracking |
+| `Record` (`toolbox_sessions_v1`) | Strict enterprise enrollment toolbox session metadata (when enrollment files are configured) |
 
 ---
 
@@ -62,6 +65,13 @@ This document captures the current architecture, design decisions, database sche
 - `resources_service.py`: Uses paginated S3/SQS listing ordered newest-first so newly created buckets/queues appear immediately in `/resources`.
 - `pipelines_service.py`: Runs Stage 5 pod verification using `kubectl rollout status` so completed pipelines report running container state cleanly; `DELETE /api/pipelines/{id}` defaults `cleanup_cluster=true` to clean up cluster workloads created by the pipeline.
 
+### Kubernetes Fleet, Resource Browser & Cluster Terminal
+- `cluster_access.py` supports both **AWS IAM Connector Mode** (default, using the user's connected `ConnectionManager` account + EKS CA verification + presigned STS bearer token + pooled keep-alive `httpx.AsyncClient` + DB/memory fleet discovery cache) and strict **Enterprise Enrollment Mode** (when `TESSERAK_CLUSTER_ACCESS_FILE` is set).
+- `auth.py` caches Auth0 OIDC discovery/JWKS responses (`_LongLivedAuth0Cache` + shared `httpx.AsyncClient` `_auth0_custom_fetch`) and verified Auth0 RS256 tokens (`_VERIFIED_JWT_CACHE`) bounded by token `exp`.
+- `cluster_explorer.py` serves cached preferred-version resource discovery (`/kinds`), cluster capacity (`/summary`), paginated inventory with Secret value masking, enriched Node details (`/nodes/{name}/detail`), Node cordon (`/nodes/{name}/cordon`), YAML apply (`/resources/apply`), resource deletion, bounded Pod logs, and container WebSocket exec (`/pods/{ns}/{pod}/exec`), with `?refresh=true` bypassing caches.
+- `toolbox.py`, `toolbox_connector.py`, `toolbox/pod_manifest.yaml`, and `k8s_ws.py` render isolated terminal pods parameterized by preset or validated public Docker images, attach `bash`/`sh` PTY WebSockets (`v4.channel.k8s.io`), support changing `node`, `namespace`, `image`, `accessLevel`, `debugMode`, and `shell` on the go, clean up ephemeral Pod + ServiceAccount + ClusterRoleBinding objects in parallel, and expire idle sessions after 300 seconds. Strict enrollment toolbox (`toolbox_store.py` / `toolbox_worker.py`) stays active whenever `TESSERAK_TOOLBOX_ENROLLMENT_FILE` is configured.
+- `frontend/src/components/ClusterWorkspace/` (`Capacity.tsx`, `ResourceExplorer.tsx`, `ClusterToolbox.tsx`, `TerminalDockContext.tsx`, `GlobalTerminalDrawer.tsx`, `TerminalSurface.tsx`, `api.ts`) and `frontend/src/pages/ClusterWorkspace.tsx` implement Fleet metrics & charts, multi-tab Resource Browser, Node/Pod inspectors, `+ Create Resource` YAML dialog, `sessionStorage`-backed SWR caching, and a persistent VS Code-style minimizable bottom terminal drawer across all Tesserak routes.
+
 ---
 
 ## 4. Frontend Architecture & Key Components
@@ -72,7 +82,8 @@ This document captures the current architecture, design decisions, database sche
 - Primary palette (`obsidianBlueTheme`): Obsidian Black (`#09090b`), Crisp White / Slate (`#ffffff` / `#f8fafc`), Electric Blue (`#2563eb`).
 - Sidebar drawer (`drawerWidth = 248`, collapsed `miniDrawerWidth = 68`) collapses into a persistent clickable icon rail with tooltips and links to:
   - `/overview` (`Dashboard`, aliases `/` & `/dashboard` redirect to `/overview`)
-  - `/clusters` (`Clusters`) & `/clusters/:clusterName` (`ClusterDetails`) & `/create-cluster` (`CreateCluster`)
+  - `/clusters` (`Clusters`), `/clusters/:clusterName` (`ClusterDetails`), `/create-cluster` (`CreateCluster`), and `/clusters/workspaces/fleet` (`KubernetesFleet`)
+  - `/clusters/:accountId/:region/:clusterName/{overview,browse,terminal}` (`ClusterWorkspace`, linked via sidebar `Resource Browser` and inline row actions).
   - `/resources` (`CloudResources`, alias `/infrastructure`)
   - `/pipelines` (`Pipelines`)
   - `/guardrails` (`Guardrails`, alias `/security`)
@@ -95,7 +106,7 @@ This document captures the current architecture, design decisions, database sche
 - `auth/AuthContext.tsx`: Preserves Auth0/Google/GitHub SSO `picture` URLs across PostgreSQL profile hydration (`tesserak-profile-updated` event sync + DB backfill), normalizes GitHub OAuth `nickname`/private-email identities (`resolveAuth0Identity`), and manages signed `email` session tokens alongside `Auth0SdkBridge`.
 - `components/Auth/AuthPage.tsx`: Supports Auth0 SSO (Universal Login, Google SSO `google-oauth2`, GitHub SSO `github`, and Enterprise SAML) plus 6-digit OTP-verified Individual and Organization email registration (`verify_email_registration_otp`), tab-switch form reset, and post-auth `Snackbar` feedback.
 - `config/api.ts`: Centralized backend URL & auth-interceptor matching (`getApiBaseUrl`, `apiUrl`, `isBackendApiRequest`) supporting `REACT_APP_API_URL`, runtime `window.__TESSERAK_CONFIG__.API_URL`, automatic same-origin proxy routing (`frontend/package.json` `"proxy"`) on forwarded tunnels/remote hosts, and localhost fallback, paired with `get_cors_settings()` in `backend/main.py`.
-- `utils/`: `swrCache.ts` (stale-while-revalidate client caching), `dateUtils.ts`, `imageUtils.ts`, `regionMapping.ts`.
+- `utils/`: `swrCache.ts` (memory + `sessionStorage`-backed stale-while-revalidate client caching), `dateUtils.ts`, `imageUtils.ts`, `regionMapping.ts`.
 - `types/`: `cluster.ts`, `platform.ts`, `user.ts`.
 
 ---
@@ -103,7 +114,7 @@ This document captures the current architecture, design decisions, database sche
 ## 5. File Inventory
 
 ### Backend (`backend/`)
-`__init__.py`, `auth.py`, `connections.py`, `db.py`, `integrations_service.py`, `main.py`, `migrate_json_to_pg.py`, `pipelines_service.py`, `requirements.txt`, `resources_service.py`, `state_management.py`, `state_manager.py`, `tesserak_router.py`, `test_fixes.py`, `.env.example`.
+`__init__.py`, `auth.py`, `cluster_access.py`, `cluster_explorer.py`, `connections.py`, `db.py`, `integrations_service.py`, `k8s_ws.py`, `main.py`, `migrate_json_to_pg.py`, `pipelines_service.py`, `requirements.txt`, `resources_service.py`, `state_management.py`, `state_manager.py`, `tesserak_router.py`, `toolbox.py`, `toolbox_broker.py`, `toolbox_connector.py`, `toolbox_kube.py`, `toolbox_policy.py`, `toolbox_store.py`, `toolbox_worker.py`, `toolbox/pod_manifest.yaml`, `test_cluster_access.py`, `test_cluster_explorer.py`, `test_connector_workspace.py`, `test_fixes.py`, `test_toolbox.py`, `.env.example`.
 
 ### Frontend Tests (`frontend/src/`)
-`App.test.tsx`, `config/api.test.ts`, `components/Connectors/ConnectorForm.test.tsx`, `components/CreateCluster/CreateClusterWizard.test.tsx`, `pages/ClusterDetails.test.tsx`, `pages/OverviewAndClusters.test.tsx`, `pages/PipelinesAndCloudResources.test.tsx`.
+`App.test.tsx`, `config/api.test.ts`, `components/ClusterWorkspace/ClusterToolbox.test.tsx`, `components/ClusterWorkspace/Workspace.test.tsx`, `components/Connectors/ConnectorForm.test.tsx`, `components/CreateCluster/CreateClusterWizard.test.tsx`, `pages/ClusterDetails.test.tsx`, `pages/OverviewAndClusters.test.tsx`, `pages/PipelinesAndCloudResources.test.tsx`.

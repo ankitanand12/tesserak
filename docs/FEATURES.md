@@ -11,12 +11,28 @@ Living inventory of implemented features and capabilities in **Tesserak** (`/Use
 | Multi-Account AWS Connectors & Catalog Fallback | Active | `backend/connections.py`, `backend/main.py` | 2026-11-27 |
 | Amazon EKS Launch Wizard & Hybrid Catalog Cache | Active | `frontend/src/pages/CreateCluster.tsx`, `frontend/src/components/CreateCluster/*`, `backend/main.py`, `backend/db.py` (`AwsCatalogCacheRecord`) | 2026-11-27 |
 | EKS Cluster Inventory, Reconciliation & Deep Inspector | Active | `frontend/src/pages/Clusters.tsx`, `frontend/src/pages/ClusterDetails.tsx`, `frontend/src/components/Clusters/{NodeDetailsDialog,NodeGroupDetailsDialog,PodDetailsDialog,AddOnDetailsDialog}.tsx`, `backend/main.py` | 2026-11-28 |
+| Kubernetes Fleet, Resource Browser & Cluster Terminal | Active (Connector & Enterprise modes) | `frontend/src/pages/ClusterWorkspace.tsx`, `frontend/src/components/ClusterWorkspace/*`, `backend/cluster_access.py`, `backend/cluster_explorer.py`, `backend/toolbox.py`, `backend/toolbox_connector.py`, `backend/toolbox/pod_manifest.yaml`, `backend/k8s_ws.py` | 2026-12-05 |
 | Live AWS Cloud Resources & Drift Remediation | Active | `frontend/src/pages/CloudResources.tsx`, `backend/resources_service.py`, `backend/tesserak_router.py` | 2026-11-26 |
 | GitOps CI/CD Pipelines Runner | Active | `frontend/src/pages/Pipelines.tsx`, `backend/pipelines_service.py`, `backend/tesserak_router.py` | 2026-11-26 |
 | Policy Guardrails & Approval Workflows | Active | `frontend/src/pages/Guardrails.tsx`, `backend/resources_service.py`, `backend/tesserak_router.py` | 2026-11-26 |
 | Third-Party Integrations Hub | Active | `frontend/src/pages/Integrations.tsx`, `backend/integrations_service.py`, `backend/tesserak_router.py` | 2026-11-26 |
 | PostgreSQL Persistence & Encrypted Secrets | Active | `backend/db.py`, `backend/migrate_json_to_pg.py` | 2026-11-26 |
 | Clean URL Routing & Global Safety Confirmations | Active | `frontend/src/App.tsx`, `frontend/src/auth/AuthContext.tsx`, `frontend/src/config/api.ts`, `frontend/src/components/ConfirmDeleteDialog.tsx`, `backend/main.py` (`get_cors_settings`) | 2026-12-04 |
+
+---
+
+## Kubernetes Fleet, Resource Browser & Cluster Terminal
+
+- **Status**: Active (AWS IAM Connector mode out-of-the-box; Enterprise Enrolled mode when `TESSERAK_CLUSTER_ACCESS_FILE` / `TESSERAK_TOOLBOX_ENROLLMENT_FILE` are configured)
+- **Purpose:** Inspect live cluster capacity, CPU/memory requests/limits, node scheduling, Kubernetes API resources (built-ins + CRDs), events, logs, and launch ephemeral in-cluster terminal pods (`kubectl`, `helm`, `k9s`, custom public Docker images) with 5-minute inactivity expiration and cleanup.
+- **Entrypoints:** `/clusters/workspaces/fleet` and `/clusters/:accountId/:region/:clusterName/{overview,browse,terminal}`; also linked directly from the sidebar (`Resource Browser`), `/clusters` (`Browse`, `Terminal`), and `/clusters/:clusterName` (`Cluster health`, `Resource browser`, `Terminal`).
+- **Backend Modules & Manifest Template:**
+  - `backend/cluster_access.py`: Dual-mode EKS access resolver (`ConnectorClusterAccess` via STS presigned bearer tokens, pooled keep-alive `httpx.AsyncClient`, and memory/`MetadataCacheRecord` fleet discovery cache, plus strict `ClusterAccess` when `TESSERAK_CLUSTER_ACCESS_FILE` is set).
+  - `backend/cluster_explorer.py`: Cached API resource discovery (`GET /kinds`), paginated inventory with Secret value masking, Event filters, Node details (`GET /nodes/{node_name}/detail`), Node cordon (`PATCH /nodes/{node_name}/cordon`), YAML apply (`POST /resources/apply`), deletion, bounded logs, and Pod container exec (`WS /pods/{namespace}/{pod}/exec`), all supporting `?refresh=true` bypass in connector mode.
+  - `backend/toolbox.py`, `backend/toolbox_connector.py`, `backend/toolbox/pod_manifest.yaml`, `backend/k8s_ws.py`: Renders session Pods from `pod_manifest.yaml` with presets (`ubuntu-k8s-utils`, `alpine-k8s-utils`, `centos-k8s-utils`, `alpine-netshoot`, `k9s-k8s-utils`), optional `TESSERAK_TERMINAL_CUSTOM_IMAGE`, custom public images, live on-the-go pod/shell switching, parallel ServiceAccount/RBAC cleanup, and automatic 300-second inactivity expiration.
+  - `frontend/src/components/ClusterWorkspace/TerminalDockContext.tsx` & `GlobalTerminalDrawer.tsx`: Global persistent minimizable VS Code-style bottom terminal dock that survives navigation across routes until the 5-minute idle timeout or manual session termination.
+- **2026-12-05:** Fixed fleet discovery `StateManager.list_user_clusters`, added Auth0 OIDC/JWKS + verified-JWT caching (`backend/auth.py`), HTTP keep-alive EKS pooling, database + browser `sessionStorage` SWR caching (`swrCache.ts`, `ClusterWorkspace/api.ts`), `safeFit()` `xterm` resize guards (`TerminalSurface.tsx`), fixed-dimension `PieChart` (`ClusterHealth.tsx`), on-the-go terminal controls, and persistent bottom terminal drawer (`App.tsx`, `ClusterToolbox.tsx`).
+- **2026-12-04:** Added initial scoped Kubernetes workspace URLs, fleet summaries, drill-downs, and enterprise enrollment toolbox scaffolding.
 
 ---
 

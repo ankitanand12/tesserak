@@ -313,9 +313,10 @@ interface NodeDetailsDialogProps {
   pods: ClusterPod[];
   onClose: () => void;
   onSelectPod?: (pod: ClusterPod) => void;
+  onInspectManifest?: (nodeName: string) => void;
 }
 
-export const NodeDetailsDialog: React.FC<NodeDetailsDialogProps> = ({ node, pods, onClose, onSelectPod }) => {
+export const NodeDetailsDialog: React.FC<NodeDetailsDialogProps> = ({ node, pods, onClose, onSelectPod, onInspectManifest }) => {
   const [viewMode, setViewMode] = useState<'structured' | 'raw'>('structured');
   const [copiedJson, setCopiedJson] = useState(false);
   const [podsPage, setPodsPage] = useState(1);
@@ -873,6 +874,7 @@ export const NodeDetailsDialog: React.FC<NodeDetailsDialogProps> = ({ node, pods
       </DialogContent>
 
       <DialogActions sx={{ px: 3, py: 2, bgcolor: '#f8fafc' }}>
+        {node.nodeName && onInspectManifest && <Button onClick={() => onInspectManifest(node.nodeName!)}>Inspect Kubernetes manifest</Button>}
         <Button variant="contained" onClick={onClose}>
           Close
         </Button>

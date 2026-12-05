@@ -1,6 +1,6 @@
 import React from 'react';
 import { Box, Typography } from '@mui/material';
-import { PieChart, Pie, Cell, ResponsiveContainer } from 'recharts';
+import { PieChart, Pie, Cell } from 'recharts';
 
 interface ClusterHealthProps {
   data: Array<{
@@ -28,27 +28,25 @@ const ClusterHealth: React.FC<ClusterHealthProps> = ({ data }) => {
       }}
     >
       <Box sx={{ width: 132, height: 132, flexShrink: 0, position: 'relative' }}>
-        <ResponsiveContainer width="100%" height="100%">
-          <PieChart>
-            <Pie
-              data={chartData}
-              cx="50%"
-              cy="50%"
-              innerRadius={40}
-              outerRadius={56}
-              paddingAngle={total > 0 ? 4 : 0}
-              dataKey="value"
-              stroke="none"
-            >
-              {chartData.map((_, index) => (
-                <Cell
-                  key={`cell-${index}`}
-                  fill={total > 0 ? COLORS[index % COLORS.length] : '#e2e8f0'}
-                />
-              ))}
-            </Pie>
-          </PieChart>
-        </ResponsiveContainer>
+        <PieChart width={132} height={132}>
+          <Pie
+            data={chartData}
+            cx="50%"
+            cy="50%"
+            innerRadius={40}
+            outerRadius={56}
+            paddingAngle={total > 0 ? 4 : 0}
+            dataKey="value"
+            stroke="none"
+          >
+            {chartData.map((_, index) => (
+              <Cell
+                key={`cell-${index}`}
+                fill={total > 0 ? COLORS[index % COLORS.length] : '#e2e8f0'}
+              />
+            ))}
+          </Pie>
+        </PieChart>
         <Box
           sx={{
             position: 'absolute',

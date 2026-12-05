@@ -64,6 +64,7 @@ interface PodDetailsDialogProps {
   onRestart?: (pod: ClusterPod) => void;
   onDelete?: (pod: ClusterPod) => void;
   onSelectNode?: (nodeName: string) => void;
+  onInspectLogs?: (pod: ClusterPod) => void;
 }
 
 const KeyVal: React.FC<{ label: string; value?: React.ReactNode }> = ({ label, value }) => (
@@ -231,6 +232,7 @@ export const PodDetailsDialog: React.FC<PodDetailsDialogProps> = ({
   onRestart,
   onDelete,
   onSelectNode,
+  onInspectLogs,
 }) => {
   const [viewMode, setViewMode] = useState<'structured' | 'raw'>('structured');
   const [copiedRaw, setCopiedRaw] = useState(false);
@@ -706,6 +708,7 @@ export const PodDetailsDialog: React.FC<PodDetailsDialogProps> = ({
       </DialogContent>
 
       <DialogActions sx={{ px: 3, pb: 2 }}>
+        {onInspectLogs && <Button onClick={() => onInspectLogs(pod)}>Inspect container logs</Button>}
         <Button onClick={onClose} variant="contained">
           Close
         </Button>

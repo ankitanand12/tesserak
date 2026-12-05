@@ -28,6 +28,7 @@ import {
   Cable as CableIcon,
   CloudQueue as CloudQueueIcon,
   Dashboard as DashboardIcon,
+  Dns as ResourceBrowserIcon,
   GppGood as GuardrailIcon,
   Logout as LogoutIcon,
   Menu as MenuIcon,
@@ -52,7 +53,6 @@ import { AuthPage } from './components/Auth/AuthPage';
 import { TesserakLogo } from './components/TesserakLogo';
 import Dashboard from './pages/Dashboard';
 import Clusters from './pages/Clusters';
-import ClusterDetails from './pages/ClusterDetails';
 import CreateCluster from './pages/CreateCluster';
 import Profile from './pages/Profile';
 import { CloudResources } from './pages/CloudResources';
@@ -60,6 +60,10 @@ import { Guardrails } from './pages/Guardrails';
 import { Pipelines } from './pages/Pipelines';
 import { Integrations } from './pages/Integrations';
 import { Settings } from './pages/Settings';
+import ClusterWorkspace, { LegacyClusterRoute } from './pages/ClusterWorkspace';
+import { KubernetesFleet } from './components/ClusterWorkspace/Capacity';
+import { TerminalDockProvider } from './components/ClusterWorkspace/TerminalDockContext';
+import GlobalTerminalDrawer from './components/ClusterWorkspace/GlobalTerminalDrawer';
 
 const drawerWidth = 248;
 const miniDrawerWidth = 68;
@@ -147,6 +151,7 @@ const ROUTE_TITLES: Record<string, string> = {
   '/overview': 'Overview | Tesserak',
   '/dashboard': 'Overview | Tesserak',
   '/clusters': 'Clusters (EKS) | Tesserak',
+  '/clusters/workspaces/fleet': 'Kubernetes Fleet | Tesserak',
   '/create-cluster': 'Launch EKS Cluster | Tesserak',
   '/resources': 'Cloud Resources | Tesserak',
   '/infrastructure': 'Cloud Resources | Tesserak',
@@ -162,6 +167,7 @@ const ROUTE_TITLES: Record<string, string> = {
 const navItems = [
   { label: 'Overview', path: '/overview', icon: <DashboardIcon /> },
   { label: 'Clusters (EKS)', path: '/clusters', icon: <StorageIcon /> },
+  { label: 'Resource Browser', path: '/clusters/workspaces/fleet', icon: <ResourceBrowserIcon /> },
   { label: 'Cloud Resources', path: '/resources', icon: <CloudQueueIcon /> },
   { label: 'CI/CD Pipelines', path: '/pipelines', icon: <PipelineIcon /> },
   { label: 'Guardrails', path: '/guardrails', icon: <GuardrailIcon /> },
@@ -189,9 +195,10 @@ const Layout: React.FC<LayoutProps> = ({
   const location = useLocation();
 
   useEffect(() => {
-    const title = location.pathname.startsWith('/clusters/')
-      ? 'Cluster Details | Tesserak'
-      : ROUTE_TITLES[location.pathname] || 'Tesserak | EKS & Cloud IDP';
+    const workspace = location.pathname.match(/^\/clusters\/[^/]+\/[^/]+\/[^/]+\/(overview|browse|terminal)$/);
+    const workspaceTitles: Record<string, string> = { overview: 'Cluster Health', browse: 'Resource Browser', terminal: 'Cluster Terminal' };
+    const title = ROUTE_TITLES[location.pathname] || (workspace ? `${workspaceTitles[workspace[1]]} | Tesserak`
+      : location.pathname.startsWith('/clusters/') ? 'Cluster Details | Tesserak' : 'Tesserak | EKS & Cloud IDP');
     document.title = title;
   }, [location.pathname]);
 
@@ -268,11 +275,16 @@ const Layout: React.FC<LayoutProps> = ({
         }}
       >
         {navItems.map((item) => {
+          const isWorkspacePath =
+            location.pathname === '/clusters/workspaces/fleet' ||
+            /^\/clusters\/[^/]+\/[^/]+\/[^/]+\/(overview|browse|terminal)$/.test(location.pathname);
           const isActive =
             location.pathname === item.path ||
             (item.path === '/overview' &&
               (location.pathname === '/' || location.pathname === '/dashboard')) ||
+            (item.path === '/clusters/workspaces/fleet' && isWorkspacePath) ||
             (item.path === '/clusters' &&
+              !isWorkspacePath &&
               (location.pathname === '/create-cluster' || location.pathname.startsWith('/clusters/'))) ||
             (item.path === '/resources' && location.pathname === '/infrastructure') ||
             (item.path === '/guardrails' && location.pathname === '/security') ||
@@ -583,20 +595,34 @@ const Layout: React.FC<LayoutProps> = ({
       </Drawer>
 
       <Box
-        component="main"
-        id="main-content"
-        tabIndex={-1}
         sx={{
           flexGrow: 1,
           minWidth: 0,
-          p: { xs: 2, sm: 3.5 },
-          mt: '64px',
-          maxWidth: '100%',
-          overflowX: 'hidden',
-          outline: 'none',
+          display: 'flex',
+          flexDirection: 'column',
+          minHeight: '100vh',
         }}
       >
-        {children}
+        <Box
+          component="main"
+          id="main-content"
+          tabIndex={-1}
+          sx={{
+            flexGrow: 1,
+            minWidth: 0,
+            p: { xs: 2, sm: 3.5 },
+            mt: '64px',
+            maxWidth: '100%',
+            overflowX: 'hidden',
+            outline: 'none',
+          }}
+        >
+          {children}
+        </Box>
+        <GlobalTerminalDrawer
+          currentPathname={location.pathname}
+          onNavigate={(target) => navigate(target)}
+        />
       </Box>
     </Box>
   );
@@ -645,7 +671,8 @@ const PostLoginRedirect: React.FC = () => {
 };
 
 const AppShell: React.FC = () => {
-  const { isAuthenticated, isLoading, userEmail, sessionUser, logout } =
+  const location = useLocation();
+  const { isAuthenticated, isLoading, userEmail, sessionKey, sessionUser, logout } =
     useTesserakAuth();
   const [authToast, setAuthToast] = useState<string | null>(null);
 
@@ -707,29 +734,35 @@ const AppShell: React.FC = () => {
   return (
     <ThemeProvider theme={obsidianBlueTheme}>
       <CssBaseline />
-      <Layout onLogout={logout} currentUser={userEmail} authProviderLabel={providerBadge}>
-        <Routes>
-          <Route path="/overview" element={<Dashboard />} />
-          <Route path="/dashboard" element={<RouteRedirect to="/overview" />} />
-          <Route path="/" element={<PostLoginRedirect />} />
-          <Route path="/login" element={<PostLoginRedirect />} />
-          <Route path="/register" element={<PostLoginRedirect />} />
-          <Route path="/signup" element={<PostLoginRedirect />} />
-          <Route path="/clusters" element={<Clusters />} />
-          <Route path="/clusters/:clusterName" element={<ClusterDetails />} />
-          <Route path="/create-cluster" element={<CreateCluster />} />
-          <Route path="/resources" element={<CloudResources />} />
-          <Route path="/infrastructure" element={<CloudResources />} />
-          <Route path="/pipelines" element={<Pipelines />} />
-          <Route path="/guardrails" element={<Guardrails />} />
-          <Route path="/security" element={<Guardrails />} />
-          <Route path="/integrations" element={<Integrations />} />
-          <Route path="/connectors" element={<Integrations />} />
-          <Route path="/settings" element={<Settings />} />
-          <Route path="/profile" element={<Profile email={userEmail} />} />
-          <Route path="*" element={<RouteRedirect to="/overview" />} />
-        </Routes>
-      </Layout>
+      <TerminalDockProvider userEmail={userEmail} currentPathname={location.pathname}>
+        <Layout onLogout={logout} currentUser={userEmail} authProviderLabel={providerBadge}>
+          <Routes>
+            <Route path="/overview" element={<Dashboard />} />
+            <Route path="/dashboard" element={<RouteRedirect to="/overview" />} />
+            <Route path="/" element={<PostLoginRedirect />} />
+            <Route path="/login" element={<PostLoginRedirect />} />
+            <Route path="/register" element={<PostLoginRedirect />} />
+            <Route path="/signup" element={<PostLoginRedirect />} />
+            <Route path="/clusters" element={<Clusters />} />
+            <Route path="/clusters/workspaces/fleet" element={<KubernetesFleet key={sessionKey || userEmail} />} />
+            <Route path="/clusters/:accountId/:region/:clusterName/overview" element={<ClusterWorkspace page="overview" />} />
+            <Route path="/clusters/:accountId/:region/:clusterName/browse" element={<ClusterWorkspace page="browse" />} />
+            <Route path="/clusters/:accountId/:region/:clusterName/terminal" element={<ClusterWorkspace page="terminal" />} />
+            <Route path="/clusters/:clusterName" element={<LegacyClusterRoute key={sessionKey || userEmail} />} />
+            <Route path="/create-cluster" element={<CreateCluster />} />
+            <Route path="/resources" element={<CloudResources />} />
+            <Route path="/infrastructure" element={<CloudResources />} />
+            <Route path="/pipelines" element={<Pipelines />} />
+            <Route path="/guardrails" element={<Guardrails />} />
+            <Route path="/security" element={<Guardrails />} />
+            <Route path="/integrations" element={<Integrations />} />
+            <Route path="/connectors" element={<Integrations />} />
+            <Route path="/settings" element={<Settings />} />
+            <Route path="/profile" element={<Profile email={userEmail} />} />
+            <Route path="*" element={<RouteRedirect to="/overview" />} />
+          </Routes>
+        </Layout>
+      </TerminalDockProvider>
       <Snackbar
         open={Boolean(authToast)}
         autoHideDuration={6500}
