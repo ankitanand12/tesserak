@@ -1,367 +1,262 @@
-# Tesserak | EKS Cluster Manager
+# Tesserak | EKS & Cloud Internal Developer Platform
 
-**Tesserak** is a multi-dimensional control plane for managing Kubernetes and cloud infrastructure. Starting with AWS EKS cluster provisioning, health monitoring, AWS credential connectors, and local-to-cloud state synchronization, it is built to scale cleanly toward multi-cloud, Terraform, CI/CD, and broader cloud infrastructure workflows.
+Tesserak is a full-stack Kubernetes and AWS cloud internal developer platform (IDP) for provisioning Amazon EKS clusters, discovering and remediating cloud resources, enforcing policy guardrails, and running GitOps CI/CD pipelines from a unified interface.
 
-## Features
+---
 
-- Create new EKS clusters with customizable settings
-- View and monitor existing clusters and their status
-- Delete clusters with proper state management
-- Modern UI with Material Design
-- Multi-region support
-- AWS resource discovery (VPCs, Availability Zones)
-- Connection management for AWS credentials
-- State synchronization between local and AWS
+## Key Capabilities
 
-## Tech Stack
+### 1. Amazon EKS Cluster Lifecycle & State Reconciliation
+- **Multi-Step Launch Wizard (`/create-cluster`)**:
+  - **Basic Details (`ClusterBasicDetails`)**: Cluster name, AWS account selector, region discovery, Kubernetes version selector, and EKS Cluster Access controls (`bootstrapClusterCreatorAdminPermissions`, `authenticationMode`).
+  - **Environment & Networking (`ClusterEnvironment`)**: VPC discovery and inline VPC creation (`POST /api/vpc`), public/private subnet selection (`filterSelectedOptions` prevents duplicate picks), IPv4/IPv6 and custom Service IPv4 CIDR configuration, Production-conditional Deletion Protection (`deletionProtection`), and Initial Managed Node Group setup.
+  - **EC2 Instance Type Selector (`InstanceTypeSelect`) & Node Sizing (`NumericCountField`)**: Searchable AMI-compatible EC2 instance selector displaying vCPU count, memory (GiB), architecture, and GPU badges; full input clearing and prefix-prioritized filtering; free-typing numeric count fields for min/desired/max node counts.
+  - **Add-ons & Preview (`ClusterAddons`, `ClusterPreview`)**: Add-on version discovery per Kubernetes version and stacked configuration summary before launch.
+- **Background Reconciliation & Audit Retention (`/clusters`)**:
+  - Polls live AWS EKS cluster state every 60 seconds, detects state drift (`Synced`, `Needs Sync`, `Missing / Deleted`), and triggers one-click state synchronization (`POST /clusters/{cluster_name}/sync`).
+  - Retains deleted clusters for **7 days** (`DELETED_CLUSTER_RETENTION_DAYS = 7`) for audit history before pruning.
+- **Cluster Deep Inspection (`/clusters/:clusterName`, `NodeDetailsDialog`, `NodeGroupDetailsDialog`, `PodDetailsDialog`, `AddOnDetailsDialog`)**:
+  - Inspects VPC/networking, access mode, nodegroups (create, scale, delete, clickable 8-tab inspector), merged EC2 + Kubernetes nodes (`NodeDetailsDialog`), live running pods with auto-refreshing `5s` Kubernetes events and Restart/Delete actions (`PodDetailsDialog`), and AWS EKS / Helm community add-ons (`AddOnDetailsDialog` with execution logs, domain/access guides, custom `values.yaml` overrides, and Helm uninstall).
 
-### Backend
-- Python FastAPI for API development
-- Boto3 for AWS service integration
-- Pydantic for data validation
-- Uvicorn ASGI server
-- State management system for cluster tracking
+### 2. Multi-Account Connector Scoping & Hybrid AWS Catalog Caching
+- **Strict Account Scoping (`backend/connections.py`)**: Account-scoped AWS endpoints (`/api/aws/regions/{account_id}`, `/vpcs`, `/zones`, `/subnets`, `POST /api/vpc`, and `/clusters*`) resolve the authenticated user's specific AWS connector matching `account_id`.
+- **Hybrid Memory + PostgreSQL Catalog Cache (`backend/db.py` `aws_catalog_cache`)**:
+  - EC2 instance types per region are cached in memory and persisted in PostgreSQL (`AwsCatalogCacheRecord`) so subsequent opens load immediately without re-querying AWS.
+  - Optional platform read-only catalog credentials (`TESSERAK_CATALOG_AWS_ACCESS_KEY_ID`, `TESSERAK_CATALOG_AWS_SECRET_ACCESS_KEY`, `TESSERAK_CATALOG_AWS_REGION`) can power catalog APIs (`/api/aws/eks-versions`, `/addon-versions`, `/eks-ami`, `/eks-instance-types`) alongside user connectors.
 
-### Frontend
-- React with TypeScript for type-safe development
-- Material-UI components for modern UI
-- Axios for API communication
-- React Router for navigation
-- Context API for state management
+### 3. Cloud Resources Discovery & Drift Remediation (`/resources`)
+- Discovers live AWS S3 buckets (paginated), SQS queues, ElastiCache Redis, and RDS instances.
+- Supports blueprint provisioning, encryption/public-access drift checks, and remediation actions.
+
+### 4. GitOps CI/CD Pipelines (`/pipelines`)
+- Executes real `git ls-remote` verification, `git clone`, optional Docker build, Guardrail manifest scan, `kubectl apply`, and `kubectl rollout status` pod readiness checks.
+- Provides collapsible stdout/stderr trace logs and cleans up deployed Kubernetes resources when deleting a pipeline (`?cleanup_cluster=true` default).
+
+### 5. Guardrails, Integrations & Safety Confirmations
+- **Guardrails (`/guardrails`)**: Policy rule management and resource approval workflows (`tesserak_router.py`).
+- **Integrations (`/integrations`)**: AWS IAM connectors and third-party tool connections stored in PostgreSQL (`AwsConnectionRecord`, `IntegrationRecord`) with Fernet-based secret encryption.
+- **Safe Destructive Actions (`ConfirmDeleteDialog`)**: Consistent confirmation dialog across cluster, nodegroup, pipeline, resource, connector, and integration deletions.
+- **Authentication & Clean URLs**: Auth0 SSO integration (`@auth0/auth0-react` / `auth0-fastapi-api`) plus individual/organization email workspace sign-in, routed cleanly with React Router `BrowserRouter`.
+
+### Kubernetes fleet, resource browser and cluster terminal
+
+Open **Resource Browser** in the left navigation bar (`/clusters/workspaces/fleet`) or use **Browse** / **Terminal** directly from any active cluster row in **Clusters (EKS)** or inside Cluster Details.
+
+- **AWS IAM Connector Mode (Default):** Works out-of-the-box with your connected AWS accounts (`Integrations`) using STS-signed EKS authentication and CA-verified HTTPS/WSS transport.
+  - **Fleet & Cluster Overview**: Live CPU/Memory capacity, allocatable/requests/limits/usage breakdown, node error status, schedulable vs. unschedulable node donut charts, cluster counts by region/version, and per-node resource utilization tables.
+  - **Resource Browser**: Discover built-in Kubernetes kinds and CRDs (`Nodes`, `Events`, `Namespaces`, `Workloads`, `Config & Storage`, `Networking`, `RBAC`, `Custom Resource`), filter Events by Warning/Normal, inspect Node details (`Summary`, `YAML` with `Hide Managed Fields`, `Conditions`, Pods on Node, `Cordon`/`Uncordon`), inspect Pod logs & container shell (`Terminal` tab), and apply YAML manifests via **Create Resource**.
+  - **Cluster Terminal & Persistent Bottom Dock**: Renders an isolated pod from [`backend/toolbox/pod_manifest.yaml`](backend/toolbox/pod_manifest.yaml) with 5 built-in presets (`Ubuntu/Alpine/CentOS Kubernetes utilities`, `Alpine Netshoot`, `K9s`), custom public image entry, optional `TESSERAK_TERMINAL_CUSTOM_IMAGE` env preset, **on-the-go switching** for Node/Namespace/Image/`bash|sh`/Pod RBAC/Debug Mode while starting or running, a fixed VS Code-style minimizable/closeable bottom drawer accessible from any Tesserak page, up to 15 minutes for image pulls/node scaling while starting, and automatic pod + RBAC cleanup after **5 minutes (`300s`)** of inactivity once ready (clicking Terminal again launches a fresh pod).
+- **Enterprise Enrollment Mode (Optional):** When `TESSERAK_CLUSTER_ACCESS_FILE` and `TESSERAK_TOOLBOX_ENROLLMENT_FILE` are set, access enforces signed per-operator IAM bindings, read-only metadata projection, digest-pinned toolbox images, and external runtime auditor attestation (see [the enterprise toolbox guide](backend/toolbox/README.md)).
+
+### 6. Multi-Tenant Workspaces, Per-Org DEK Encryption & Backup Portability
+- **Workspaces & `X-Org-Id` Scoping (`backend/org_context.py`, `frontend/src/auth/AuthContext.tsx`, `frontend/src/App.tsx`)**: Every signup receives a `personal` or `organization` workspace (`organizations`, `org_memberships`), and operators can create or switch workspaces from the top-bar Workspace Switcher (`X-Org-Id` header + `${userEmail}::${orgId}::${key}` SWR cache isolation in `swrCache.ts`).
+- **Per-Org Envelope Encryption (`backend/db.py`)**: Each workspace stores a dedicated Fernet Data Encryption Key (`OrganizationRecord.dek_enc`) wrapped by the platform master key (`TESSERAK_SESSION_SECRET`), protecting AWS connector and integration secrets with `enc:v2:` encryption (`enc:v1:` legacy fallback + automatic startup migration via `migrate_legacy_user_tenants()`).
+- **Workspace Export/Import (`backend/org_portability.py`, `Settings -> Workspace & Backup`)**: Export (`POST /api/orgs/{org_id}/export`) and import (`POST /api/orgs/import`) `tesserak.org.bundle/v1` JSON bundles with optional passphrase-encrypted secrets (`PBKDF2-HMAC-SHA256`, `600,000` iterations) or redacted credentials, plus CLI import:
+
+```bash
+python -m org_portability import <bundle.json> [--passphrase ...] [--owner ...] [--name ...] [--slug ...]
+```
+
+### 7. Team Invites, 4 Base Roles, Custom Policies & Dynamic Terminal Pod RBAC
+- **4 Base Roles + Custom (`backend/rbac_policy.py`)**: Organization memberships assign `owner`, `admin`, `operator`, `viewer`, or `custom` (zero-preset policy-only access), combined with reusable user groups (`org_groups`, `org_group_members`) and fine-grained allow/deny policies (`org_access_policies`, `org_policy_bindings`).
+- **Explicit-Deny Policy Engine**: `resolve_effective_permissions` evaluates `explicit deny > allow > default deny` across platform scopes (`connectors:*`, `clusters:*`, `resources:*`, `guardrails:*`, `approvals:*`, `pipelines:*`, `integrations:*`, `org:*`, `members:*`, `groups:*`, `policies:*`) and Kubernetes rules (`clusters`, `namespaces`, `k8sResources`, `VALID_K8S_ACTIONS` = `view`/`logs`/`exec`/`create`/`edit`/`delete`/`admin`), computing a deterministic `sha256` `policy_fingerprint` included in explorer cache keys (`_caller_scope`).
+- **Team Invites & 6-Tab Settings UI (`frontend/src/pages/Settings.tsx`)**: Manage organization access under `General & Auth0`, `Members & Invites` (outgoing invites + pending invite acceptance via `/api/orgs/invites/pending` and `/api/orgs/invites/accept`), `Groups`, `Custom Policies`, `Effective Access Preview`, and `Workspace & Backup`.
+- **Dynamic Least-Privilege Terminal Pod RBAC (`backend/toolbox_connector.py`)**: Terminal pods enforce `pods/exec` and `isClusterAdmin` checks, dynamically synthesize namespaced `Role`/`RoleBinding` or scoped `ClusterRole`/`ClusterRoleBinding` objects via `compile_k8s_rbac_rules` (`cluster-admin` only for `owner`/`admin` in `admin` mode), track generated names in `rbac_resources_json`, and delete them automatically on failure, disconnect/end, or 300s idle timeout.
+
+---
+
+## Architecture & Repository Layout
+
+```text
+tesserak/
+├── .dockerignore
+├── .env.docker.example          # Docker Compose env template (local & EC2)
+├── docker-compose.yml           # postgres, optional redis (--profile scale), backend, frontend
+├── README.md
+├── PROJECT_CONTEXT.md
+├── GEMINI.md
+├── CHANGELOG.md
+├── docs/
+│   └── FEATURES.md              # Living feature catalog across backend & frontend
+├── backend/
+│   ├── Dockerfile               # Multi-arch python:3.12-slim + git/kubectl/helm/aws + non-root user
+│   ├── main.py                  # FastAPI entry point, EKS/VPC/Catalog APIs
+│   ├── tesserak_router.py       # Overview, Resources, Guardrails, Approvals, Pipelines APIs
+│   ├── db.py                    # SQLAlchemy models & PostgreSQL DatabaseManager
+│   ├── connections.py           # AWS IAM connector storage, STS validation, catalog lookup
+│   ├── auth.py                  # Auth0 / user session identity resolution
+│   ├── org_context.py           # TenantContext, X-Org-Id resolution & /api/orgs CRUD
+│   ├── org_portability.py       # tesserak.org.bundle/v1 workspace export/import API & CLI
+│   ├── rbac_policy.py           # Base roles, invites, groups, custom policies & K8s RBAC compiler
+│   ├── state_manager.py         # Local DB cluster state persistence
+│   ├── state_management.py      # Live AWS EKS state inspection
+│   ├── resources_service.py     # AWS S3/SQS/RDS/Redis discovery & drift checks
+│   ├── pipelines_service.py     # Subprocess Git/Docker/kubectl CI/CD runner & cleanup
+│   ├── integrations_service.py  # Platform integrations service
+│   ├── migrate_json_to_pg.py    # Legacy JSON-to-PostgreSQL migration utility
+│   ├── test_fixes.py            # Backend unit & regression tests
+│   ├── test_multitenant_orgs.py # Multi-tenant orgs, DEK & portability tests
+│   ├── test_rbac_policies.py    # RBAC policy engine, route enforcement & Terminal Pod RBAC tests
+│   ├── requirements.txt
+│   └── .env.example
+└── frontend/
+    ├── Dockerfile               # Multi-stage node:20-alpine build -> nginx:1.27-alpine runtime
+    ├── nginx.conf               # Reverse proxy (/api/, /clusters SPA vs API, SSE/WS, /runtime-config.js)
+    ├── docker-entrypoint.sh     # Runtime config generator for window.__TESSERAK_CONFIG__
+    ├── package.json
+    ├── tsconfig.json
+    ├── public/
+    │   ├── index.html
+    │   └── runtime-config.js    # Default runtime config stub for local CRA dev
+    └── src/
+        ├── App.tsx              # obsidianBlueTheme, Layout shell, BrowserRouter routes
+        ├── auth/AuthContext.tsx # Auth0 + local session provider
+        ├── config/api.ts        # Runtime & build-time API / Auth0 config resolution
+        ├── pages/               # Dashboard, Clusters, ClusterDetails, CreateCluster,
+        │                        # CloudResources, Pipelines, Guardrails, Integrations,
+        │                        # Settings, Profile (+ legacy route alias pages)
+        ├── components/          # Reusable UI primitives & feature modules
+        │   ├── Auth/            # AuthPage
+        │   ├── Clusters/        # NodeDetailsDialog, NodeGroupDetailsDialog,
+        │   │                    # PodDetailsDialog, AddOnDetailsDialog
+        │   ├── Connectors/      # ConnectorForm, ConnectorList
+        │   └── CreateCluster/   # ClusterBasicDetails, ClusterEnvironment, ClusterAddons,
+        │                        # ClusterPreview, InstanceTypeSelect, NumericCountField
+        ├── types/               # cluster.ts, platform.ts, user.ts
+        └── utils/               # dateUtils.ts, imageUtils.ts, regionMapping.ts, swrCache.ts
+```
+
+---
 
 ## Prerequisites
 
-### Common Requirements (All Operating Systems)
+- **Python**: 3.10+ (e.g., 3.12 virtualenv) recommended (3.9.2+ minimum required by the Auth0 API SDK)
+- **Node.js & npm**: Node 18+ recommended
+- **PostgreSQL**: Local or remote instance (default: `postgresql://tesserak:tesserak123@localhost:5432/tesserak`)
+- **CLI Tools (for CI/CD pipelines, pod inspection & community add-ons)**: `git`, `docker`, `aws`, `kubectl`, `helm`
 
-1. **AWS Account & Credentials**
-   - Active AWS Account
-   - AWS Access Key and Secret Key with EKS permissions
-   - Configured IAM Role for EKS cluster creation
+---
 
-2. **Git**
-   - Windows: Download and install from [Git for Windows](https://gitforwindows.org/)
-   - macOS: Install via Homebrew: `brew install git`
-   - Ubuntu: `sudo apt-get update && sudo apt-get install git`
+## Docker Compose Quickstart (Local & EC2)
 
-3. **Node.js & npm**
-   - Download and install Node.js (v14 or higher) from [official website](https://nodejs.org/)
-   - npm comes bundled with Node.js
-   - Ubuntu Alternative: Use NodeSource repository:
-     ```bash
-     curl -fsSL https://deb.nodesource.com/setup_lts.x | sudo -E bash -
-     sudo apt-get install -y nodejs
-     ```
+Run the full stack (`postgres`, `backend`, `frontend`) with one command:
 
-4. **Python**
-   - Python 3.9 or higher required
-   - Windows: Download from [Python.org](https://www.python.org/downloads/windows/)
-   - macOS: Install via Homebrew: `brew install python@3.11`
-   - Ubuntu: 
-     ```bash
-     sudo apt-get update
-     sudo apt-get install python3.11 python3.11-venv python3-pip
-     ```
-
-### Windows-specific Requirements
-
-1. **Windows Terminal** (Recommended)
-   - Install from Microsoft Store or [GitHub Releases](https://github.com/microsoft/terminal/releases)
-
-2. **Visual Studio Build Tools** (If needed for Python packages)
-   - Download and install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
-   - Select "Desktop development with C++" workload
-
-### macOS-specific Requirements
-
-1. **Xcode Command Line Tools**
-   ```bash
-   xcode-select --install
-   ```
-
-2. **Homebrew**
-   ```bash
-   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-   ```
-
-### Ubuntu-specific Requirements
-
-1. **System Dependencies**
-   ```bash
-   sudo apt-get update
-   sudo apt-get install -y \
-       build-essential \
-       libssl-dev \
-       libffi-dev \
-       python3-dev
-   ```
-
-2. **Python Virtual Environment Support**
-   ```bash
-   sudo apt-get install -y python3.11-venv
-   ```
-
-## Installation & Setup
-
-### Backend Setup
-
-#### Windows
-1. Clone the repository
-   ```cmd
-   git clone <repository-url>
-   cd technoworld
-   ```
-
-2. Create and activate virtual environment
-   ```cmd
-   python -m venv .venv
-   .venv\Scripts\activate
-   ```
-
-3. Install dependencies
-   ```cmd
-   cd backend
-   pip install -r requirements.txt
-   ```
-
-#### macOS
-1. Clone the repository
-   ```bash
-   git clone <repository-url>
-   cd technoworld
-   ```
-
-2. Create and activate virtual environment
-   ```bash
-   python3 -m venv .venv
-   source .venv/bin/activate
-   ```
-
-3. Install dependencies
-   ```bash
-   cd backend
-   pip install -r requirements.txt
-   ```
-
-#### Ubuntu/Linux
-1. Clone the repository
-   ```bash
-   git clone <repository-url>
-   cd technoworld
-   ```
-
-2. Create and activate virtual environment
-   ```bash
-   python3.11 -m venv .venv
-   source .venv/bin/activate
-   ```
-
-3. Install dependencies
-   ```bash
-   cd backend
-   pip install --upgrade pip
-   pip install -r requirements.txt
-   ```
-
-### Frontend Setup
-
-The frontend setup is identical for both Windows and macOS:
-
-1. Navigate to frontend directory
-   ```bash
-   cd frontend
-   ```
-
-2. Install dependencies
-   ```bash
-   npm install
-   ```
-
-## Configuration
-
-1. **Backend Environment Variables**
-   Create a `.env` file in the `backend` directory:
-   ```env
-   EKS_CLUSTER_ROLE_ARN=arn:aws:iam::<your-account-id>:role/<your-eks-role>
-   SUBNET_IDS=subnet-xxx,subnet-yyy,subnet-zzz
-   ```
-
-2. **AWS Credentials**
-   You'll need to add your AWS credentials through the application's UI in the Connectors section.
-
-## Running the Application
-
-### Windows
-
-1. Start Backend (in one terminal)
-   ```cmd
-   cd technoworld
-   .venv\Scripts\activate
-   cd backend
-   uvicorn main:app --reload
-   ```
-
-2. Start Frontend (in another terminal)
-   ```cmd
-   cd technoworld/frontend
-   npm start
-   ```
-
-### macOS
-
-1. Start Backend (in one terminal)
-   ```bash
-   cd technoworld
-   source .venv/bin/activate
-   cd backend
-   uvicorn main:app --reload
-   ```
-
-2. Start Frontend (in another terminal)
-   ```bash
-   cd technoworld/frontend
-   npm start
-   ```
-
-### Ubuntu/Linux
-
-1. Start Backend (in one terminal)
-   ```bash
-   cd technoworld
-   source .venv/bin/activate
-   cd backend
-   uvicorn main:app --reload
-   ```
-
-2. Start Frontend (in another terminal)
-   ```bash
-   cd technoworld/frontend
-   npm start
-   ```
-
-Note for Linux users: If you encounter permission issues:
 ```bash
-# Fix npm global permissions
-mkdir ~/.npm-global
-npm config set prefix '~/.npm-global'
-export PATH=~/.npm-global/bin:$PATH
-# Add the above PATH line to your ~/.profile or ~/.bashrc
+cp .env.docker.example .env
+docker compose up -d --build
+```
 
-The application will be available at:
-- Frontend: http://localhost:3000
-- Backend API: http://localhost:8000
-- API Documentation: http://localhost:8000/docs
+- **Frontend (Nginx SPA + Reverse Proxy)**: `http://localhost:3000` (configurable via `FRONTEND_PORT`, proxies `/api/` and non-HTML `/clusters*` requests, including SSE and WebSockets, to `backend:8000`)
+- **Backend API**: `http://localhost:8000` (configurable via `BACKEND_PORT`, healthcheck `GET /api/auth/status`)
+- **Optional Redis Cache (`--profile scale`)**: Set `REDIS_URL=redis://redis:6379/0` in `.env` and start with:
 
-## Troubleshooting
+```bash
+docker compose --profile scale up -d --build
+```
 
-### Common Issues
+### Runtime Config Injection (`/runtime-config.js`)
+The frontend container injects `window.__TESSERAK_CONFIG__` into `/usr/share/nginx/html/runtime-config.js` at startup via `frontend/docker-entrypoint.sh` (served with `Cache-Control: no-store, no-cache, must-revalidate` and loaded before the React bundle in `frontend/public/index.html`). `frontend/src/config/api.ts` (`getApiBaseUrl`, `getRuntimeAuth0Config`) and `frontend/src/auth/AuthContext.tsx` read `TESSERAK_API_URL`, `TESSERAK_AUTH0_DOMAIN`, `TESSERAK_AUTH0_CLIENT_ID`, and `TESSERAK_AUTH0_AUDIENCE` dynamically at boot (falling back to `REACT_APP_*` when unset), so a single image works across localhost and EC2 without rebuilding.
 
-1. **Port Already in Use**
-   - Windows: 
-     ```cmd
-     netstat -ano | findstr 8000
-     taskkill /PID <PID> /F
-     ```
-   - macOS/Linux:
-     ```bash
-     lsof -i :8000
-     kill -9 <PID>
-     ```
+### Amazon EC2 Deployment Notes
+1. Generate a strong `TESSERAK_SESSION_SECRET` (`openssl rand -hex 32`) and `POSTGRES_PASSWORD` in `.env`.
+2. Set `FRONTEND_URL` and `CORS_ALLOWED_ORIGINS` to your EC2 public DNS/domain (e.g. `https://tesserak.example.com` or `http://<EC2_PUBLIC_IP>:3000`), and leave `TESSERAK_API_URL` empty to route API, SSE, and WebSocket traffic through Nginx on the same origin.
+3. If using Auth0, configure `TESSERAK_AUTH0_DOMAIN`, `TESSERAK_AUTH0_CLIENT_ID`, `TESSERAK_AUTH0_AUDIENCE`, `AUTH0_DOMAIN`, and `AUTH0_AUDIENCE` in `.env` and add your EC2 origin to Auth0 Allowed Callback/Logout/Web Origins.
 
-2. **Python Virtual Environment Issues**
-   - Windows: Make sure to use the correct activation script in `\.venv\Scripts\`
-   - macOS/Linux: 
-     ```bash
-     # Fix permissions
-     chmod -R 755 .venv/
-     # If using different Python versions
-     python3.11 -m venv .venv --clear
-     ```
+---
 
-3. **Linux-specific Issues**
-   - Package installation permission errors:
-     ```bash
-     sudo apt-get update
-     sudo apt-get install -y python3-pip
-     ```
-   - Node.js permission errors:
-     ```bash
-     sudo chown -R $USER:$GROUP ~/.npm
-     sudo chown -R $USER:$GROUP ~/.config
-     ```
-   - System dependencies:
-     ```bash
-     sudo apt-get install -y \
-         build-essential \
-         python3-dev \
-         libffi-dev \
-         libssl-dev
-     ```
+## Getting Started (Local Dev Without Docker)
 
-3. **Node.js Dependencies Issues**
-   ```bash
-   rm -rf node_modules package-lock.json
-   npm install
-   ```
+### 1. Environment Configuration
 
-4. **AWS Credential Issues**
-   - Verify credentials in the Connectors section
-   - Ensure IAM user has appropriate permissions
-   - Check region settings
+Copy the environment templates and fill in any optional Auth0 or catalog credentials:
 
-### Getting Help
+```bash
+cp backend/.env.example backend/.env
+cp frontend/.env.example frontend/.env
+```
 
-If you encounter any issues:
-1. Check the console logs in both frontend and backend terminals
-2. Verify all prerequisites are correctly installed
-3. Ensure all environment variables are properly set
-4. Check AWS IAM permissions
+Key backend variables (`backend/.env`):
+- `DATABASE_URL`: PostgreSQL connection string (defaults to `postgresql://tesserak:tesserak123@localhost:5432/tesserak`).
+- `TESSERAK_ENCRYPTION_KEY`: Optional custom Fernet key for encrypting stored AWS/integration secrets.
+- `TESSERAK_CATALOG_AWS_ACCESS_KEY_ID`, `TESSERAK_CATALOG_AWS_SECRET_ACCESS_KEY`, `TESSERAK_CATALOG_AWS_REGION`: Optional read-only IAM credentials used for global AWS catalog endpoints (`eks-versions`, `addon-versions`, `eks-ami`, `eks-instance-types`).
+- `AUTH0_DOMAIN`, `AUTH0_AUDIENCE`: Optional Auth0 API verification settings.
+- `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, `SMTP_USE_TLS`: Optional SMTP settings for sending 6-digit email signup OTP codes (when `SMTP_HOST` is unset locally, the UI displays a preview OTP code for development).
+- `CORS_ALLOWED_ORIGINS`, `FRONTEND_URL`, `CORS_ALLOW_ORIGIN_REGEX`: Optional CORS settings when accessing Tesserak from forwarded VS Code DevTunnels, custom frontend domains, or reverse proxies.
 
-## AWS IAM Requirements
+Key frontend variables (`frontend/.env`):
+- `REACT_APP_API_URL`: Optional explicit backend base URL (defaults to `http://localhost:8000` on localhost and same-origin proxied paths `/api/...` when served over a remote tunnel/domain via `"proxy"` in `frontend/package.json`).
+- `REACT_APP_AUTH0_DOMAIN`, `REACT_APP_AUTH0_CLIENT_ID`, `REACT_APP_AUTH0_AUDIENCE`: Optional Auth0 SPA settings.
 
-The AWS credentials used should have permissions for:
-- EKS cluster creation and management
-- VPC and subnet access
-- EC2 operations for node groups
-- IAM role and policy management
+### 2. Start the Backend (`http://localhost:8000`)
 
-## API Endpoints
+```bash
+cd backend
+pip install -r requirements.txt
+python3 -m uvicorn main:app --reload --host 0.0.0.0 --port 8000
+```
 
-Major endpoints available:
-- `GET /clusters`: List all EKS clusters
-- `POST /clusters`: Create a new cluster
-- `DELETE /clusters/{cluster_name}`: Delete a cluster
-- `GET /api/aws/regions/{account_id}`: List AWS regions
-- `GET /api/aws/vpcs/{account_id}/{region}`: List VPCs in a region
-- `GET /api/aws/zones/{account_id}/{region}`: List availability zones
-- `POST /api/connections`: Manage AWS connections
+Interactive OpenAPI documentation is available at `http://localhost:8000/docs`.
 
-## Security Best Practices
+### 3. Start the Frontend (`http://localhost:3000`)
 
-1. **AWS Credentials**
-   - Never commit AWS credentials to version control
-   - Use IAM roles with least privilege principle
-   - Regularly rotate access keys
-   - Use separate IAM users for different environments
+Use `--legacy-peer-deps` because `@mui/lab` peer ranges predate React 19:
 
-2. **Environment Variables**
-   - Keep sensitive data in `.env` files
-   - Never commit `.env` files
-   - Use different environment files for development/production
+```bash
+cd frontend
+npm install --legacy-peer-deps
+BROWSER=none npm start
+```
 
-3. **General Security**
-   - Keep all dependencies updated
-   - Follow AWS security best practices
-   - Implement proper authentication
-   - Use HTTPS in production
+Open `http://localhost:3000` in your browser.
 
-## Development Notes
+---
 
-- The backend uses FastAPI for efficient API development
-- Frontend is built with React and TypeScript for type safety
-- AWS SDK (boto3) is used for AWS operations
-- State management tracks local and AWS cluster states
-- Multi-region support with dynamic resource discovery
+## Verification & Testing
 
-## License
+### Backend Unit & Regression Tests
 
-[Add your license information here]
+```bash
+python3 -m unittest discover -s backend -p "test_*.py" -v
+```
+
+### Frontend TypeScript Check & Jest Suite
+
+```bash
+cd frontend
+npx tsc --noEmit
+CI=true npm test -- --watchAll=false
+```
+
+---
+
+## API Overview
+
+| Method & Path | Purpose |
+| :--- | :--- |
+| `GET /` / `GET /api/auth/status` | Service health & Auth0 status |
+| `GET /api/orgs` / `POST /api/orgs` / `PATCH /api/orgs/{org_id}` / `DELETE /api/orgs/{org_id}` | Multi-tenant workspace list, create, update, and atomic deletion |
+| `POST /api/orgs/{org_id}/export` / `POST /api/orgs/import` | Export/import `tesserak.org.bundle/v1` workspace backups (passphrase-encrypted or redacted) |
+| `GET/PATCH/DELETE /api/orgs/{org_id}/members*` | List members, update base roles, and remove organization members |
+| `GET/POST/DELETE /api/orgs/{org_id}/invites*` / `GET /api/orgs/invites/pending` / `POST /api/orgs/invites/accept` | Manage organization team invites and accept pending invitations |
+| `GET/POST/PATCH/DELETE /api/orgs/{org_id}/groups*` | Manage RBAC groups and group member assignments |
+| `GET/POST/PATCH/DELETE /api/orgs/{org_id}/policies*` & `.../policy-bindings*` | Manage custom allow/deny RBAC policies and user/group bindings |
+| `GET /api/orgs/{org_id}/access/me` / `GET /api/orgs/{org_id}/access/preview` | Inspect caller effective permissions or preview effective permissions for any member |
+| `GET /api/overview` | Platform overview counters and recent activity |
+| `GET /api/aws/eks-versions` | Supported EKS Kubernetes versions (hybrid cached) |
+| `GET /api/aws/addon-versions/{eks_version}` | Default add-on versions for a Kubernetes release |
+| `GET /api/aws/eks-ami/{account_id}/{region}` | Recommended EKS AMI ID via SSM Parameter Store |
+| `GET /api/aws/eks-instance-types/{account_id}/{region}` | Cached/live EC2 instance catalog compatible with AMI type |
+| `GET /api/aws/regions/{account_id}` | Regions for the selected AWS connector |
+| `GET /api/aws/vpcs/{account_id}/{region}` | VPCs in account/region |
+| `GET /api/aws/zones/{account_id}/{region}` | Availability Zones in account/region |
+| `GET /api/aws/subnets/{account_id}/{region}/{vpc_id}` | Subnets for a VPC |
+| `POST /api/vpc` | Create VPC + subnets + Internet Gateway |
+| `POST /api/connections` / `GET /api/connections` / `POST /api/connections/test` / `DELETE /api/connections/{connection_id}` | Manage and test AWS IAM connectors |
+| `GET /clusters` / `POST /clusters` / `GET /clusters/{cluster_name}` / `POST /clusters/{cluster_name}/sync` / `DELETE /clusters/{cluster_name}` | EKS cluster CRUD, reconciliation, and 7-day soft-delete audit list |
+| `POST /clusters/{cluster_name}/nodegroups` / `PATCH /clusters/{cluster_name}/nodegroups/{nodegroup_name}` / `DELETE /clusters/{cluster_name}/nodegroups/{nodegroup_name}` | Managed node group creation, scaling, and deletion |
+| `POST /clusters/{cluster_name}/pods/{namespace}/{pod_name}/restart` / `DELETE /clusters/{cluster_name}/pods/{namespace}/{pod_name}` / `GET /clusters/{cluster_name}/pods/{namespace}/{pod_name}/events` | Restart, delete, or stream live Kubernetes events for a pod in an EKS cluster |
+| `POST /clusters/{cluster_name}/community-addons` / `GET /clusters/{cluster_name}/community-addons/{addon_id}/details` / `DELETE /clusters/{cluster_name}/community-addons/{addon_id}` | Install, inspect logs/events/values/ingress endpoints, or uninstall Helm community add-ons |
+| `GET /api/resources` / `POST /api/resources` / `DELETE /api/resources/{id}` / `POST /api/resources/{id}/drift-check` | Live AWS resource discovery, provisioning, and drift remediation |
+| `GET /api/guardrails*` / `POST /api/approvals/{id}/decision` | Policy guardrails & approval queue |
+| `GET /api/pipelines` / `POST /api/pipelines` / `POST /api/pipelines/{id}/trigger` / `DELETE /api/pipelines/{id}` | GitOps pipeline CRUD, execution, and cluster cleanup |
+| `GET /api/integrations` / `POST /api/integrations` / `POST /api/integrations/{id}/test` / `DELETE /api/integrations/{id}` | Third-party integrations |

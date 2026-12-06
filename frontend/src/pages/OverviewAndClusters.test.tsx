@@ -1,6 +1,10 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from '../App';
+import { apiUrl } from '../config/api';
+import { clearSwrCache } from '../utils/swrCache';
+
+jest.setTimeout(30000);
 
 jest.mock('@auth0/auth0-react', () => ({
   Auth0Provider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
@@ -15,22 +19,51 @@ jest.mock('@auth0/auth0-react', () => ({
   }),
 }));
 
+const mockRouteListeners = new Set<() => void>();
+let mockPathname = '/overview';
+let mockSearch = '';
 const mockNavigate = jest.fn();
-let mockPathname = '/';
 
 jest.mock(
   'react-router-dom',
   () => ({
-    HashRouter: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+    BrowserRouter: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
     Routes: ({ children }: { children: any }) => {
       const mockReact = require('react');
+      const [, forceUpdate] = mockReact.useState(0);
+      mockReact.useLayoutEffect(() => {
+        const listener = () => forceUpdate((n: number) => n + 1);
+        mockRouteListeners.add(listener);
+        return () => {
+          mockRouteListeners.delete(listener);
+        };
+      }, []);
       const childArray = mockReact.Children.toArray(children) as any[];
-      const match = childArray.find((c) => c?.props?.path === mockPathname);
+      const exactMatch = childArray.find((c) => c?.props?.path === mockPathname);
+      const wildcardMatch = childArray.find((c) => c?.props?.path === '*');
+      const match = exactMatch || wildcardMatch;
       return mockReact.createElement(mockReact.Fragment, null, match ? match.props.element : null);
     },
     Route: () => null,
-    useNavigate: () => mockNavigate,
-    useLocation: () => ({ pathname: mockPathname, search: '' }),
+    useNavigate: () => (to: string) => {
+      mockNavigate(to);
+      const [nextPath, nextQuery = ''] = String(to).split('?');
+      mockPathname = nextPath || '/';
+      mockSearch = nextQuery ? `?${nextQuery}` : '';
+      mockRouteListeners.forEach((fn) => fn());
+    },
+    useLocation: () => {
+      const mockReact = require('react');
+      const [, forceUpdate] = mockReact.useState(0);
+      mockReact.useLayoutEffect(() => {
+        const listener = () => forceUpdate((n: number) => n + 1);
+        mockRouteListeners.add(listener);
+        return () => {
+          mockRouteListeners.delete(listener);
+        };
+      }, []);
+      return { pathname: mockPathname, search: mockSearch };
+    },
   }),
   { virtual: true }
 );
@@ -103,7 +136,18 @@ const sampleClusters = [
     version: '1.30',
     endpoint: 'https://eks.us-east-1.amazonaws.com',
     stateStatus: 'differences_found',
+    stateDifferences: ['version_mismatch'],
     createdAt: '2026-11-20T10:00:00Z',
+  },
+  {
+    name: 'aws-console-eks',
+    status: 'ACTIVE',
+    accountId: '123456789012',
+    region: 'us-east-1',
+    version: '1.33',
+    endpoint: 'https://eks2.us-east-1.amazonaws.com',
+    stateStatus: 'missing_local',
+    createdAt: '2026-11-20T09:00:00Z',
   },
 ];
 
@@ -112,6 +156,11 @@ describe('Overview vs Clusters route separation and visibility', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    localStorage.clear();
+    clearSwrCache();
+    sessionStorage.clear();
+    mockPathname = '/overview';
+    mockSearch = '';
     localStorage.setItem('currentUser', 'ops@tesserak.dev');
     localStorage.setItem('authProvider', 'local');
 
@@ -151,10 +200,13 @@ describe('Overview vs Clusters route separation and visibility', () => {
     localStorage.clear();
   });
 
-  test('route "/" renders Platform Overview with Alerts and Recent Deployments', async () => {
+  test('route "/" redirects authenticated users to "/overview" and renders Platform Overview', async () => {
     mockPathname = '/';
     render(<App />);
 
+    await waitFor(() => {
+      expect(mockPathname).toBe('/overview');
+    });
     expect(await screen.findByRole('heading', { name: /Platform Overview/i })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: /Alerts & Attention/i })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: /Recent Deployments/i })).toBeInTheDocument();
@@ -180,19 +232,67 @@ describe('Overview vs Clusters route separation and visibility', () => {
     expect(screen.queryByRole('heading', { name: /Platform Overview/i })).not.toBeInTheDocument();
 
     expect(await screen.findByText('prod-eks-core')).toBeInTheDocument();
+    expect(screen.getByText('aws-console-eks')).toBeInTheDocument();
     expect(screen.getByText('Needs Sync')).toBeInTheDocument();
+    expect(screen.getByText('AWS Only')).toBeInTheDocument();
+    expect(screen.getByText(/Missing \/ Deleted:/i)).toHaveTextContent('Missing / Deleted: 0');
+    expect(screen.getByText(/Needs Sync:/i)).toHaveTextContent('Needs Sync: 2');
 
     const syncBtn = screen.getByRole('button', { name: /Sync prod-eks-core/i });
     fireEvent.click(syncBtn);
 
     await waitFor(() => {
       const syncCall = mockFetch.mock.calls.find(
-        ([url]) => url === 'http://localhost:8000/clusters/prod-eks-core/sync'
+        ([url]) => url === apiUrl('/clusters/prod-eks-core/sync')
       );
       expect(syncCall).toBeDefined();
-      expect(syncCall?.[1]?.method).toBe('POST');
-      const headers = new Headers(syncCall?.[1]?.headers);
-      expect(headers.get('Authorization')).toBe('Bearer mock-auth0-jwt');
     });
+    const syncCall = mockFetch.mock.calls.find(
+      ([url]) => url === apiUrl('/clusters/prod-eks-core/sync')
+    );
+    expect(syncCall?.[1]?.method).toBe('POST');
+    const headers = new Headers(syncCall?.[1]?.headers);
+    expect(headers.get('Authorization')).toBe('Bearer mock-auth0-jwt');
+  });
+
+  test('collapsed sidebar keeps clickable service icons and expanded drawer / header links navigate cleanly', async () => {
+    mockPathname = '/overview';
+    render(<App />);
+
+    expect(await screen.findByRole('heading', { name: /Platform Overview/i })).toBeInTheDocument();
+
+    // Expanded state: service name and row navigate cleanly
+    fireEvent.click(screen.getByText('Clusters (EKS)'));
+    expect(mockNavigate).toHaveBeenCalledWith('/clusters');
+
+    // Header brand logo and quick service links navigate cleanly
+    fireEvent.click(screen.getByRole('button', { name: 'Pipelines' }));
+    expect(mockNavigate).toHaveBeenCalledWith('/pipelines');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Tesserak Home' }));
+    expect(mockNavigate).toHaveBeenCalledWith('/overview');
+
+    // Collapse via 3-bar toggle: service labels hide, preference persists in localStorage
+    mockNavigate.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: /Toggle navigation drawer/i }));
+    expect(localStorage.getItem('tesserak_sidebar_open')).toBe('false');
+
+    const nav = screen.getByRole('navigation', { name: /Primary navigation/i });
+    expect(within(nav).queryByText('Clusters (EKS)')).not.toBeInTheDocument();
+    expect(within(nav).queryByText('Cloud Resources')).not.toBeInTheDocument();
+
+    fireEvent.click(within(nav).getByRole('button', { name: 'Cloud Resources' }));
+    expect(mockNavigate).toHaveBeenCalledWith('/resources');
+
+    fireEvent.click(within(nav).getByRole('button', { name: 'Guardrails' }));
+    expect(mockNavigate).toHaveBeenCalledWith('/guardrails');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Go to Overview' }));
+    expect(mockNavigate).toHaveBeenCalledWith('/overview');
+
+    // Re-expand via 3-bar toggle: service labels return
+    fireEvent.click(screen.getByRole('button', { name: /Toggle navigation drawer/i }));
+    expect(localStorage.getItem('tesserak_sidebar_open')).toBe('true');
+    expect(within(nav).getByText('Clusters (EKS)')).toBeInTheDocument();
   });
 });

@@ -1,0 +1,50 @@
+# Parameterized Kubernetes Pod manifest template for Tesserak Cluster Terminal sessions.
+# Values enclosed in {{...}} are rendered safely by toolbox_connector.py after strict validation.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: "{{POD_NAME}}"
+  namespace: "{{NAMESPACE}}"
+  labels:
+    app.kubernetes.io/managed-by: tesserak
+    toolbox.tesserak.io/managed: v1
+    toolbox.tesserak.io/session: "{{SESSION_ID}}"
+  annotations:
+    toolbox.tesserak.io/preset: "{{PRESET_ID}}"
+spec:
+  serviceAccountName: "{{SERVICE_ACCOUNT}}"
+  automountServiceAccountToken: true
+  enableServiceLinks: false
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 5
+  activeDeadlineSeconds: {{ACTIVE_DEADLINE_SECONDS}}
+  tolerations:
+    - key: node.kubernetes.io/not-ready
+      operator: Exists
+      effect: NoExecute
+      tolerationSeconds: 300
+    - key: node.kubernetes.io/unreachable
+      operator: Exists
+      effect: NoExecute
+      tolerationSeconds: 300
+  containers:
+    - name: "{{CONTAINER_NAME}}"
+      image: "{{IMAGE}}"
+      imagePullPolicy: IfNotPresent
+      command:
+        - /bin/sh
+      args:
+        - -c
+        - while true; do sleep 600; done;
+      tty: true
+      stdin: true
+      env:
+        - name: TERM
+          value: xterm-256color
+      resources:
+        requests:
+          cpu: 50m
+          memory: 64Mi
+        limits:
+          cpu: 500m
+          memory: 512Mi

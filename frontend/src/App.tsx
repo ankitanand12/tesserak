@@ -1,10 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Alert,
   AppBar,
   Avatar,
   Box,
+  Button,
   Chip,
+  CircularProgress,
   CssBaseline,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
   Divider,
   Drawer,
   IconButton,
@@ -15,17 +22,25 @@ import {
   ListItemText,
   Menu,
   MenuItem,
+  Snackbar,
+  TextField,
   Toolbar,
+  Tooltip,
   Typography,
   ThemeProvider,
   createTheme,
 } from '@mui/material';
 import {
   AccountTree as PipelineIcon,
+  Add as AddIcon,
+  Business as BusinessIcon,
   Cable as CableIcon,
+  Check as CheckIcon,
   CloudQueue as CloudQueueIcon,
   Dashboard as DashboardIcon,
+  Dns as ResourceBrowserIcon,
   GppGood as GuardrailIcon,
+  KeyboardArrowDown as ArrowDownIcon,
   Logout as LogoutIcon,
   Menu as MenuIcon,
   Person as PersonIcon,
@@ -33,18 +48,22 @@ import {
   Storage as StorageIcon,
 } from '@mui/icons-material';
 import {
-  HashRouter as Router,
+  BrowserRouter as Router,
   Routes,
   Route,
   useLocation,
   useNavigate,
 } from 'react-router-dom';
-import { TesserakAuthProvider, useTesserakAuth } from './auth/AuthContext';
+import {
+  POST_LOGIN_REDIRECT_KEY,
+  TesserakAuthProvider,
+  consumePostLoginRedirect,
+  useTesserakAuth,
+} from './auth/AuthContext';
 import { AuthPage } from './components/Auth/AuthPage';
 import { TesserakLogo } from './components/TesserakLogo';
 import Dashboard from './pages/Dashboard';
 import Clusters from './pages/Clusters';
-import ClusterDetails from './pages/ClusterDetails';
 import CreateCluster from './pages/CreateCluster';
 import Profile from './pages/Profile';
 import { CloudResources } from './pages/CloudResources';
@@ -52,8 +71,13 @@ import { Guardrails } from './pages/Guardrails';
 import { Pipelines } from './pages/Pipelines';
 import { Integrations } from './pages/Integrations';
 import { Settings } from './pages/Settings';
+import ClusterWorkspace, { LegacyClusterRoute } from './pages/ClusterWorkspace';
+import { KubernetesFleet } from './components/ClusterWorkspace/Capacity';
+import { TerminalDockProvider } from './components/ClusterWorkspace/TerminalDockContext';
+import GlobalTerminalDrawer from './components/ClusterWorkspace/GlobalTerminalDrawer';
 
 const drawerWidth = 248;
+const miniDrawerWidth = 68;
 
 const obsidianBlueTheme = createTheme({
   palette: {
@@ -132,8 +156,13 @@ const obsidianBlueTheme = createTheme({
 });
 
 const ROUTE_TITLES: Record<string, string> = {
-  '/': 'Overview | Tesserak',
+  '/login': 'Sign In | Tesserak',
+  '/register': 'Create Account | Tesserak',
+  '/signup': 'Create Account | Tesserak',
+  '/overview': 'Overview | Tesserak',
+  '/dashboard': 'Overview | Tesserak',
   '/clusters': 'Clusters (EKS) | Tesserak',
+  '/clusters/workspaces/fleet': 'Kubernetes Fleet | Tesserak',
   '/create-cluster': 'Launch EKS Cluster | Tesserak',
   '/resources': 'Cloud Resources | Tesserak',
   '/infrastructure': 'Cloud Resources | Tesserak',
@@ -147,8 +176,9 @@ const ROUTE_TITLES: Record<string, string> = {
 };
 
 const navItems = [
-  { label: 'Overview', path: '/', icon: <DashboardIcon /> },
+  { label: 'Overview', path: '/overview', icon: <DashboardIcon /> },
   { label: 'Clusters (EKS)', path: '/clusters', icon: <StorageIcon /> },
+  { label: 'Resource Browser', path: '/clusters/workspaces/fleet', icon: <ResourceBrowserIcon /> },
   { label: 'Cloud Resources', path: '/resources', icon: <CloudQueueIcon /> },
   { label: 'CI/CD Pipelines', path: '/pipelines', icon: <PipelineIcon /> },
   { label: 'Guardrails', path: '/guardrails', icon: <GuardrailIcon /> },
@@ -163,6 +193,8 @@ interface LayoutProps {
   authProviderLabel: string;
 }
 
+const SIDEBAR_OPEN_KEY = 'tesserak_sidebar_open';
+
 const Layout: React.FC<LayoutProps> = ({
   children,
   onLogout,
@@ -170,30 +202,71 @@ const Layout: React.FC<LayoutProps> = ({
   authProviderLabel,
 }) => {
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [desktopOpen, setDesktopOpen] = useState(true);
+  const [desktopOpen, setDesktopOpen] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(SIDEBAR_OPEN_KEY);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
   const [anchorEl, setAnchorEl] = useState<null | HTMLElement>(null);
+  const [workspaceAnchorEl, setWorkspaceAnchorEl] = useState<null | HTMLElement>(null);
+  const [createOrgOpen, setCreateOrgOpen] = useState(false);
+  const [newOrgName, setNewOrgName] = useState('');
+  const [newOrgSlug, setNewOrgSlug] = useState('');
+  const [creatingOrg, setCreatingOrg] = useState(false);
+  const [createOrgError, setCreateOrgError] = useState<string | null>(null);
   const navigate = useNavigate();
   const location = useLocation();
 
   useEffect(() => {
-    const title = location.pathname.startsWith('/clusters/')
-      ? 'Cluster Details | Tesserak'
-      : ROUTE_TITLES[location.pathname] || 'Tesserak | EKS & Cloud IDP';
+    const workspace = location.pathname.match(/^\/clusters\/[^/]+\/[^/]+\/[^/]+\/(overview|browse|terminal)$/);
+    const workspaceTitles: Record<string, string> = { overview: 'Cluster Health', browse: 'Resource Browser', terminal: 'Cluster Terminal' };
+    const title = ROUTE_TITLES[location.pathname] || (workspace ? `${workspaceTitles[workspace[1]]} | Tesserak`
+      : location.pathname.startsWith('/clusters/') ? 'Cluster Details | Tesserak' : 'Tesserak | EKS & Cloud IDP');
     document.title = title;
   }, [location.pathname]);
 
+  const { sessionUser, orgs, activeOrg, activeOrgId, switchOrg, createOrg } = useTesserakAuth();
+  const workspaceLabel = activeOrg?.name || sessionUser?.organization || 'Personal Workspace';
+
+  const handleCreateOrgSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newOrgName.trim()) {
+      setCreateOrgError('Organization name is required.');
+      return;
+    }
+    setCreatingOrg(true);
+    setCreateOrgError(null);
+    try {
+      await createOrg({
+        name: newOrgName.trim(),
+        slug: newOrgSlug.trim() || undefined,
+        accountType: 'organization',
+      });
+      setCreateOrgOpen(false);
+      setNewOrgName('');
+      setNewOrgSlug('');
+    } catch (err) {
+      setCreateOrgError(err instanceof Error ? err.message : 'Failed to create organization');
+    } finally {
+      setCreatingOrg(false);
+    }
+  };
   const users = JSON.parse(localStorage.getItem('users') || '{}');
   const userProfile = users[currentUser] || { firstName: currentUser.split('@')[0], lastName: '' };
+  const avatarSrc = sessionUser?.avatarUrl || userProfile.avatarUrl || undefined;
   const initials =
-    ((userProfile.firstName?.[0] || currentUser[0] || 'T') +
-      (userProfile.lastName?.[0] || '')).toUpperCase();
+    ((sessionUser?.firstName?.[0] || userProfile.firstName?.[0] || currentUser[0] || 'T') +
+      (sessionUser?.lastName?.[0] || userProfile.lastName?.[0] || '')).toUpperCase();
 
   const handleNav = (path: string) => {
     navigate(path);
     setMobileOpen(false);
   };
 
-  const drawerContent = (
+  const renderDrawerContent = (collapsed: boolean, temporaryOverlay: boolean = false) => (
     <Box
       sx={{
         height: '100%',
@@ -204,72 +277,171 @@ const Layout: React.FC<LayoutProps> = ({
         borderRight: '1px solid rgba(59, 130, 246, 0.25)',
       }}
     >
-      <Toolbar sx={{ px: 2.5, gap: 1.25 }}>
-        <TesserakLogo size={28} variant="light" />
-        <Box>
-          <Typography variant="subtitle1" sx={{ fontWeight: 800, color: '#ffffff', lineHeight: 1.1 }}>
-            Tesserak
-          </Typography>
-          <Typography variant="caption" sx={{ color: '#60a5fa', fontWeight: 700, fontSize: '0.68rem' }}>
-            EKS &amp; CLOUD IDP
-          </Typography>
+      <Toolbar
+        sx={{
+          px: collapsed ? 1 : temporaryOverlay ? 2.5 : { xs: 1, md: 2.5 },
+          justifyContent: collapsed ? 'center' : temporaryOverlay ? 'flex-start' : { xs: 'center', md: 'flex-start' },
+          minHeight: 64,
+        }}
+      >
+        <Box
+          component="button"
+          type="button"
+          onClick={() => handleNav('/overview')}
+          aria-label="Go to Overview"
+          sx={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 1.25,
+            background: 'none',
+            border: 'none',
+            p: 0.5,
+            borderRadius: 1.5,
+            cursor: 'pointer',
+            color: 'inherit',
+            textAlign: 'left',
+          }}
+        >
+          <TesserakLogo size={28} variant="light" />
+          {!collapsed && (
+            <Box sx={{ display: temporaryOverlay ? 'block' : { xs: 'none', md: 'block' } }}>
+              <Typography variant="subtitle1" sx={{ fontWeight: 800, color: '#ffffff', lineHeight: 1.1 }}>
+                Tesserak
+              </Typography>
+              <Typography variant="caption" sx={{ color: '#60a5fa', fontWeight: 700, fontSize: '0.68rem' }}>
+                EKS &amp; CLOUD IDP
+              </Typography>
+            </Box>
+          )}
         </Box>
       </Toolbar>
       <Divider sx={{ borderColor: 'rgba(255,255,255,0.08)' }} />
-      <List sx={{ px: 1.5, py: 2, flexGrow: 1 }}>
+      <List
+        component="nav"
+        aria-label="Primary navigation"
+        sx={{
+          px: collapsed ? 1 : temporaryOverlay ? 1.5 : { xs: 1, md: 1.5 },
+          py: 2,
+          flexGrow: 1,
+        }}
+      >
         {navItems.map((item) => {
+          const isWorkspacePath =
+            location.pathname === '/clusters/workspaces/fleet' ||
+            /^\/clusters\/[^/]+\/[^/]+\/[^/]+\/(overview|browse|terminal)$/.test(location.pathname);
           const isActive =
             location.pathname === item.path ||
+            (item.path === '/overview' &&
+              (location.pathname === '/' || location.pathname === '/dashboard')) ||
+            (item.path === '/clusters/workspaces/fleet' && isWorkspacePath) ||
             (item.path === '/clusters' &&
+              !isWorkspacePath &&
               (location.pathname === '/create-cluster' || location.pathname.startsWith('/clusters/'))) ||
             (item.path === '/resources' && location.pathname === '/infrastructure') ||
             (item.path === '/guardrails' && location.pathname === '/security') ||
             (item.path === '/integrations' && location.pathname === '/connectors');
 
-          return (
-            <ListItem key={item.path} disablePadding sx={{ mb: 0.6 }}>
-              <ListItemButton
-                onClick={() => handleNav(item.path)}
-                sx={{
-                  borderRadius: 2.2,
-                  py: 1,
-                  bgcolor: isActive ? 'rgba(37, 99, 235, 0.22)' : 'transparent',
-                  border: isActive ? '1px solid rgba(96, 165, 250, 0.45)' : '1px solid transparent',
-                  color: isActive ? '#ffffff' : '#cbd5e1',
+          const navButton = (
+            <ListItemButton
+              onClick={() => handleNav(item.path)}
+              aria-label={item.label}
+              selected={isActive}
+              sx={{
+                borderRadius: 2.2,
+                py: 1,
+                minHeight: 44,
+                px: collapsed ? 1 : temporaryOverlay ? 1.5 : { xs: 1, md: 1.5 },
+                justifyContent: collapsed ? 'center' : temporaryOverlay ? 'flex-start' : { xs: 'center', md: 'flex-start' },
+                bgcolor: isActive ? 'rgba(37, 99, 235, 0.22)' : 'transparent',
+                border: isActive ? '1px solid rgba(96, 165, 250, 0.45)' : '1px solid transparent',
+                color: isActive ? '#ffffff' : '#cbd5e1',
+                cursor: 'pointer',
+                '&.Mui-selected': {
+                  bgcolor: 'rgba(37, 99, 235, 0.22)',
                   '&:hover': {
-                    bgcolor: isActive ? 'rgba(37, 99, 235, 0.28)' : 'rgba(255, 255, 255, 0.06)',
-                    color: '#ffffff',
+                    bgcolor: 'rgba(37, 99, 235, 0.28)',
                   },
+                },
+                '&:hover': {
+                  bgcolor: isActive ? 'rgba(37, 99, 235, 0.28)' : 'rgba(255, 255, 255, 0.06)',
+                  color: '#ffffff',
+                },
+              }}
+            >
+              <ListItemIcon
+                sx={{
+                  color: isActive ? '#60a5fa' : '#94a3b8',
+                  minWidth: collapsed ? 0 : temporaryOverlay ? 38 : { xs: 0, md: 38 },
+                  justifyContent: 'center',
                 }}
               >
-                <ListItemIcon sx={{ color: isActive ? '#60a5fa' : '#94a3b8', minWidth: 38 }}>
-                  {item.icon}
-                </ListItemIcon>
+                {item.icon}
+              </ListItemIcon>
+              {!collapsed && (
                 <ListItemText
                   primary={item.label}
+                  sx={{ display: temporaryOverlay ? 'block' : { xs: 'none', md: 'block' }, m: 0 }}
                   primaryTypographyProps={{
                     fontSize: '0.88rem',
                     fontWeight: isActive ? 700 : 500,
+                    noWrap: true,
                   }}
                 />
-              </ListItemButton>
+              )}
+            </ListItemButton>
+          );
+
+          return (
+            <ListItem key={item.path} disablePadding sx={{ mb: 0.6 }}>
+              <Tooltip title={item.label} placement="right" arrow enterDelay={collapsed ? 150 : 600}>
+                {navButton}
+              </Tooltip>
             </ListItem>
           );
         })}
       </List>
-      <Box sx={{ p: 2, borderTop: '1px solid rgba(255,255,255,0.08)' }}>
-        <Chip
-          label={authProviderLabel}
-          size="small"
-          sx={{
-            width: '100%',
-            bgcolor: '#18181b',
-            color: '#93c5fd',
-            border: '1px solid rgba(59, 130, 246, 0.35)',
-            fontWeight: 700,
-            fontSize: '0.72rem',
-          }}
-        />
+      <Box
+        sx={{
+          p: collapsed ? 1.25 : temporaryOverlay ? 2 : { xs: 1.25, md: 2 },
+          borderTop: '1px solid rgba(255,255,255,0.08)',
+          display: 'flex',
+          justifyContent: 'center',
+        }}
+      >
+        {!collapsed ? (
+          <Chip
+            label={authProviderLabel}
+            size="small"
+            sx={{
+              display: temporaryOverlay ? 'inline-flex' : { xs: 'none', md: 'inline-flex' },
+              width: '100%',
+              bgcolor: '#18181b',
+              color: '#93c5fd',
+              border: '1px solid rgba(59, 130, 246, 0.35)',
+              fontWeight: 700,
+              fontSize: '0.72rem',
+            }}
+          />
+        ) : (
+          <Tooltip title={authProviderLabel} placement="right" arrow>
+            <Box
+              aria-label={authProviderLabel}
+              sx={{
+                width: 34,
+                height: 34,
+                borderRadius: 1.5,
+                bgcolor: '#18181b',
+                border: '1px solid rgba(59, 130, 246, 0.35)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: '#93c5fd',
+              }}
+            >
+              <GuardrailIcon sx={{ fontSize: 18 }} />
+            </Box>
+          </Tooltip>
+        )}
       </Box>
     </Box>
   );
@@ -293,34 +465,239 @@ const Layout: React.FC<LayoutProps> = ({
             <IconButton
               color="inherit"
               edge="start"
+              aria-label="Toggle navigation drawer"
               onClick={() => {
                 if (window.innerWidth < 900) {
                   setMobileOpen(!mobileOpen);
                 } else {
-                  setDesktopOpen(!desktopOpen);
+                  setDesktopOpen((prev) => {
+                    const next = !prev;
+                    try {
+                      localStorage.setItem(SIDEBAR_OPEN_KEY, String(next));
+                    } catch {
+                      // Ignore localStorage access errors
+                    }
+                    return next;
+                  });
                 }
               }}
             >
               <MenuIcon />
             </IconButton>
-            <TesserakLogo size={30} variant="light" />
+            <IconButton
+              onClick={() => handleNav('/overview')}
+              aria-label="Tesserak Home"
+              sx={{ p: 0.25, borderRadius: 1.5 }}
+            >
+              <TesserakLogo size={30} variant="light" />
+            </IconButton>
             <Box>
-              <Typography variant="h6" sx={{ fontWeight: 800, color: '#ffffff', lineHeight: 1.1 }}>
+              <Typography
+                variant="h6"
+                component="button"
+                type="button"
+                onClick={() => handleNav('/overview')}
+                sx={{
+                  display: 'block',
+                  background: 'none',
+                  border: 'none',
+                  p: 0,
+                  fontWeight: 800,
+                  color: '#ffffff',
+                  lineHeight: 1.1,
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                }}
+              >
                 Tesserak
               </Typography>
-              <Typography variant="caption" sx={{ color: '#93c5fd', display: { xs: 'none', sm: 'block' } }}>
-                EKS Manager · Resources · Guardrails · Pipelines
-              </Typography>
+              <Box sx={{ display: { xs: 'none', sm: 'flex' }, alignItems: 'center', gap: 0.75 }}>
+                {[
+                  { label: 'EKS Manager', path: '/clusters' },
+                  { label: 'Resources', path: '/resources' },
+                  { label: 'Guardrails', path: '/guardrails' },
+                  { label: 'Pipelines', path: '/pipelines' },
+                ].map((link, idx) => (
+                  <React.Fragment key={link.path}>
+                    {idx > 0 && (
+                      <Typography variant="caption" sx={{ color: '#64748b' }}>
+                        ·
+                      </Typography>
+                    )}
+                    <Box
+                      component="button"
+                      type="button"
+                      onClick={() => handleNav(link.path)}
+                      sx={{
+                        background: 'none',
+                        border: 'none',
+                        p: 0,
+                        font: 'inherit',
+                        fontSize: '0.75rem',
+                        color: '#93c5fd',
+                        cursor: 'pointer',
+                        '&:hover': { textDecoration: 'underline', color: '#ffffff' },
+                      }}
+                    >
+                      {link.label}
+                    </Box>
+                  </React.Fragment>
+                ))}
+              </Box>
             </Box>
           </Box>
 
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
+            <Button
+              size="small"
+              variant="outlined"
+              data-testid="workspace-switcher"
+              aria-label="Switch workspace"
+              onClick={(e) => setWorkspaceAnchorEl(e.currentTarget)}
+              startIcon={
+                activeOrg?.isPersonal ? (
+                  <PersonIcon sx={{ fontSize: 16, color: '#60a5fa' }} />
+                ) : (
+                  <BusinessIcon sx={{ fontSize: 16, color: '#60a5fa' }} />
+                )
+              }
+              endIcon={<ArrowDownIcon sx={{ fontSize: 16, color: '#93c5fd' }} />}
+              sx={{
+                color: '#ffffff',
+                borderColor: 'rgba(59, 130, 246, 0.45)',
+                bgcolor: 'rgba(37, 99, 235, 0.14)',
+                borderRadius: 2,
+                px: 1.25,
+                py: 0.45,
+                maxWidth: { xs: 170, sm: 260 },
+                '&:hover': {
+                  borderColor: '#60a5fa',
+                  bgcolor: 'rgba(37, 99, 235, 0.24)',
+                },
+              }}
+            >
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, minWidth: 0 }}>
+                <Typography
+                  variant="caption"
+                  noWrap
+                  sx={{ fontWeight: 700, color: '#ffffff', fontSize: '0.78rem' }}
+                >
+                  {workspaceLabel}
+                </Typography>
+                {activeOrg?.baseRole && (
+                  <Chip
+                    size="small"
+                    label={activeOrg.baseRole}
+                    sx={{
+                      height: 18,
+                      fontSize: '0.65rem',
+                      fontWeight: 700,
+                      textTransform: 'capitalize',
+                      bgcolor: 'rgba(96, 165, 250, 0.22)',
+                      color: '#bfdbfe',
+                      display: { xs: 'none', md: 'inline-flex' },
+                      '& .MuiChip-label': { px: 0.75 },
+                    }}
+                  />
+                )}
+              </Box>
+            </Button>
+            <Menu
+              anchorEl={workspaceAnchorEl}
+              open={Boolean(workspaceAnchorEl)}
+              onClose={() => setWorkspaceAnchorEl(null)}
+              PaperProps={{
+                sx: {
+                  minWidth: 270,
+                  borderRadius: 2.5,
+                  border: '1px solid rgba(15, 23, 42, 0.12)',
+                },
+              }}
+            >
+              <Box sx={{ px: 2, py: 1 }}>
+                <Typography
+                  variant="overline"
+                  sx={{ fontWeight: 800, color: '#64748b', letterSpacing: '0.08em' }}
+                >
+                  Workspaces
+                </Typography>
+              </Box>
+              {orgs.length === 0 ? (
+                <MenuItem disabled>
+                  <ListItemIcon>
+                    <PersonIcon fontSize="small" />
+                  </ListItemIcon>
+                  <ListItemText primary={workspaceLabel} secondary="Default workspace" />
+                </MenuItem>
+              ) : (
+                orgs.map((org) => {
+                  const selected = org.id === (activeOrg?.id || activeOrgId);
+                  return (
+                    <MenuItem
+                      key={org.id}
+                      selected={selected}
+                      onClick={() => {
+                        setWorkspaceAnchorEl(null);
+                        switchOrg(org.id);
+                      }}
+                      sx={{ py: 1, gap: 1 }}
+                    >
+                      <ListItemIcon sx={{ minWidth: 30 }}>
+                        {org.isPersonal ? (
+                          <PersonIcon fontSize="small" color={selected ? 'primary' : 'inherit'} />
+                        ) : (
+                          <BusinessIcon fontSize="small" color={selected ? 'primary' : 'inherit'} />
+                        )}
+                      </ListItemIcon>
+                      <ListItemText
+                        primary={org.name}
+                        secondary={org.isPersonal ? 'Personal' : org.slug}
+                        primaryTypographyProps={{ fontWeight: selected ? 700 : 600, fontSize: '0.88rem' }}
+                        secondaryTypographyProps={{ fontSize: '0.72rem' }}
+                      />
+                      <Chip
+                        size="small"
+                        label={org.baseRole}
+                        sx={{
+                          height: 20,
+                          fontSize: '0.68rem',
+                          fontWeight: 700,
+                          textTransform: 'capitalize',
+                          bgcolor: selected ? '#dbeafe' : '#f1f5f9',
+                          color: selected ? '#1d4ed8' : '#475569',
+                        }}
+                      />
+                      {selected && <CheckIcon fontSize="small" color="primary" />}
+                    </MenuItem>
+                  );
+                })
+              )}
+              <Divider sx={{ my: 0.5 }} />
+              <MenuItem
+                onClick={() => {
+                  setWorkspaceAnchorEl(null);
+                  setCreateOrgError(null);
+                  setCreateOrgOpen(true);
+                }}
+                sx={{ color: '#2563eb', fontWeight: 700 }}
+              >
+                <ListItemIcon>
+                  <AddIcon fontSize="small" sx={{ color: '#2563eb' }} />
+                </ListItemIcon>
+                + Create Organization
+              </MenuItem>
+            </Menu>
             <Typography variant="caption" sx={{ color: '#cbd5e1', display: { xs: 'none', sm: 'block' } }}>
               {currentUser}
             </Typography>
-            <IconButton onClick={(e) => setAnchorEl(e.currentTarget)} sx={{ p: 0.4 }}>
+            <IconButton
+              aria-label="Open user menu"
+              onClick={(e) => setAnchorEl(e.currentTarget)}
+              sx={{ p: 0.4 }}
+            >
               <Avatar
-                src={userProfile.avatarUrl}
+                src={avatarSrc}
+                imgProps={{ referrerPolicy: 'no-referrer' }}
                 sx={{
                   width: 36,
                   height: 36,
@@ -364,6 +741,7 @@ const Layout: React.FC<LayoutProps> = ({
               <MenuItem
                 onClick={() => {
                   setAnchorEl(null);
+                  navigate('/login', { replace: true });
                   onLogout();
                 }}
               >
@@ -377,7 +755,7 @@ const Layout: React.FC<LayoutProps> = ({
         </Toolbar>
       </AppBar>
 
-      {/* Mobile Drawer */}
+      {/* Mobile Temporary Overlay Drawer */}
       <Drawer
         variant="temporary"
         open={mobileOpen}
@@ -387,51 +765,171 @@ const Layout: React.FC<LayoutProps> = ({
           '& .MuiDrawer-paper': { width: drawerWidth, boxSizing: 'border-box', bgcolor: '#09090b' },
         }}
       >
-        {drawerContent}
+        {renderDrawerContent(false, true)}
       </Drawer>
 
-      {/* Desktop Drawer */}
-      {desktopOpen && (
-        <Drawer
-          variant="permanent"
-          sx={{
-            display: { xs: 'none', md: 'block' },
-            width: drawerWidth,
-            flexShrink: 0,
-            '& .MuiDrawer-paper': {
-              width: drawerWidth,
-              boxSizing: 'border-box',
-              bgcolor: '#09090b',
-              borderRight: 'none',
-            },
-          }}
-        >
-          {drawerContent}
-        </Drawer>
-      )}
-
-      <Box
-        component="main"
-        id="main-content"
-        tabIndex={-1}
+      {/* Permanent Navigation Rail (expanded or collapsed mini-icon rail on desktop; compact icon rail on mobile) */}
+      <Drawer
+        variant="permanent"
         sx={{
-          flexGrow: 1,
-          p: { xs: 2, sm: 3.5 },
-          mt: '64px',
-          maxWidth: '100%',
-          overflowX: 'hidden',
-          outline: 'none',
+          width: { xs: miniDrawerWidth, md: desktopOpen ? drawerWidth : miniDrawerWidth },
+          flexShrink: 0,
+          transition: (theme) =>
+            theme.transitions.create('width', {
+              easing: theme.transitions.easing.sharp,
+              duration: theme.transitions.duration.shorter,
+            }),
+          '& .MuiDrawer-paper': {
+            width: { xs: miniDrawerWidth, md: desktopOpen ? drawerWidth : miniDrawerWidth },
+            boxSizing: 'border-box',
+            bgcolor: '#09090b',
+            borderRight: 'none',
+            overflowX: 'hidden',
+            transition: (theme) =>
+              theme.transitions.create('width', {
+                easing: theme.transitions.easing.sharp,
+                duration: theme.transitions.duration.shorter,
+              }),
+          },
         }}
       >
-        {children}
+        {renderDrawerContent(!desktopOpen)}
+      </Drawer>
+
+      <Box
+        sx={{
+          flexGrow: 1,
+          minWidth: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          minHeight: '100vh',
+        }}
+      >
+        <Box
+          component="main"
+          id="main-content"
+          tabIndex={-1}
+          sx={{
+            flexGrow: 1,
+            minWidth: 0,
+            p: { xs: 2, sm: 3.5 },
+            pb: { xs: 8, sm: 9 },
+            mt: '64px',
+            maxWidth: '100%',
+            overflowX: 'hidden',
+            outline: 'none',
+          }}
+        >
+          {children}
+        </Box>
+        <GlobalTerminalDrawer
+          currentPathname={location.pathname}
+          onNavigate={(target) => navigate(target)}
+          sidebarWidthPx={desktopOpen ? drawerWidth : miniDrawerWidth}
+          miniWidthPx={miniDrawerWidth}
+        />
       </Box>
+
+      <Dialog
+        open={createOrgOpen}
+        onClose={() => !creatingOrg && setCreateOrgOpen(false)}
+        maxWidth="xs"
+        fullWidth
+      >
+        <form onSubmit={handleCreateOrgSubmit}>
+          <DialogTitle sx={{ bgcolor: '#09090b', color: '#ffffff', fontWeight: 700 }}>
+            Create Organization Workspace
+          </DialogTitle>
+          <DialogContent sx={{ pt: '20px !important', display: 'flex', flexDirection: 'column', gap: 2 }}>
+            {createOrgError && <Alert severity="error">{createOrgError}</Alert>}
+            <TextField
+              label="Organization Name"
+              placeholder="e.g. Acme Platform Team"
+              value={newOrgName}
+              onChange={(e) => setNewOrgName(e.target.value)}
+              required
+              autoFocus
+              fullWidth
+            />
+            <TextField
+              label="Workspace Slug (optional)"
+              placeholder="e.g. acme-platform"
+              value={newOrgSlug}
+              onChange={(e) => setNewOrgSlug(e.target.value)}
+              helperText="Lowercase letters, numbers, and hyphens. Auto-generated if omitted."
+              fullWidth
+            />
+          </DialogContent>
+          <DialogActions sx={{ px: 3, pb: 2.5, bgcolor: '#f8fafc' }}>
+            <Button
+              onClick={() => setCreateOrgOpen(false)}
+              disabled={creatingOrg}
+              sx={{ color: '#475569' }}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              variant="contained"
+              disabled={creatingOrg || !newOrgName.trim()}
+              startIcon={creatingOrg ? <CircularProgress size={14} color="inherit" /> : undefined}
+            >
+              {creatingOrg ? 'Creating...' : 'Create Workspace'}
+            </Button>
+          </DialogActions>
+        </form>
+      </Dialog>
     </Box>
   );
 };
 
+const RouteRedirect: React.FC<{ to: string; preserveReturnTo?: boolean }> = ({
+  to,
+  preserveReturnTo = false,
+}) => {
+  const navigate = useNavigate();
+  const location = useLocation();
+
+  useEffect(() => {
+    if (
+      preserveReturnTo &&
+      location.pathname &&
+      location.pathname !== '/' &&
+      location.pathname !== '/login' &&
+      location.pathname !== '/register' &&
+      location.pathname !== '/signup'
+    ) {
+      try {
+        sessionStorage.setItem(
+          POST_LOGIN_REDIRECT_KEY,
+          `${location.pathname}${location.search || ''}`
+        );
+      } catch {
+        // Ignore sessionStorage access errors
+      }
+    }
+    navigate(to, { replace: true });
+  }, [location.pathname, location.search, navigate, preserveReturnTo, to]);
+
+  return null;
+};
+
+const PostLoginRedirect: React.FC = () => {
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    const target = consumePostLoginRedirect();
+    navigate(target, { replace: true });
+  }, [navigate]);
+
+  return null;
+};
+
 const AppShell: React.FC = () => {
-  const { isAuthenticated, isLoading, userEmail, sessionUser, loginWithLocal, logout } =
+  const location = useLocation();
+  const { isAuthenticated, isLoading, userEmail, sessionKey, sessionUser, logout } =
     useTesserakAuth();
+  const [authToast, setAuthToast] = useState<string | null>(null);
 
   if (isLoading) {
     return (
@@ -461,7 +959,18 @@ const AppShell: React.FC = () => {
     return (
       <ThemeProvider theme={obsidianBlueTheme}>
         <CssBaseline />
-        <AuthPage onLogin={loginWithLocal} />
+        <Routes>
+          <Route
+            path="/login"
+            element={<AuthPage onSuccessToast={(message) => setAuthToast(message)} />}
+          />
+          <Route
+            path="/register"
+            element={<AuthPage onSuccessToast={(message) => setAuthToast(message)} />}
+          />
+          <Route path="/signup" element={<RouteRedirect to="/register" />} />
+          <Route path="*" element={<RouteRedirect to="/login" preserveReturnTo />} />
+        </Routes>
       </ThemeProvider>
     );
   }
@@ -477,15 +986,26 @@ const AppShell: React.FC = () => {
         : 'Individual Email Account'
       : 'Local Workspace Session';
 
+  const workspaceKey = sessionKey || userEmail;
+
   return (
-    <Router>
-      <ThemeProvider theme={obsidianBlueTheme}>
-        <CssBaseline />
+    <ThemeProvider theme={obsidianBlueTheme}>
+      <CssBaseline />
+      <TerminalDockProvider key={workspaceKey} userEmail={userEmail} currentPathname={location.pathname}>
         <Layout onLogout={logout} currentUser={userEmail} authProviderLabel={providerBadge}>
-          <Routes>
-            <Route path="/" element={<Dashboard />} />
+          <Routes key={workspaceKey}>
+            <Route path="/overview" element={<Dashboard />} />
+            <Route path="/dashboard" element={<RouteRedirect to="/overview" />} />
+            <Route path="/" element={<PostLoginRedirect />} />
+            <Route path="/login" element={<PostLoginRedirect />} />
+            <Route path="/register" element={<PostLoginRedirect />} />
+            <Route path="/signup" element={<PostLoginRedirect />} />
             <Route path="/clusters" element={<Clusters />} />
-            <Route path="/clusters/:clusterName" element={<ClusterDetails />} />
+            <Route path="/clusters/workspaces/fleet" element={<KubernetesFleet key={workspaceKey} />} />
+            <Route path="/clusters/:accountId/:region/:clusterName/overview" element={<ClusterWorkspace page="overview" />} />
+            <Route path="/clusters/:accountId/:region/:clusterName/browse" element={<ClusterWorkspace page="browse" />} />
+            <Route path="/clusters/:accountId/:region/:clusterName/terminal" element={<ClusterWorkspace page="terminal" />} />
+            <Route path="/clusters/:clusterName" element={<LegacyClusterRoute key={workspaceKey} />} />
             <Route path="/create-cluster" element={<CreateCluster />} />
             <Route path="/resources" element={<CloudResources />} />
             <Route path="/infrastructure" element={<CloudResources />} />
@@ -496,18 +1016,36 @@ const AppShell: React.FC = () => {
             <Route path="/connectors" element={<Integrations />} />
             <Route path="/settings" element={<Settings />} />
             <Route path="/profile" element={<Profile email={userEmail} />} />
+            <Route path="*" element={<RouteRedirect to="/overview" />} />
           </Routes>
         </Layout>
-      </ThemeProvider>
-    </Router>
+      </TerminalDockProvider>
+      <Snackbar
+        open={Boolean(authToast)}
+        autoHideDuration={6500}
+        onClose={() => setAuthToast(null)}
+        anchorOrigin={{ vertical: 'top', horizontal: 'center' }}
+      >
+        <Alert
+          severity="success"
+          variant="filled"
+          onClose={() => setAuthToast(null)}
+          sx={{ width: '100%', fontWeight: 600 }}
+        >
+          {authToast}
+        </Alert>
+      </Snackbar>
+    </ThemeProvider>
   );
 };
 
 function App() {
   return (
-    <TesserakAuthProvider>
-      <AppShell />
-    </TesserakAuthProvider>
+    <Router>
+      <TesserakAuthProvider>
+        <AppShell />
+      </TesserakAuthProvider>
+    </Router>
   );
 }
 

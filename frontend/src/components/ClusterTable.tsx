@@ -24,6 +24,8 @@ import {
   Sync as SyncIcon,
   DeleteOutline as DeleteIcon,
   ChevronRight as ChevronRightIcon,
+  Terminal as TerminalIcon,
+  AccountTree as BrowseIcon,
 } from '@mui/icons-material';
 import { Cluster } from '../types/cluster';
 
@@ -32,6 +34,8 @@ interface ClusterTableProps {
   onDeleteCluster: (name: string) => void;
   onSyncCluster?: (name: string) => void;
   onSelectCluster?: (name: string) => void;
+  onOpenTerminal?: (cluster: Cluster) => void;
+  onOpenBrowser?: (cluster: Cluster) => void;
   syncingCluster?: string | null;
   emptyMessage?: string;
 }
@@ -67,6 +71,8 @@ const ClusterTable: React.FC<ClusterTableProps> = ({
   onDeleteCluster,
   onSyncCluster,
   onSelectCluster,
+  onOpenTerminal,
+  onOpenBrowser,
   syncingCluster,
   emptyMessage,
 }) => {
@@ -229,16 +235,28 @@ const ClusterTable: React.FC<ClusterTableProps> = ({
                       />
                     </TableCell>
                     <TableCell>
-                      <Chip
-                        size="small"
-                        label={syncMeta.label}
-                        sx={{
-                          bgcolor: syncMeta.bg,
-                          color: syncMeta.color,
-                          fontWeight: 700,
-                          fontSize: '0.73rem',
-                        }}
-                      />
+                      <Tooltip
+                        title={
+                          cluster.stateDifferences && cluster.stateDifferences.length > 0
+                            ? cluster.stateDifferences.join(', ')
+                            : syncMeta.label === 'AWS Only'
+                            ? 'Exists on AWS EKS; click Sync to track in Tesserak state'
+                            : syncMeta.label === 'Needs Sync'
+                            ? 'Local state differs from AWS EKS; click Sync to reconcile'
+                            : ''
+                        }
+                      >
+                        <Chip
+                          size="small"
+                          label={syncMeta.label}
+                          sx={{
+                            bgcolor: syncMeta.bg,
+                            color: syncMeta.color,
+                            fontWeight: 700,
+                            fontSize: '0.73rem',
+                          }}
+                        />
+                      </Tooltip>
                     </TableCell>
                     <TableCell sx={{ whiteSpace: 'nowrap' }}>
                       {new Date(cluster.createdAt).toLocaleDateString()}
@@ -254,6 +272,40 @@ const ClusterTable: React.FC<ClusterTableProps> = ({
                           sx={{ display: 'inline-flex', gap: 1, alignItems: 'center' }}
                           onClick={(e) => e.stopPropagation()}
                         >
+                          {onOpenBrowser && cluster.status === 'ACTIVE' && (
+                            <Tooltip title={`Open Resource Browser for ${cluster.name}`}>
+                              <Button
+                                variant="outlined"
+                                size="small"
+                                aria-label={`Browse ${cluster.name}`}
+                                startIcon={<BrowseIcon fontSize="small" />}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenBrowser(cluster);
+                                }}
+                                sx={{ borderColor: 'rgba(15, 23, 42, 0.22)', color: '#09090b', fontWeight: 600 }}
+                              >
+                                Browse
+                              </Button>
+                            </Tooltip>
+                          )}
+                          {onOpenTerminal && cluster.status === 'ACTIVE' && (
+                            <Tooltip title={`Launch Cluster Terminal for ${cluster.name}`}>
+                              <Button
+                                variant="outlined"
+                                size="small"
+                                aria-label={`Terminal ${cluster.name}`}
+                                startIcon={<TerminalIcon fontSize="small" />}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenTerminal(cluster);
+                                }}
+                                sx={{ borderColor: 'rgba(37, 99, 235, 0.45)', color: '#2563eb', fontWeight: 700 }}
+                              >
+                                Terminal
+                              </Button>
+                            </Tooltip>
+                          )}
                           {onSyncCluster && (
                             <Button
                               variant="outlined"

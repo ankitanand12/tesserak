@@ -18,6 +18,7 @@ import { PhotoCamera } from '@mui/icons-material';
 import { useTesserakAuth } from '../auth/AuthContext';
 import { User } from '../types/user';
 import { compressImage } from '../utils/imageUtils';
+import { apiUrl } from '../config/api';
 import Perspective3DCard from '../components/Perspective3DCard';
 
 const Input = styled('input')({
@@ -68,19 +69,29 @@ const writeUserCache = (email: string, profile: Partial<User>) => {
 const Profile: React.FC<ProfileProps> = ({ email }) => {
   const { sessionUser } = useTesserakAuth();
   const effectiveEmail = (sessionUser?.email || email || '').toLowerCase();
+  const sessionAvatarUrl = sessionUser?.avatarUrl || '';
+  const sessionAvatarRef = useRef(sessionAvatarUrl);
+  sessionAvatarRef.current = sessionAvatarUrl;
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [formData, setFormData] = useState<Partial<User>>({
     email: effectiveEmail,
     firstName: sessionUser?.firstName || '',
     lastName: sessionUser?.lastName || '',
     organization: sessionUser?.organization || '',
-    avatarUrl: sessionUser?.avatarUrl || '',
+    avatarUrl: sessionAvatarUrl,
     mobile: {
       countryCode: '+1',
       number: '',
     },
   });
   const [isEditing, setIsEditing] = useState(false);
+
+  useEffect(() => {
+    if (!sessionAvatarUrl) return;
+    setFormData((prev) =>
+      prev.avatarUrl ? prev : { ...prev, avatarUrl: sessionAvatarUrl }
+    );
+  }, [sessionAvatarUrl]);
 
   useEffect(() => {
     let active = true;
@@ -91,18 +102,24 @@ const Profile: React.FC<ProfileProps> = ({ email }) => {
     }
 
     if (!effectiveEmail) return;
-    fetch('http://localhost:8000/api/profile', {
+    fetch(apiUrl('/api/profile'), {
       headers: { 'x-user-email': effectiveEmail },
     })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!active || !data || !data.email) return;
+        const merged = {
+          ...data,
+          avatarUrl: (data.avatarUrl || '').trim() || sessionAvatarRef.current || '',
+        };
         setFormData((prev) => ({
           ...prev,
-          ...data,
+          ...merged,
+          avatarUrl: merged.avatarUrl || prev.avatarUrl || '',
           mobile: data.mobile || prev.mobile || { countryCode: '+1', number: '' },
         }));
-        writeUserCache(effectiveEmail, data);
+        writeUserCache(effectiveEmail, merged);
+        window.dispatchEvent(new Event('tesserak-profile-updated'));
       })
       .catch(() => null);
 
@@ -133,7 +150,7 @@ const Profile: React.FC<ProfileProps> = ({ email }) => {
     e.preventDefault();
     writeUserCache(effectiveEmail, formData);
     try {
-      await fetch('http://localhost:8000/api/profile', {
+      await fetch(apiUrl('/api/profile'), {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -168,8 +185,9 @@ const Profile: React.FC<ProfileProps> = ({ email }) => {
         avatarUrl: compressedImage,
       }));
       writeUserCache(effectiveEmail, { avatarUrl: compressedImage });
+      window.dispatchEvent(new Event('tesserak-profile-updated'));
 
-      const res = await fetch('http://localhost:8000/api/profile', {
+      const res = await fetch(apiUrl('/api/profile'), {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -218,6 +236,7 @@ const Profile: React.FC<ProfileProps> = ({ email }) => {
                 <Avatar
                   src={formData.avatarUrl}
                   alt={displayName}
+                  imgProps={{ referrerPolicy: 'no-referrer' }}
                   sx={{
                     width: 116,
                     height: 116,

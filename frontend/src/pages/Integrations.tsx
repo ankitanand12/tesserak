@@ -37,10 +37,12 @@ import {
   Storage as StorageIcon,
 } from '@mui/icons-material';
 import { useTesserakAuth } from '../auth/AuthContext';
+import { ConfirmDeleteDialog } from '../components/ConfirmDeleteDialog';
 import ConnectorForm from '../components/Connectors/ConnectorForm';
 import ConnectorList, { Connector } from '../components/Connectors/ConnectorList';
 import { Perspective3DCard } from '../components/Perspective3DCard';
 import { IntegrationCategory, IntegrationItem, IntegrationProvider } from '../types/platform';
+import { apiUrl } from '../config/api';
 import { fetchWithSwr, invalidateSwrCache, readSwrCache } from '../utils/swrCache';
 
 const extractErrorMessage = (detail: any, fallback: string): string => {
@@ -147,6 +149,8 @@ export const Integrations: React.FC = () => {
   const [modalError, setModalError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<IntegrationItem | null>(null);
+  const [deletingIntegration, setDeletingIntegration] = useState(false);
 
   const [formProvider, setFormProvider] = useState<Exclude<IntegrationProvider, 'aws'>>('github');
   const [formName, setFormName] = useState('');
@@ -169,10 +173,10 @@ export const Integrations: React.FC = () => {
           'integrations',
           async () => {
             const [intRes, connRes] = await Promise.all([
-              fetch('http://localhost:8000/api/integrations', {
+              fetch(apiUrl('/api/integrations'), {
                 headers: { 'x-user-email': userEmail },
               }),
-              fetch('http://localhost:8000/api/connections', {
+              fetch(apiUrl('/api/connections'), {
                 headers: { 'x-user-email': userEmail },
               }),
             ]);
@@ -230,7 +234,7 @@ export const Integrations: React.FC = () => {
     setSubmitting(true);
 
     try {
-      const res = await fetch('http://localhost:8000/api/integrations', {
+      const res = await fetch(apiUrl('/api/integrations'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -270,7 +274,7 @@ export const Integrations: React.FC = () => {
     setError('');
     setNotice('');
     if (item.managedBy === 'connector') {
-      const res = await fetch('http://localhost:8000/api/connections/status', {
+      const res = await fetch(apiUrl('/api/connections/status'), {
         headers: { 'x-user-email': userEmail },
       });
       if (res.ok) {
@@ -282,7 +286,7 @@ export const Integrations: React.FC = () => {
 
     setTestingId(item.id);
     try {
-      const res = await fetch(`http://localhost:8000/api/integrations/${item.id}/test`, {
+      const res = await fetch(apiUrl(`/api/integrations/${item.id}/test`), {
         method: 'POST',
         headers: { 'x-user-email': userEmail },
       });
@@ -301,25 +305,33 @@ export const Integrations: React.FC = () => {
     }
   };
 
-  const handleDelete = async (item: IntegrationItem) => {
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeletingIntegration(true);
     setError('');
-    if (item.managedBy === 'connector') {
-      await handleDeleteAwsConnector(item.id);
-      return;
-    }
     try {
-      const res = await fetch(`http://localhost:8000/api/integrations/${item.id}`, {
+      if (deleteTarget.managedBy === 'connector') {
+        await handleDeleteAwsConnector(deleteTarget.id);
+        setDeleteTarget(null);
+        return;
+      }
+      const res = await fetch(apiUrl(`/api/integrations/${deleteTarget.id}`), {
         method: 'DELETE',
         headers: { 'x-user-email': userEmail },
       });
       if (res.ok) {
-        setNotice(`Disconnected "${item.name}".`);
+        setNotice(`Disconnected "${deleteTarget.name}".`);
+        setDeleteTarget(null);
         invalidateSwrCache(userEmail, 'integrations');
         invalidateSwrCache(userEmail, 'overview');
         await loadAll(true);
+      } else {
+        setError('Failed to disconnect integration');
       }
     } catch {
       setError('Failed to disconnect integration');
+    } finally {
+      setDeletingIntegration(false);
     }
   };
 
@@ -330,7 +342,7 @@ export const Integrations: React.FC = () => {
     accountName: string;
   }) => {
     setError('');
-    const response = await fetch('http://localhost:8000/api/connections', {
+    const response = await fetch(apiUrl('/api/connections'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -351,7 +363,7 @@ export const Integrations: React.FC = () => {
   };
 
   const handleDeleteAwsConnector = async (id: string) => {
-    const res = await fetch(`http://localhost:8000/api/connections/${id}`, {
+    const res = await fetch(apiUrl(`/api/connections/${id}`), {
       method: 'DELETE',
       headers: { 'x-user-email': userEmail },
     });
@@ -598,7 +610,11 @@ export const Integrations: React.FC = () => {
                         </span>
                       </Tooltip>
                       <Tooltip title="Disconnect">
-                        <IconButton size="small" onClick={() => handleDelete(item)}>
+                        <IconButton
+                          size="small"
+                          aria-label={`Disconnect ${item.name}`}
+                          onClick={() => setDeleteTarget(item)}
+                        >
                           <DeleteIcon fontSize="small" sx={{ color: '#475569' }} />
                         </IconButton>
                       </Tooltip>
@@ -757,6 +773,21 @@ export const Integrations: React.FC = () => {
           <ConnectorForm onSubmit={handleAwsSubmit} />
         </DialogContent>
       </Dialog>
+
+      <ConfirmDeleteDialog
+        open={Boolean(deleteTarget)}
+        title="Disconnect Integration?"
+        description={
+          <>
+            Are you sure you want to remove integration <strong>{deleteTarget?.name}</strong> (
+            {deleteTarget?.provider})?
+          </>
+        }
+        confirmLabel="Confirm Disconnect"
+        loading={deletingIntegration}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={handleConfirmDelete}
+      />
     </Box>
   );
 };

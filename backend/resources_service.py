@@ -52,14 +52,24 @@ def _thread_client(conn: Any, service: str, region: Optional[str] = None):
     return client
 
 
-def invalidate_resource_cache(user_email: Optional[str] = None) -> None:
-    if not user_email:
+def invalidate_resource_cache(
+    user_email: Optional[str] = None,
+    org_id: Optional[str] = None,
+) -> None:
+    if not user_email and not org_id:
         _DISCOVERY_CACHE.clear()
         _GUARDRAIL_AUDIT_CACHE.clear()
         return
-    clean = user_email.strip().lower()
-    _DISCOVERY_CACHE.pop(clean, None)
-    _GUARDRAIL_AUDIT_CACHE.pop(clean, None)
+    if org_id:
+        clean_org = org_id.strip()
+        for cache in (_DISCOVERY_CACHE, _GUARDRAIL_AUDIT_CACHE):
+            cache.pop(clean_org, None)
+            for k in [key for key in cache if key.startswith(f"{clean_org}::")]:
+                cache.pop(k, None)
+    if user_email:
+        clean = user_email.strip().lower()
+        _DISCOVERY_CACHE.pop(clean, None)
+        _GUARDRAIL_AUDIT_CACHE.pop(clean, None)
 
 
 def _scan_rds_sync(conn: Any, region: str, now: str) -> Tuple[List[Dict[str, Any]], List[str]]:
@@ -182,10 +192,23 @@ def _inspect_s3_bucket_sync(conn: Any, b: Dict[str, Any], region: str, now: str)
 def _scan_s3_sync(conn: Any, region: str, now: str) -> Tuple[List[Dict[str, Any]], List[str]]:
     try:
         s3 = _thread_client(conn, "s3", region)
-        buckets = s3.list_buckets().get("Buckets", [])[:15]
+        buckets: List[Dict[str, Any]] = []
+        resp = s3.list_buckets()
+        buckets.extend(resp.get("Buckets", []))
+        continuation = resp.get("ContinuationToken")
+        while continuation:
+            resp = s3.list_buckets(ContinuationToken=continuation)
+            buckets.extend(resp.get("Buckets", []))
+            continuation = resp.get("ContinuationToken")
+
         if not buckets:
             return [], []
-        with ThreadPoolExecutor(max_workers=min(8, len(buckets))) as pool:
+        # Newest-first so recently created buckets appear immediately at the top
+        buckets.sort(
+            key=lambda b: b.get("CreationDate").timestamp() if hasattr(b.get("CreationDate"), "timestamp") else 0.0,
+            reverse=True,
+        )
+        with ThreadPoolExecutor(max_workers=min(16, len(buckets))) as pool:
             items = list(pool.map(lambda b: _inspect_s3_bucket_sync(conn, b, region, now), buckets))
         return items, []
     except Exception as exc:
@@ -200,6 +223,12 @@ def _inspect_sqs_queue_sync(conn: Any, q_url: str, region: str, now: str) -> Dic
         AttributeNames=["KmsMasterKeyId", "SqsManagedSseEnabled", "CreatedTimestamp"],
     ).get("Attributes", {})
     enc = bool(attrs.get("KmsMasterKeyId") or attrs.get("SqsManagedSseEnabled") == "true")
+    created_iso = now
+    if attrs.get("CreatedTimestamp"):
+        try:
+            created_iso = datetime.utcfromtimestamp(int(attrs["CreatedTimestamp"])).isoformat() + "+00:00"
+        except (TypeError, ValueError):
+            created_iso = now
     return {
         "id": f"aws-sqs-{q_name}",
         "name": q_name,
@@ -213,7 +242,7 @@ def _inspect_sqs_queue_sync(conn: Any, q_url: str, region: str, now: str) -> Dic
         "status": "Active",
         "driftStatus": "In Sync" if enc else "Drifted",
         "guardrailNotes": ["SSE enabled"] if enc else ["Queue encryption disabled"],
-        "createdAt": now,
+        "createdAt": created_iso,
         "lastSyncAt": now,
         "arn": q_url,
         "source": "aws-live",
@@ -223,14 +252,31 @@ def _inspect_sqs_queue_sync(conn: Any, q_url: str, region: str, now: str) -> Dic
 def _scan_sqs_sync(conn: Any, region: str, now: str) -> Tuple[List[Dict[str, Any]], List[str]]:
     try:
         sqs = _thread_client(conn, "sqs", region)
-        queue_urls = sqs.list_queues().get("QueueUrls", [])[:20]
+        queue_urls: List[str] = []
+        resp = sqs.list_queues()
+        queue_urls.extend(resp.get("QueueUrls", []))
+        next_token = resp.get("NextToken")
+        while next_token:
+            resp = sqs.list_queues(NextToken=next_token)
+            queue_urls.extend(resp.get("QueueUrls", []))
+            next_token = resp.get("NextToken")
         if not queue_urls:
             return [], []
-        with ThreadPoolExecutor(max_workers=min(8, len(queue_urls))) as pool:
+        with ThreadPoolExecutor(max_workers=min(12, len(queue_urls))) as pool:
             items = list(pool.map(lambda q_url: _inspect_sqs_queue_sync(conn, q_url, region, now), queue_urls))
         return items, []
     except Exception as exc:
         return [], [f"SQS list skipped: {exc}"]
+
+
+def _created_sort_key(item: Dict[str, Any]) -> float:
+    raw = item.get("createdAt")
+    if not raw or not isinstance(raw, str):
+        return 0.0
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
 
 
 def _discover_live_aws_resources_sync(conn: Any) -> Dict[str, Any]:
@@ -262,6 +308,8 @@ def _discover_live_aws_resources_sync(conn: Any) -> Dict[str, Any]:
             discovered.extend(items)
             scan_warnings.extend(warnings)
 
+    discovered.sort(key=_created_sort_key, reverse=True)
+
     return {
         "awsConnected": True,
         "accountId": account_id,
@@ -276,9 +324,14 @@ async def discover_live_aws_resources(
     connection_manager: Any,
     pending_resources: List[Dict[str, Any]],
     force_refresh: bool = False,
+    org_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Discover real RDS, ElastiCache, S3, and SQS resources from the user's connected AWS IAM account."""
-    conn = await connection_manager.get_valid_connection(user_email)
+    """Discover real RDS, ElastiCache, S3, and SQS resources from the user/org's connected AWS IAM account."""
+    conn = (
+        await connection_manager.get_valid_connection(user_email, org_id=org_id)
+        if org_id is not None
+        else await connection_manager.get_valid_connection(user_email)
+    )
     if not conn:
         return {
             "awsConnected": False,
@@ -288,7 +341,7 @@ async def discover_live_aws_resources(
             "error": "No valid AWS IAM connection found. Add an AWS IAM connector in Integrations to discover & provision real resources.",
         }
 
-    cache_key = (user_email or "").strip().lower()
+    cache_key = org_id.strip() if org_id else (user_email or "").strip().lower()
     now_mono = time.monotonic()
     cached_payload: Optional[Dict[str, Any]] = None
     if not force_refresh:
@@ -544,9 +597,14 @@ async def run_live_guardrail_audit(
     connection_manager: Any,
     rules: List[Dict[str, Any]],
     force_refresh: bool = False,
+    org_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Audit real AWS EKS clusters, RDS instances, and S3 buckets against active Guardrail rules."""
-    conn = await connection_manager.get_valid_connection(user_email)
+    conn = (
+        await connection_manager.get_valid_connection(user_email, org_id=org_id)
+        if org_id is not None
+        else await connection_manager.get_valid_connection(user_email)
+    )
     if not conn:
         return {
             "awsConnected": False,
@@ -557,7 +615,7 @@ async def run_live_guardrail_audit(
             "message": "Connect an AWS IAM account in Integrations to run live compliance scans across EKS, RDS, and S3.",
         }
 
-    cache_key = (user_email or "").strip().lower()
+    cache_key = org_id.strip() if org_id else (user_email or "").strip().lower()
     enabled_ids = {r["id"] for r in rules if r.get("enabled")}
     rule_sig = ",".join(sorted(enabled_ids))
     now_mono = time.monotonic()
@@ -568,9 +626,14 @@ async def run_live_guardrail_audit(
             out.pop("_ruleSig", None)
             return out
 
+    discover_coro = (
+        discover_live_aws_resources(user_email, connection_manager, [], force_refresh=force_refresh, org_id=org_id)
+        if org_id is not None
+        else discover_live_aws_resources(user_email, connection_manager, [], force_refresh=force_refresh)
+    )
     eks_findings, discovered = await asyncio.gather(
         asyncio.to_thread(_scan_eks_guardrails_sync, conn, enabled_ids),
-        discover_live_aws_resources(user_email, connection_manager, [], force_refresh=force_refresh),
+        discover_coro,
     )
     findings: List[Dict[str, Any]] = list(eks_findings)
 

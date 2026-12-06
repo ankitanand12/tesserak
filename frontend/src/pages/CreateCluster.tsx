@@ -18,6 +18,7 @@ import ClusterEnvironment from '../components/CreateCluster/ClusterEnvironment';
 import ClusterAddons from '../components/CreateCluster/ClusterAddons';
 import ClusterPreview from '../components/CreateCluster/ClusterPreview';
 import Perspective3DCard from '../components/Perspective3DCard';
+import { apiUrl } from '../config/api';
 
 const steps = ['Basic Details', 'Environment Setup', 'Add-ons', 'Preview'];
 
@@ -31,6 +32,25 @@ export interface ClusterConfig {
     isNew: boolean;
     cidr?: string;
   };
+  amiType: string;
+  amiId: string;
+  amiManual?: boolean;
+  createNodeGroup?: boolean;
+  nodeGroupName?: string;
+  instanceType?: string;
+  capacityType?: 'ON_DEMAND' | 'SPOT';
+  minNodes?: number;
+  desiredNodes?: number;
+  maxNodes?: number;
+  diskSize?: number;
+  publicSubnets?: string[];
+  privateSubnets?: string[];
+  enableClusterLogs?: boolean;
+  authenticationMode?: 'API_AND_CONFIG_MAP' | 'API';
+  bootstrapClusterAdmin?: boolean;
+  deletionProtection?: boolean;
+  ipFamily?: 'ipv4' | 'ipv6';
+  serviceIpv4Cidr?: string;
   environment: {
     type: 'Non-Prod' | 'Prod';
     endpoint: 'public' | 'public-private' | 'private';
@@ -63,6 +83,25 @@ const CreateCluster: React.FC = () => {
       id: '',
       isNew: false,
     },
+    amiType: 'amazon-linux-2023/x86_64/standard',
+    amiId: '',
+    amiManual: false,
+    createNodeGroup: true,
+    nodeGroupName: '',
+    instanceType: 't3.medium',
+    capacityType: 'ON_DEMAND',
+    minNodes: 1,
+    desiredNodes: 2,
+    maxNodes: 4,
+    diskSize: 20,
+    publicSubnets: [],
+    privateSubnets: [],
+    enableClusterLogs: false,
+    authenticationMode: 'API_AND_CONFIG_MAP',
+    bootstrapClusterAdmin: true,
+    deletionProtection: false,
+    ipFamily: 'ipv4',
+    serviceIpv4Cidr: '',
     environment: {
       type: '' as 'Non-Prod' | 'Prod',
       endpoint: '' as 'public' | 'public-private' | 'private',
@@ -99,7 +138,7 @@ const CreateCluster: React.FC = () => {
 
     try {
       if (payloadConfig.vpc.isNew) {
-        const vpcResponse = await fetch('http://localhost:8000/api/vpc', {
+        const vpcResponse = await fetch(apiUrl('/api/vpc'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -121,7 +160,7 @@ const CreateCluster: React.FC = () => {
         payloadConfig.vpc.id = vpcData.vpcId;
       }
 
-      const response = await fetch('http://localhost:8000/clusters', {
+      const response = await fetch(apiUrl('/clusters'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -158,10 +197,14 @@ const CreateCluster: React.FC = () => {
       tz: 42,
     },
     {
-      title: 'Layer 2 · EKS Control Plane',
+      title: 'Layer 2 · EKS Control Plane & AMI',
       subtitle: `${config.name || 'Unnamed Cluster'} · K8s ${
-        config.environment.kubernetesVersion || 'TBD'
-      } · ${config.environment.endpoint || 'endpoint pending'}`,
+        config.environment.kubernetesVersion || 'Latest'
+      } · ${config.amiId || config.amiType}${
+        config.createNodeGroup !== false
+          ? ` · ${config.desiredNodes ?? 2}× ${config.instanceType || 't3.medium'}`
+          : ''
+      }`,
       borderColor: activeStep >= 1 ? '#60a5fa' : '#e2e8f0',
       bg: '#eff6ff',
       tz: 20,

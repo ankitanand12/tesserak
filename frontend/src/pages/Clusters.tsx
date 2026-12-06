@@ -27,6 +27,8 @@ import type { ClusterListHelpers } from '../components/ClusterListManager';
 import ClusterTable from '../components/ClusterTable';
 import { Perspective3DCard } from '../components/Perspective3DCard';
 import { Cluster } from '../types/cluster';
+import { apiUrl } from '../config/api';
+import { workspacePath } from '../components/ClusterWorkspace/api';
 import { invalidateSwrCache } from '../utils/swrCache';
 
 type ClusterFilter = 'all' | 'active' | 'synced' | 'drift' | 'deleted';
@@ -47,7 +49,7 @@ export const Clusters: React.FC = () => {
 
   const handleDeleteCluster = async (clusterName: string, refresh: () => Promise<void>) => {
     try {
-      const response = await fetch(`http://localhost:8000/clusters/${encodeURIComponent(clusterName)}`, {
+      const response = await fetch(apiUrl(`/clusters/${encodeURIComponent(clusterName)}`), {
         method: 'DELETE',
         headers: {
           'x-user-email': userEmail,
@@ -74,7 +76,7 @@ export const Clusters: React.FC = () => {
     setSyncingCluster(clusterName);
     try {
       const response = await fetch(
-        `http://localhost:8000/clusters/${encodeURIComponent(clusterName)}/sync`,
+        apiUrl(`/clusters/${encodeURIComponent(clusterName)}/sync`),
         {
           method: 'POST',
           headers: {
@@ -160,11 +162,8 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
     () => clusters.filter((c) => c.stateStatus === 'differences_found').length,
     [clusters]
   );
-  const missingCount = useMemo(
-    () =>
-      clusters.filter(
-        (c) => c.stateStatus === 'missing_local' || c.stateStatus === 'deleted'
-      ).length,
+  const awsOnlyCount = useMemo(
+    () => clusters.filter((c) => c.stateStatus === 'missing_local').length,
     [clusters]
   );
   const activeCount = useMemo(
@@ -200,15 +199,15 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
 
   const healthData = [
     { name: 'Synced', value: syncedCount },
-    { name: 'Needs Sync', value: diffCount },
-    { name: 'Missing / Deleted', value: missingCount },
+    { name: 'Needs Sync', value: diffCount + awsOnlyCount },
+    { name: 'Missing / Deleted', value: deletedCount },
   ];
 
   const filterChips: Array<{ id: ClusterFilter; label: string; count: number }> = [
     { id: 'all', label: 'All', count: clusters.length },
     { id: 'active', label: 'Active', count: activeCount },
     { id: 'synced', label: 'Synced', count: syncedCount },
-    { id: 'drift', label: 'Needs Sync', count: diffCount + clusters.filter((c) => c.stateStatus === 'missing_local').length },
+    { id: 'drift', label: 'Needs Sync', count: diffCount + awsOnlyCount },
     { id: 'deleted', label: 'Deleted', count: deletedCount },
   ];
 
@@ -245,6 +244,9 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
         </Box>
 
         <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
+          <Button variant="outlined" onClick={() => onNavigate('/clusters/workspaces/fleet')}>
+            Kubernetes fleet
+          </Button>
           <Button
             variant="outlined"
             startIcon={helpers.loading ? <CircularProgress size={16} /> : <RefreshIcon />}
@@ -496,6 +498,16 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
           onDeleteCluster={onDeleteCluster}
           onSyncCluster={onSyncCluster}
           onSelectCluster={(name) => onNavigate(`/clusters/${encodeURIComponent(name)}`)}
+          onOpenBrowser={(cluster) =>
+            onNavigate(
+              workspacePath({ accountId: cluster.accountId, region: cluster.region, name: cluster.name }, 'browse')
+            )
+          }
+          onOpenTerminal={(cluster) =>
+            onNavigate(
+              `${workspacePath({ accountId: cluster.accountId, region: cluster.region, name: cluster.name }, 'terminal')}?autostart=1`
+            )
+          }
           syncingCluster={syncingCluster}
           emptyMessage={
             clusters.length === 0

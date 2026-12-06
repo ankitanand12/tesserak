@@ -1,6 +1,7 @@
-from fastapi import Depends, FastAPI, HTTPException, Header
+from fastapi import Depends, FastAPI, HTTPException, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
-from typing import List, Optional, Dict, Any
+from fastapi.responses import JSONResponse
+from typing import List, Optional, Dict, Any, Tuple
 from pydantic import BaseModel
 import asyncio
 import boto3
@@ -10,15 +11,35 @@ import ipaddress
 import json
 import os
 import logging
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
 import time
 import urllib.request
+from pathlib import Path
 from dotenv import load_dotenv
 from auth import require_auth_if_configured
 from state_manager import StateManager
 from state_management import StateData
-from connections import ConnectionManager, Connection, ConnectionBase
-from db import get_db
-from datetime import datetime
+from connections import ConnectionManager, Connection, ConnectionBase, _bump_pool_epoch, get_boto_client
+from db import AwsCatalogCacheRecord, MetadataCacheRecord, get_db
+from org_context import TenantContext, resolve_tenant_context, router as org_context_router
+from org_portability import router as org_portability_router
+from rbac_policy import (
+    EffectivePermissions,
+    require_k8s_permission,
+    require_platform_permission,
+    resolve_effective_permissions,
+    router as rbac_policy_router,
+)
+from pipelines_service import (
+    _cli_env as _pip_cli_env,
+    build_eks_cli_env,
+    build_eks_kubeconfig_yaml,
+)
+from datetime import datetime, timedelta, timezone
 
 # Configure logging
 logging.basicConfig(
@@ -43,37 +64,249 @@ connection_manager = ConnectionManager(storage_path="connections")
 AWS_FAST_CFG = Config(connect_timeout=4, read_timeout=10, retries={"max_attempts": 1})
 _EKS_META_CACHE: Dict[str, tuple[float, Any]] = {}
 _CLUSTER_LIST_CACHE: Dict[str, tuple[float, List[Any]]] = {}
+_LAST_BOTO3_CLIENT = boto3.client
+_BOTO_PATCH_LOCK = threading.Lock()
+
+
+def _pooled_boto_client(
+    service: str,
+    connection: Any,
+    *,
+    region: Optional[str] = None,
+    config: Optional[Config] = None,
+) -> Any:
+    global _LAST_BOTO3_CLIENT
+    if boto3.client is not _LAST_BOTO3_CLIENT:
+        with _BOTO_PATCH_LOCK:
+            if boto3.client is not _LAST_BOTO3_CLIENT:
+                _LAST_BOTO3_CLIENT = boto3.client
+                _bump_pool_epoch()
+    return get_boto_client(
+        service,
+        access_key=connection.accessKey,
+        secret_key=connection.secretKey,
+        region=region or getattr(connection, "region", None) or "us-east-1",
+        config=config or AWS_FAST_CFG,
+    )
 _COMMUNITY_ADDON_REPOS = {
+    "ingress-nginx": {
+        "repo": "kubernetes/ingress-nginx",
+        "helm_repo_name": "ingress-nginx",
+        "helm_repo_url": "https://kubernetes.github.io/ingress-nginx",
+        "chart": "ingress-nginx",
+        "release": "ingress-nginx",
+        "namespace": "ingress-nginx",
+        "fallback": ["4.12.1", "4.11.5", "4.11.3", "4.10.6"],
+    },
     "external-dns": {
         "repo": "kubernetes-sigs/external-dns",
+        "helm_repo_name": "external-dns",
+        "helm_repo_url": "https://kubernetes-sigs.github.io/external-dns",
+        "chart": "external-dns",
+        "release": "external-dns",
+        "namespace": "external-dns",
         "fallback": ["0.20.0", "0.19.0", "0.18.0", "0.17.0", "0.16.0"],
     },
     "cert-manager": {
         "repo": "cert-manager/cert-manager",
+        "helm_repo_name": "jetstack",
+        "helm_repo_url": "https://charts.jetstack.io",
+        "chart": "cert-manager",
+        "release": "cert-manager",
+        "namespace": "cert-manager",
+        "set_args": ["crds.enabled=true"],
         "fallback": ["1.19.1", "1.18.2", "1.17.2", "1.16.3", "1.15.3"],
     },
     "metrics-server": {
         "repo": "kubernetes-sigs/metrics-server",
-        "fallback": ["0.8.0", "0.7.2", "0.7.1", "0.7.0", "0.6.4"],
+        "helm_repo_name": "metrics-server",
+        "helm_repo_url": "https://kubernetes-sigs.github.io/metrics-server",
+        "chart": "metrics-server",
+        "release": "metrics-server",
+        "namespace": "kube-system",
+        "fallback": ["3.12.2", "3.12.1", "3.12.0"],
+    },
+    "argo-cd": {
+        "repo": "argoproj/argo-cd",
+        "helm_repo_name": "argo",
+        "helm_repo_url": "https://argoproj.github.io/argo-helm",
+        "chart": "argo-cd",
+        "release": "argo-cd",
+        "namespace": "argocd",
+        "fallback": ["7.8.23", "7.8.13", "7.7.16"],
+    },
+    "argo-workflow": {
+        "repo": "argoproj/argo-workflows",
+        "helm_repo_name": "argo",
+        "helm_repo_url": "https://argoproj.github.io/argo-helm",
+        "chart": "argo-workflows",
+        "release": "argo-workflows",
+        "namespace": "argo",
+        "fallback": ["0.45.10", "0.45.4", "0.42.10"],
+    },
+    "reloader": {
+        "repo": "stakater/Reloader",
+        "helm_repo_name": "stakater",
+        "helm_repo_url": "https://stakater.github.io/stakater-charts",
+        "chart": "reloader",
+        "release": "reloader",
+        "namespace": "reloader",
+        "fallback": ["2.2.21", "1.4.1", "1.3.0", "1.2.1"],
+    },
+    "cluster-proportional-autoscaler": {
+        "repo": "kubernetes-sigs/cluster-proportional-autoscaler",
+        "helm_repo_name": "cpa",
+        "helm_repo_url": "https://kubernetes-sigs.github.io/cluster-proportional-autoscaler",
+        "chart": "cluster-proportional-autoscaler",
+        "release": "cluster-proportional-autoscaler",
+        "namespace": "kube-system",
+        "set_args": ["options.target=deployment/coredns"],
+        "fallback": ["1.9.0", "1.8.8", "1.8.6"],
+    },
+    "cluster-autoscaler": {
+        "repo": "kubernetes/autoscaler",
+        "helm_repo_name": "autoscaler",
+        "helm_repo_url": "https://kubernetes.github.io/autoscaler",
+        "chart": "cluster-autoscaler",
+        "release": "cluster-autoscaler",
+        "namespace": "kube-system",
+        "needs_cluster_region": True,
+        "fallback": ["9.60.1", "9.46.6", "9.43.2"],
+    },
+    "karpenter": {
+        "repo": "aws/karpenter-provider-aws",
+        "oci_chart": "oci://public.ecr.aws/karpenter/karpenter",
+        "chart": "karpenter",
+        "release": "karpenter",
+        "namespace": "karpenter",
+        "needs_cluster_name": True,
+        "fallback": ["1.3.3", "1.2.4", "1.1.5", "1.0.9"],
+    },
+    "aws-load-balancer-controller": {
+        "repo": "kubernetes-sigs/aws-load-balancer-controller",
+        "helm_repo_name": "eks",
+        "helm_repo_url": "https://aws.github.io/eks-charts",
+        "chart": "aws-load-balancer-controller",
+        "release": "aws-load-balancer-controller",
+        "namespace": "kube-system",
+        "needs_cluster_name": True,
+        "fallback": ["1.12.0", "1.11.0", "1.10.1"],
+    },
+    "grafana-stack": {
+        "repo": "prometheus-community/helm-charts",
+        "helm_repo_name": "prometheus-community",
+        "helm_repo_url": "https://prometheus-community.github.io/helm-charts",
+        "chart": "kube-prometheus-stack",
+        "release": "grafana-stack",
+        "namespace": "monitoring",
+        "fallback": ["70.4.2", "69.8.2", "68.4.4"],
+    },
+    "ops-agent": {
+        "repo": None,
+        "fallback": ["1.4.2", "1.3.0", "1.2.0"],
+    },
+    "debug-agent": {
+        "repo": None,
+        "fallback": ["1.2.0", "1.1.0", "1.0.0"],
     },
 }
 
+_ALLOWED_EKS_AMI_TYPES = {
+    "amazon-linux-2023/x86_64/standard": "Standard x86_64",
+    "amazon-linux-2023/arm64/standard": "Standard ARM64 (Graviton)",
+    "amazon-linux-2023/x86_64/nvidia": "NVIDIA GPU (x86_64)",
+    "amazon-linux-2023/arm64/nvidia": "NVIDIA GPU (ARM64)",
+    "amazon-linux-2023/x86_64/neuron": "AWS Neuron / Inferentia / Trainium (x86_64)",
+}
 
-def invalidate_cluster_list_cache(user_email: Optional[str] = None) -> None:
-    if not user_email:
+_SSM_AMI_TO_EKS_ENUM = {
+    "amazon-linux-2023/x86_64/standard": "AL2023_x86_64_STANDARD",
+    "amazon-linux-2023/arm64/standard": "AL2023_ARM_64_STANDARD",
+    "amazon-linux-2023/x86_64/nvidia": "AL2023_x86_64_NVIDIA",
+    "amazon-linux-2023/arm64/nvidia": "AL2023_ARM_64_NVIDIA",
+    "amazon-linux-2023/x86_64/neuron": "AL2023_x86_64_NEURON",
+}
+
+
+def invalidate_cluster_list_cache(
+    user_email: Optional[str] = None,
+    org_id: Optional[str] = None,
+) -> None:
+    try:
+        from cluster_access import invalidate_connector_fleet_cache
+        invalidate_connector_fleet_cache(user_email, org_id=org_id)
+    except Exception:
+        pass
+    if not user_email and not org_id:
         _CLUSTER_LIST_CACHE.clear()
         return
-    _CLUSTER_LIST_CACHE.pop(user_email.strip().lower(), None)
+    scopes = []
+    if org_id:
+        scopes.append(org_id.strip())
+    if user_email:
+        scopes.append(user_email.strip().lower())
+    for clean in scopes:
+        prefix = f"{clean}::"
+        for key in [k for k in _CLUSTER_LIST_CACHE if k == clean or k.startswith(prefix)]:
+            _CLUSTER_LIST_CACHE.pop(key, None)
+        _CLUSTER_LIST_CACHE.pop(clean, None)
+        try:
+            with get_db().session_scope() as session:
+                rows = (
+                    session.query(MetadataCacheRecord)
+                    .filter(MetadataCacheRecord.cache_key.like(f"eks_clusters::{clean}::%"))
+                    .all()
+                )
+                for row in rows:
+                    session.delete(row)
+        except Exception:
+            pass
 
-# Configure CORS
+def get_cors_settings() -> Dict[str, Any]:
+    """Build CORS origins and optional regex from CORS_ALLOWED_ORIGINS, FRONTEND_URL, and CORS_ALLOW_ORIGIN_REGEX."""
+    origins: List[str] = []
+    seen = set()
+
+    def _add_origin(raw: str) -> None:
+        cleaned = (raw or "").strip().rstrip("/")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            origins.append(cleaned)
+
+    raw_origins = os.getenv(
+        "CORS_ALLOWED_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    )
+    for item in raw_origins.split(","):
+        _add_origin(item)
+
+    raw_frontend = os.getenv("FRONTEND_URL", "")
+    for item in raw_frontend.split(","):
+        _add_origin(item)
+
+    origin_regex = (os.getenv("CORS_ALLOW_ORIGIN_REGEX", "") or "").strip() or None
+    return {
+        "allow_origins": origins,
+        "allow_origin_regex": origin_regex,
+    }
+
+
+_cors_settings = get_cors_settings()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=_cors_settings["allow_origins"],
+    allow_origin_regex=_cors_settings["allow_origin_regex"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["*"]
+    expose_headers=["*"],
 )
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled backend error on %s %s: %s", request.method, request.url.path, exc)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error."})
 
 # AWS client will be created per-request based on the user's credentials
 
@@ -82,8 +315,86 @@ class AddonModel(BaseModel):
     id: str
     name: str
     type: str
-    version: str
+    version: Optional[str] = None
     configuration: Optional[dict] = None
+    valuesYaml: Optional[str] = None
+
+
+_HELM_LOCKS_GUARD = threading.Lock()
+_HELM_RELEASE_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _get_helm_lock(cluster_name: str, release: str) -> threading.Lock:
+    key = f"{cluster_name}:{release}"
+    with _HELM_LOCKS_GUARD:
+        lock = _HELM_RELEASE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _HELM_RELEASE_LOCKS[key] = lock
+        return lock
+
+
+_COMMUNITY_ADDON_PRESETS: Dict[str, Dict[str, Any]] = {
+    "argo-cd": {
+        "presetValuesYaml": (
+            "# Expose Argo CD UI on a custom domain via Ingress NGINX\n"
+            "configs:\n"
+            "  params:\n"
+            "    server.insecure: true\n"
+            "server:\n"
+            "  ingress:\n"
+            "    enabled: true\n"
+            "    ingressClassName: nginx\n"
+            "    hostname: argocd.example.com\n"
+            "    # tls: true\n"
+            "    # annotations:\n"
+            "    #   cert-manager.io/cluster-issuer: letsencrypt-prod\n"
+        ),
+        "accessHints": [
+            "Map your DNS record (argocd.yourdomain.com) to the Ingress NGINX LoadBalancer hostname.",
+            'Retrieve initial admin password: kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d',
+            "Or preview locally without DNS: kubectl port-forward svc/argo-cd-argocd-server -n argocd 8080:443",
+        ],
+    },
+    "ingress-nginx": {
+        "presetValuesYaml": (
+            "# Expose Ingress NGINX via internet-facing AWS LoadBalancer\n"
+            "controller:\n"
+            "  service:\n"
+            "    type: LoadBalancer\n"
+            "    annotations:\n"
+            "      service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing\n"
+        ),
+        "accessHints": [
+            "Point wildcard/subdomain DNS (CNAME / Route53 Alias) to the External-IP LoadBalancer DNS in Services below.",
+        ],
+    },
+    "cert-manager": {
+        "presetValuesYaml": (
+            "# Ensure Cert Manager installs CustomResourceDefinitions cleanly\n"
+            "crds:\n"
+            "  enabled: true\n"
+        ),
+        "accessHints": [
+            "After deployment, apply a ClusterIssuer (e.g. letsencrypt-prod) referencing ingressClassName: nginx.",
+        ],
+    },
+    "cluster-proportional-autoscaler": {
+        "presetValuesYaml": (
+            "# Scale CoreDNS proportionally with cluster node count\n"
+            "options:\n"
+            "  target: deployment/coredns\n"
+            "config:\n"
+            "  linear:\n"
+            "    coresPerReplica: 256\n"
+            "    nodesPerReplica: 16\n"
+            "    min: 2\n"
+        ),
+        "accessHints": [
+            "Required field options.target defaults to deployment/coredns on EKS.",
+        ],
+    },
+}
 
 async def get_compatible_aws_addon_version(eks_client, addon_name: str, eks_version: str, requested_version: str = None) -> str:
     """Return a compatible addon version for the given EKS version, or None if not found."""
@@ -179,13 +490,7 @@ def _get_eks_supported_versions_sync(conn: Any, region: Optional[str] = None) ->
     if cached and cached[0] > time.monotonic():
         return cached[1]
 
-    eks = boto3.client(
-        "eks",
-        aws_access_key_id=conn.accessKey,
-        aws_secret_access_key=conn.secretKey,
-        region_name=target_region,
-        config=AWS_FAST_CFG,
-    )
+    eks = _pooled_boto_client("eks", conn, region=target_region, config=AWS_FAST_CFG)
 
     items: List[Dict[str, Any]] = []
     if hasattr(eks, "describe_cluster_versions"):
@@ -198,11 +503,15 @@ def _get_eks_supported_versions_sync(conn: Any, region: Optional[str] = None) ->
                         continue
                     ver = cv.get("clusterVersion")
                     if ver:
+                        std_end = cv.get("endOfStandardSupportDate")
+                        ext_end = cv.get("endOfExtendedSupportDate")
                         items.append(
                             {
                                 "version": ver,
                                 "status": status or "STANDARD_SUPPORT",
                                 "awsDefault": bool(cv.get("defaultVersion", False)),
+                                "endOfStandardSupport": std_end.isoformat() if hasattr(std_end, "isoformat") else std_end,
+                                "endOfExtendedSupport": ext_end.isoformat() if hasattr(ext_end, "isoformat") else ext_end,
                             }
                         )
         except Exception as exc:
@@ -238,16 +547,49 @@ def _get_eks_supported_versions_sync(conn: Any, region: Optional[str] = None) ->
     return payload
 
 
+async def _resolve_account_connection(
+    user_email: str,
+    account_id: Optional[str] = None,
+    org_id: Optional[str] = None,
+) -> Any:
+    """Resolve connector strictly scoped to `account_id` when supplied, raising HTTP 400 on miss."""
+    conn = (
+        await connection_manager.get_connection_for_account(user_email, account_id, org_id=org_id)
+        if org_id is not None
+        else await connection_manager.get_connection_for_account(user_email, account_id)
+    )
+    if not conn:
+        detail = (
+            f"No valid AWS IAM connector found matching AWS account {account_id}."
+            if account_id
+            else "No valid AWS connection found. Please add AWS credentials in Integrations."
+        )
+        raise HTTPException(status_code=400, detail=detail)
+    return conn
+
+
+async def _require_platform_scope(tenant: TenantContext, scope: str) -> EffectivePermissions:
+    eff = await asyncio.to_thread(resolve_effective_permissions, tenant.org_id, tenant.user_email, db=get_db())
+    require_platform_permission(eff, scope)
+    return eff
+
+
 @app.get("/api/aws/eks-versions", dependencies=[Depends(require_auth_if_configured)])
 async def get_eks_versions(
+    request: Request,
     region: Optional[str] = None,
-    x_user_email: str = Header(...),
+    account_id: Optional[str] = None,
 ):
-    conn = await connection_manager.get_valid_connection(x_user_email)
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:read")
+    conn = await connection_manager.get_catalog_connection(tenant.user_email, account_id, org_id=tenant.org_id)
     if not conn:
-        raise HTTPException(status_code=400, detail="No valid AWS connection found")
+        raise HTTPException(status_code=400, detail="No valid AWS connection or platform catalog credentials found")
     try:
-        return await asyncio.to_thread(_get_eks_supported_versions_sync, conn, region)
+        result = await asyncio.to_thread(_get_eks_supported_versions_sync, conn, region)
+        target_region = region or conn.region or "us-east-1"
+        asyncio.create_task(_warm_ec2_instance_catalog(conn, target_region))
+        return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch AWS EKS versions: {str(e)}")
 
@@ -266,18 +608,13 @@ def _fetch_all_addon_versions_sync(conn: Any, eks_version: str, region: Optional
         'aws-ebs-csi-driver': {'name': 'aws-ebs-csi-driver', 'default': 'v1.25.0-eksbuild.1'},
         'aws-efs-csi-driver': {'name': 'aws-efs-csi-driver', 'default': 'v1.7.0-eksbuild.1'},
         'aws-fsx-csi-driver': {'name': 'aws-fsx-csi-driver', 'default': 'v1.7.0-eksbuild.1'},
-        'eks-pod-identity-agent': {'name': 'eks-pod-identity-agent', 'default': 'v1.0.0-eksbuild.1'}
+        'eks-pod-identity-agent': {'name': 'eks-pod-identity-agent', 'default': 'v1.0.0-eksbuild.1'},
+        'snapshot-controller': {'name': 'snapshot-controller', 'default': 'v8.1.1-eksbuild.1'},
     }
 
     def _fetch_one(frontend_id: str, addon_info: Dict[str, str]):
         aws_name = addon_info['name']
-        eks_client = boto3.client(
-            'eks',
-            aws_access_key_id=conn.accessKey,
-            aws_secret_access_key=conn.secretKey,
-            region_name=target_region,
-            config=AWS_FAST_CFG,
-        )
+        eks_client = _pooled_boto_client("eks", conn, region=target_region, config=AWS_FAST_CFG)
         paginator = eks_client.get_paginator('describe_addon_versions')
         all_versions = []
         try:
@@ -339,14 +676,17 @@ def _fetch_all_addon_versions_sync(conn: Any, eks_version: str, region: Optional
 @app.get("/api/aws/addon-versions/{eks_version}", dependencies=[Depends(require_auth_if_configured)])
 async def get_addon_versions(
     eks_version: str,
+    request: Request,
     region: Optional[str] = None,
-    x_user_email: str = Header(...),
+    account_id: Optional[str] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Get available versions for AWS & Community EKS addons in parallel."""
     try:
-        conn = await connection_manager.get_valid_connection(x_user_email)
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
+        conn = await connection_manager.get_catalog_connection(tenant.user_email, account_id, org_id=tenant.org_id)
         if not conn:
-            raise HTTPException(status_code=400, detail="No active AWS connection found")
+            raise HTTPException(status_code=400, detail="No active AWS connection or catalog credentials found")
         return await asyncio.to_thread(_fetch_all_addon_versions_sync, conn, eks_version, region)
     except HTTPException:
         raise
@@ -370,11 +710,335 @@ async def install_aws_addon(eks_client, cluster_name: str, addon: AddonModel, ek
     except Exception as e:
         return {"status": "error", "details": str(e), "usedVersion": compatible_version}
 
-async def install_community_addon(cluster_name: str, addon: AddonModel) -> dict:
+def _resolve_helm_binary() -> Optional[str]:
+    found = shutil.which("helm")
+    if found:
+        return found
+    for candidate in ("/opt/homebrew/bin/helm", "/usr/local/bin/helm"):
+        if Path(candidate).exists():
+            return candidate
+    return None
+
+
+def _isolated_helm_env(conn: Any, kc_path: Path, region: str, base_dir: Path) -> Dict[str, str]:
+    docker_dir = base_dir / "docker"
+    cache_dir = base_dir / "helm_cache"
+    cfg_dir = base_dir / "helm_config"
+    data_dir = base_dir / "helm_data"
+    for d in (docker_dir, cache_dir, cfg_dir, data_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    docker_cfg = docker_dir / "config.json"
+    if not docker_cfg.exists():
+        docker_cfg.write_text("{}")
+    return _pip_cli_env({
+        **build_eks_cli_env(conn, kc_path, region),
+        "DOCKER_CONFIG": str(docker_dir),
+        "HELM_CACHE_HOME": str(cache_dir),
+        "HELM_CONFIG_HOME": str(cfg_dir),
+        "HELM_DATA_HOME": str(data_dir),
+    })
+
+
+def _clear_stuck_helm_release(
+    helm_bin: str,
+    release: str,
+    namespace: str,
+    kc_path: Path,
+    env: Dict[str, str],
+    logs: List[str],
+) -> None:
+    """Recover if a previous Helm operation left a release stuck in pending-* state."""
+    st_proc = subprocess.run(
+        [helm_bin, "status", release, "-n", namespace, "-o", "json", "--kubeconfig", str(kc_path)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        env=env,
+        check=False,
+    )
+    if st_proc.returncode != 0:
+        return
+    try:
+        st_json = json.loads(st_proc.stdout or "{}")
+    except Exception:
+        return
+    rel_status = str((st_json.get("info") or {}).get("status") or "").lower()
+    if rel_status == "pending-install":
+        logs.append(f"[recovery] Release '{release}' was stuck in 'pending-install'; cleaning via helm uninstall before retrying.")
+        un = subprocess.run(
+            [helm_bin, "uninstall", release, "-n", namespace, "--kubeconfig", str(kc_path)],
+            capture_output=True,
+            text=True,
+            timeout=45,
+            env=env,
+            check=False,
+        )
+        if un.stdout or un.stderr:
+            logs.append((un.stdout or un.stderr).strip())
+    elif rel_status in ("pending-upgrade", "pending-rollback"):
+        logs.append(f"[recovery] Release '{release}' was stuck in '{rel_status}'; rolling back last healthy revision.")
+        rb = subprocess.run(
+            [helm_bin, "rollback", release, "0", "-n", namespace, "--kubeconfig", str(kc_path)],
+            capture_output=True,
+            text=True,
+            timeout=45,
+            env=env,
+            check=False,
+        )
+        if rb.stdout or rb.stderr:
+            logs.append((rb.stdout or rb.stderr).strip())
+
+
+def _install_community_addon_sync(
+    conn: Any,
+    region: str,
+    cluster_name: str,
+    addon: AddonModel,
+    cluster_info: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Install or upgrade a Kubernetes community add-on via Helm CLI."""
+    cfg = _COMMUNITY_ADDON_REPOS.get(addon.id)
+    now_iso = datetime.utcnow().isoformat() + "Z"
+    if not cfg or (not cfg.get("helm_repo_url") and not cfg.get("oci_chart")):
+        return {
+            "id": addon.id,
+            "name": addon.name or addon.id,
+            "status": "unsupported",
+            "version": addon.version,
+            "updatedAt": now_iso,
+            "details": f'"{addon.id}" does not have an official Helm chart repository mapping.',
+            "logs": f'Skipped "{addon.id}": no Helm chart repository configured.',
+        }
+
+    helm_bin = _resolve_helm_binary()
+    if not helm_bin:
+        return {
+            "id": addon.id,
+            "name": addon.name or cfg.get("release", addon.id),
+            "status": "failed",
+            "version": addon.version,
+            "updatedAt": now_iso,
+            "details": "Helm CLI is not installed on the backend host.",
+            "logs": "Helm binary not found on PATH or /opt/homebrew/bin/helm.",
+        }
+
+    if not cluster_info:
+        eks_client = _pooled_boto_client("eks", conn, region=region, config=AWS_FAST_CFG)
+        cluster_info = eks_client.describe_cluster(name=cluster_name).get("cluster", {})
+
+    endpoint = cluster_info.get("endpoint")
+    ca_data = (cluster_info.get("certificateAuthority") or {}).get("data")
+    if not endpoint or not ca_data:
+        return {
+            "id": addon.id,
+            "name": addon.name or addon.id,
+            "status": "failed",
+            "version": addon.version,
+            "updatedAt": now_iso,
+            "details": f"Cluster '{cluster_name}' API endpoint is not ready yet.",
+            "logs": "Cluster endpoint/certificateAuthority missing.",
+        }
+
+    release = str(cfg.get("release") or addon.id)
+    namespace = str(cfg.get("namespace") or "kube-system")
+    chart = str(cfg.get("chart") or addon.id)
+    logs: List[str] = [f"[{now_iso}] Starting Helm install for {addon.name or release} (namespace={namespace})"]
+
+    release_lock = _get_helm_lock(cluster_name, release)
+    with release_lock:
+        tmpdir = tempfile.mkdtemp(prefix="tesserak_helm_")
+        try:
+            tmp_path = Path(tmpdir)
+            kc_path = tmp_path / "kubeconfig"
+            kc_path.write_text(build_eks_kubeconfig_yaml(cluster_name, endpoint, ca_data, region))
+            env = _isolated_helm_env(conn, kc_path, region, tmp_path)
+
+            if cfg.get("oci_chart"):
+                chart_ref = str(cfg["oci_chart"])
+            else:
+                repo_name = str(cfg["helm_repo_name"])
+                repo_url = str(cfg["helm_repo_url"])
+                logs.append(f"$ helm repo add {repo_name} {repo_url} --force-update")
+                add_proc = subprocess.run(
+                    [helm_bin, "repo", "add", repo_name, repo_url, "--force-update"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    env=env,
+                    check=False,
+                )
+                if add_proc.stdout or add_proc.stderr:
+                    logs.append((add_proc.stdout or add_proc.stderr).strip())
+                if add_proc.returncode != 0:
+                    return {
+                        "id": addon.id,
+                        "name": addon.name or release,
+                        "releaseName": release,
+                        "namespace": namespace,
+                        "chart": chart,
+                        "status": "failed",
+                        "version": addon.version,
+                        "updatedAt": now_iso,
+                        "details": (add_proc.stderr or add_proc.stdout or "helm repo add failed").strip(),
+                        "logs": "\n".join(logs),
+                    }
+                logs.append(f"$ helm repo update {repo_name}")
+                upd_proc = subprocess.run(
+                    [helm_bin, "repo", "update", repo_name],
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                    env=env,
+                    check=False,
+                )
+                if upd_proc.stdout or upd_proc.stderr:
+                    logs.append((upd_proc.stdout or upd_proc.stderr).strip())
+                chart_ref = f"{repo_name}/{chart}"
+
+            _clear_stuck_helm_release(helm_bin, release, namespace, kc_path, env, logs)
+
+            base_cmd = [
+                helm_bin,
+                "upgrade",
+                "--install",
+                release,
+                chart_ref,
+                "--kubeconfig",
+                str(kc_path),
+                "--namespace",
+                namespace,
+                "--create-namespace",
+                "--history-max",
+                "5",
+                "--timeout",
+                "5m",
+            ]
+            for s_arg in cfg.get("set_args", []):
+                base_cmd.extend(["--set", s_arg])
+            if cfg.get("needs_cluster_name"):
+                flag = "settings.clusterName" if addon.id == "karpenter" else "clusterName"
+                base_cmd.extend(["--set", f"{flag}={cluster_name}"])
+            if cfg.get("needs_cluster_region"):
+                base_cmd.extend([
+                    "--set", f"autoDiscovery.clusterName={cluster_name}",
+                    "--set", f"awsRegion={region}",
+                ])
+            if addon.valuesYaml and addon.valuesYaml.strip():
+                val_file = tmp_path / "custom-values.yaml"
+                val_file.write_text(addon.valuesYaml.strip() + "\n")
+                base_cmd.extend(["--values", str(val_file)])
+                logs.append("[custom values] Attached custom values.yaml overrides.")
+
+            req_ver = (addon.version or "").strip().lstrip("v")
+            cmd = list(base_cmd) + (["--version", req_ver] if req_ver else [])
+            logs.append(f"$ helm upgrade --install {release} {chart_ref} -n {namespace}" + (f" --version {req_ver}" if req_ver else ""))
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=env, check=False)
+            if proc.stdout:
+                logs.append(proc.stdout.strip())
+            if proc.stderr:
+                logs.append(proc.stderr.strip())
+
+            # Retry without pinned --version if GitHub release app tag didn't match Helm chart semver
+            if proc.returncode != 0 and req_ver:
+                err_l = (proc.stderr or proc.stdout or "").lower()
+                if "not found" in err_l or "chart" in err_l:
+                    logs.append("[fallback] Requested version not found in chart index; retrying with latest compatible chart version.")
+                    proc = subprocess.run(base_cmd, capture_output=True, text=True, timeout=180, env=env, check=False)
+                    if proc.stdout:
+                        logs.append(proc.stdout.strip())
+                    if proc.stderr:
+                        logs.append(proc.stderr.strip())
+
+            # Auto-recover if release raced into another-operation error
+            if proc.returncode != 0 and "another operation" in (proc.stderr or proc.stdout or "").lower():
+                _clear_stuck_helm_release(helm_bin, release, namespace, kc_path, env, logs)
+                proc = subprocess.run(base_cmd, capture_output=True, text=True, timeout=180, env=env, check=False)
+                if proc.stdout:
+                    logs.append(proc.stdout.strip())
+                if proc.stderr:
+                    logs.append(proc.stderr.strip())
+
+            if proc.returncode != 0:
+                err_msg = (proc.stderr or proc.stdout or "Helm install failed").strip().splitlines()
+                return {
+                    "id": addon.id,
+                    "name": addon.name or release,
+                    "releaseName": release,
+                    "namespace": namespace,
+                    "chart": chart,
+                    "status": "failed",
+                    "version": addon.version,
+                    "valuesYaml": addon.valuesYaml or "",
+                    "updatedAt": datetime.utcnow().isoformat() + "Z",
+                    "details": err_msg[-1] if err_msg else "Helm install failed",
+                    "logs": "\n".join(logs),
+                }
+
+            notes_proc = subprocess.run(
+                [helm_bin, "get", "notes", release, "-n", namespace, "--kubeconfig", str(kc_path)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env=env,
+                check=False,
+            )
+            notes_text = (notes_proc.stdout or "").strip() if notes_proc.returncode == 0 else ""
+
+            return {
+                "id": addon.id,
+                "name": addon.name or release,
+                "releaseName": release,
+                "namespace": namespace,
+                "chart": chart,
+                "status": "installed",
+                "version": addon.version or "latest",
+                "valuesYaml": addon.valuesYaml or "",
+                "updatedAt": datetime.utcnow().isoformat() + "Z",
+                "notes": notes_text,
+                "details": (proc.stdout or "Helm release installed").strip().splitlines()[0] if proc.stdout else "Installed",
+                "logs": "\n".join(logs),
+            }
+        except subprocess.TimeoutExpired:
+            logs.append("[error] Helm command timed out.")
+            return {
+                "id": addon.id,
+                "name": addon.name or release,
+                "releaseName": release,
+                "namespace": namespace,
+                "chart": chart,
+                "status": "failed",
+                "version": addon.version,
+                "updatedAt": datetime.utcnow().isoformat() + "Z",
+                "details": f"Timed out installing {release} via Helm.",
+                "logs": "\n".join(logs),
+            }
+        except Exception as exc:
+            logs.append(f"[error] {exc}")
+            return {
+                "id": addon.id,
+                "name": addon.name or release,
+                "releaseName": release,
+                "namespace": namespace,
+                "chart": chart,
+                "status": "failed",
+                "version": addon.version,
+                "updatedAt": datetime.utcnow().isoformat() + "Z",
+                "details": str(exc),
+                "logs": "\n".join(logs),
+            }
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+async def install_community_addon(
+    conn: Any,
+    region: str,
+    cluster_name: str,
+    addon: AddonModel,
+    cluster_info: Optional[Dict[str, Any]] = None,
+) -> dict:
     """Install a community addon using Helm."""
-    # TODO: Implement Helm-based installation
-    # For now, return success without actual installation
-    return {"status": "success", "details": "Community add-on installation not yet implemented"}
+    return await asyncio.to_thread(_install_community_addon_sync, conn, region, cluster_name, addon, cluster_info)
 
 class VpcSelection(BaseModel):
     id: Optional[str] = ""
@@ -407,6 +1071,20 @@ class ClusterRequest(BaseModel):
     accountId: Optional[str] = None
     region: str
     vpc: Optional[VpcSelection] = None
+    amiType: Optional[str] = "amazon-linux-2023/x86_64/standard"
+    amiId: Optional[str] = None
+    amiManual: bool = False
+    createNodeGroup: bool = True
+    capacityType: str = "ON_DEMAND"
+    diskSize: int = 20
+    publicSubnets: Optional[List[str]] = []
+    privateSubnets: Optional[List[str]] = []
+    enableClusterLogs: bool = False
+    authenticationMode: str = "API_AND_CONFIG_MAP"
+    bootstrapClusterAdmin: bool = True
+    deletionProtection: bool = False
+    ipFamily: str = "ipv4"
+    serviceIpv4Cidr: Optional[str] = None
     environment: Optional[EnvironmentConfigModel] = None
     tags: Optional[List[TagModel]] = []
     addons: Optional[List[AddonModel]] = []
@@ -417,6 +1095,34 @@ class ClusterRequest(BaseModel):
     maxNodes: int = 3
     roleArn: Optional[str] = None
 
+
+class NodeGroupCreateRequest(BaseModel):
+    nodegroupName: str
+    amiType: str = "amazon-linux-2023/x86_64/standard"
+    amiId: Optional[str] = None
+    amiManual: bool = False
+    instanceTypes: List[str] = ["t3.medium"]
+    capacityType: str = "ON_DEMAND"
+    minSize: int = 1
+    desiredSize: int = 2
+    maxSize: int = 4
+    diskSize: int = 20
+    subnets: Optional[List[str]] = []
+    nodeRoleArn: Optional[str] = None
+
+
+class NodeGroupScaleRequest(BaseModel):
+    minSize: int = 1
+    desiredSize: int = 2
+    maxSize: int = 4
+
+class CommunityAddonInstallRequest(BaseModel):
+    addonId: str
+    name: Optional[str] = None
+    version: Optional[str] = None
+    valuesYaml: Optional[str] = None
+
+
 class ClusterResponse(BaseModel):
     name: str
     status: str
@@ -425,6 +1131,7 @@ class ClusterResponse(BaseModel):
     version: str
     endpoint: Optional[str] = None
     stateStatus: str
+    stateDifferences: List[str] = []
     createdAt: datetime
     deletedAt: Optional[datetime] = None
     deletedBy: Optional[str] = None  # 'aws-console' or 'tool'
@@ -434,11 +1141,10 @@ async def root():
     return {"message": "Tesserak | EKS Cluster Management API"}
 
 def _create_vpc_sync(conn: Any, payload: VpcCreateRequest) -> Dict[str, Any]:
-    ec2 = boto3.client(
+    ec2 = _pooled_boto_client(
         "ec2",
-        aws_access_key_id=conn.accessKey,
-        aws_secret_access_key=conn.secretKey,
-        region_name=payload.region or conn.region or "us-east-1",
+        conn,
+        region=payload.region or conn.region or "us-east-1",
         config=AWS_FAST_CFG,
     )
     vpc_cidr = (payload.cidr or "10.0.0.0/16").strip()
@@ -483,10 +1189,10 @@ def _create_vpc_sync(conn: Any, payload: VpcCreateRequest) -> Dict[str, Any]:
 
 
 @app.post("/api/vpc", dependencies=[Depends(require_auth_if_configured)])
-async def create_vpc(payload: VpcCreateRequest, x_user_email: str = Header(...)):
-    conn = await connection_manager.get_valid_connection(x_user_email)
-    if not conn:
-        raise HTTPException(status_code=400, detail="No valid AWS connection found.")
+async def create_vpc(payload: VpcCreateRequest, request: Request):
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:write")
+    conn = await _resolve_account_connection(tenant.user_email, payload.accountId, org_id=tenant.org_id)
     try:
         return await asyncio.to_thread(_create_vpc_sync, conn, payload)
     except Exception as e:
@@ -579,17 +1285,17 @@ def _resolve_cluster_subnets(ec2_client, vpc_id: Optional[str], availability_zon
     return selected
 
 
-def _create_eks_cluster_sync(conn: Any, cluster: ClusterRequest, user_email: str):
+def _create_eks_cluster_sync(
+    conn: Any,
+    cluster: ClusterRequest,
+    user_email: str,
+    org_id: Optional[str] = None,
+):
     region = cluster.region or conn.region or "us-east-1"
-    sess = boto3.Session(
-        aws_access_key_id=conn.accessKey,
-        aws_secret_access_key=conn.secretKey,
-        region_name=region,
-    )
-    sts_client = sess.client("sts", config=AWS_FAST_CFG)
-    eks_client = sess.client("eks", config=AWS_FAST_CFG)
-    ec2_client = sess.client("ec2", config=AWS_FAST_CFG)
-    iam_client = sess.client("iam", config=AWS_FAST_CFG)
+    sts_client = _pooled_boto_client("sts", conn, region=region, config=AWS_FAST_CFG)
+    eks_client = _pooled_boto_client("eks", conn, region=region, config=AWS_FAST_CFG)
+    ec2_client = _pooled_boto_client("ec2", conn, region=region, config=AWS_FAST_CFG)
+    iam_client = _pooled_boto_client("iam", conn, region=region, config=AWS_FAST_CFG)
 
     account_id = cluster.accountId or sts_client.get_caller_identity()["Account"]
 
@@ -609,7 +1315,8 @@ def _create_eks_cluster_sync(conn: Any, cluster: ClusterRequest, user_email: str
 
     vpc_id = cluster.vpc.id if cluster.vpc and cluster.vpc.id else None
     azs = env_cfg.availabilityZones if env_cfg else []
-    subnet_ids = _resolve_cluster_subnets(ec2_client, vpc_id, azs)
+    explicit_subnets = list(dict.fromkeys([s for s in ([*(cluster.publicSubnets or []), *(cluster.privateSubnets or [])]) if s]))
+    subnet_ids = explicit_subnets if len(explicit_subnets) >= 2 else _resolve_cluster_subnets(ec2_client, vpc_id, azs)
     role_arn = _resolve_eks_role_arn(iam_client, cluster.roleArn)
 
     tags_dict = {
@@ -624,19 +1331,51 @@ def _create_eks_cluster_sync(conn: Any, cluster: ClusterRequest, user_email: str
     create_payload = cluster.dict()
     create_payload["nodeGroupName"] = cluster.nodeGroupName or f"{cluster.name}-ng"
     initial_state = state_data.create_initial_state(create_payload, user_email)
-    state_manager.save_cluster_state(user_email, cluster.name, initial_state)
+    if org_id is not None:
+        state_manager.save_cluster_state(user_email, cluster.name, initial_state, org_id=org_id)
+    else:
+        state_manager.save_cluster_state(user_email, cluster.name, initial_state)
 
-    response = eks_client.create_cluster(
-        name=cluster.name,
-        version=k8s_version,
-        roleArn=role_arn,
-        resourcesVpcConfig={
+    auth_mode = (cluster.authenticationMode or "API_AND_CONFIG_MAP").strip().upper()
+    if auth_mode not in {"API", "API_AND_CONFIG_MAP", "CONFIG_MAP"}:
+        auth_mode = "API_AND_CONFIG_MAP"
+
+    ip_family = (cluster.ipFamily or "ipv4").strip().lower()
+    if ip_family not in {"ipv4", "ipv6"}:
+        ip_family = "ipv4"
+
+    net_cfg: Dict[str, Any] = {"ipFamily": ip_family}
+    if ip_family == "ipv4" and cluster.serviceIpv4Cidr and cluster.serviceIpv4Cidr.strip():
+        net_cfg["serviceIpv4Cidr"] = cluster.serviceIpv4Cidr.strip()
+
+    create_kwargs: Dict[str, Any] = {
+        "name": cluster.name,
+        "version": k8s_version,
+        "roleArn": role_arn,
+        "resourcesVpcConfig": {
             "subnetIds": subnet_ids,
             "endpointPublicAccess": pub_access,
             "endpointPrivateAccess": priv_access,
         },
-        tags=tags_dict,
-    )
+        "accessConfig": {
+            "bootstrapClusterCreatorAdminPermissions": bool(cluster.bootstrapClusterAdmin),
+            "authenticationMode": auth_mode,
+        },
+        "kubernetesNetworkConfig": net_cfg,
+        "deletionProtection": bool(cluster.deletionProtection),
+        "tags": tags_dict,
+    }
+    if cluster.enableClusterLogs:
+        create_kwargs["logging"] = {
+            "clusterLogging": [
+                {
+                    "types": ["api", "audit", "authenticator", "controllerManager", "scheduler"],
+                    "enabled": True,
+                }
+            ]
+        }
+
+    response = eks_client.create_cluster(**create_kwargs)
     aws_cluster = response["cluster"]
     aws_details = {
         "status": aws_cluster["status"],
@@ -646,7 +1385,10 @@ def _create_eks_cluster_sync(conn: Any, cluster: ClusterRequest, user_email: str
         "aws_response": aws_cluster,
     }
     updated_state = state_data.record_state_change(initial_state, "create", aws_details)
-    state_manager.save_cluster_state(user_email, cluster.name, updated_state)
+    if org_id is not None:
+        state_manager.save_cluster_state(user_email, cluster.name, updated_state, org_id=org_id)
+    else:
+        state_manager.save_cluster_state(user_email, cluster.name, updated_state)
     return account_id, region, aws_cluster
 
 
@@ -656,58 +1398,135 @@ async def _finalize_cluster_addons(
     cluster_name: str,
     addons: List[AddonModel],
     eks_version: str,
+    nodegroup_req: Optional[NodeGroupCreateRequest] = None,
+    user_email: str = "",
+    org_id: Optional[str] = None,
 ) -> None:
-    if not addons:
+    if not addons and not nodegroup_req:
         return
     try:
-        eks_client = boto3.client(
-            "eks",
-            aws_access_key_id=conn.accessKey,
-            aws_secret_access_key=conn.secretKey,
-            region_name=region,
-            config=AWS_FAST_CFG,
-        )
+        eks_client = _pooled_boto_client("eks", conn, region=region, config=AWS_FAST_CFG)
         await asyncio.to_thread(
             lambda: eks_client.get_waiter("cluster_active").wait(
                 name=cluster_name,
                 WaiterConfig={"Delay": 30, "MaxAttempts": 40},
             )
         )
+        cluster_info = await asyncio.to_thread(
+            lambda: eks_client.describe_cluster(name=cluster_name)["cluster"]
+        )
+        if nodegroup_req:
+            try:
+                await asyncio.to_thread(
+                    _create_nodegroup_sync,
+                    conn,
+                    cluster_name,
+                    nodegroup_req,
+                    user_email,
+                    region,
+                    org_id,
+                )
+                has_community = any(a.type != "aws" for a in addons)
+                if has_community:
+                    try:
+                        await asyncio.to_thread(
+                            lambda: eks_client.get_waiter("nodegroup_active").wait(
+                                clusterName=cluster_name,
+                                nodegroupName=nodegroup_req.nodegroupName,
+                                WaiterConfig={"Delay": 20, "MaxAttempts": 30},
+                            )
+                        )
+                    except Exception as wait_exc:
+                        logger.warning(f"Nodegroup waiter ended early for {cluster_name}: {wait_exc}")
+            except Exception as ng_exc:
+                logger.warning(f"Initial nodegroup creation skipped/failed for {cluster_name}: {ng_exc}")
+
+        community_results: List[Dict[str, Any]] = []
         for addon in addons:
             if addon.type == "aws":
                 await install_aws_addon(eks_client, cluster_name, addon, eks_version)
             else:
-                await install_community_addon(cluster_name, addon)
+                res = await install_community_addon(conn, region, cluster_name, addon, cluster_info)
+                community_results.append(res)
+
+        if user_email:
+            try:
+                ng_names = await asyncio.to_thread(
+                    lambda: eks_client.list_nodegroups(clusterName=cluster_name).get("nodegroups", [])
+                )
+                live_ngs = await asyncio.to_thread(
+                    lambda: [eks_client.describe_nodegroup(clusterName=cluster_name, nodegroupName=n)["nodegroup"] for n in ng_names[:20]]
+                )
+                curr = (
+                    state_manager.get_cluster_state(user_email, cluster_name, org_id=org_id)
+                    if org_id is not None
+                    else state_manager.get_cluster_state(user_email, cluster_name)
+                )
+                base_state = dict(curr.get("state", curr)) if curr else {"name": cluster_name, "region": region}
+                updated = state_data.record_state_change(
+                    base_state,
+                    "finalize_addons",
+                    {
+                        "status": cluster_info.get("status", "ACTIVE"),
+                        "version": cluster_info.get("version", eks_version),
+                        "endpoint": cluster_info.get("endpoint"),
+                        "nodeGroups": live_ngs,
+                        "communityAddons": community_results,
+                    },
+                )
+                if org_id is not None:
+                    state_manager.save_cluster_state(user_email, cluster_name, updated, org_id=org_id)
+                else:
+                    state_manager.save_cluster_state(user_email, cluster_name, updated)
+                invalidate_cluster_list_cache(user_email, org_id=org_id)
+            except Exception as sync_exc:
+                logger.warning(f"Post-finalize local state sync skipped for {cluster_name}: {sync_exc}")
     except Exception as exc:
-        logger.warning(f"Background addon installation skipped/failed for {cluster_name}: {exc}")
+        logger.warning(f"Background addon/nodegroup finalization skipped/failed for {cluster_name}: {exc}")
 
 
 @app.post("/clusters", response_model=ClusterResponse, dependencies=[Depends(require_auth_if_configured)])
-async def create_cluster(cluster: ClusterRequest, x_user_email: str = Header(...)):
+async def create_cluster(cluster: ClusterRequest, request: Request):
     try:
-        conn = await connection_manager.get_valid_connection(x_user_email)
-        if not conn:
-            raise HTTPException(
-                status_code=400,
-                detail="No valid AWS connection found. Please add AWS credentials in Integrations.",
-            )
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:write")
+        conn = await _resolve_account_connection(tenant.user_email, cluster.accountId, org_id=tenant.org_id)
 
         account_id, region, aws_cluster = await asyncio.to_thread(
             _create_eks_cluster_sync,
             conn,
             cluster,
-            x_user_email,
+            tenant.user_email,
+            tenant.org_id,
         )
-        invalidate_cluster_list_cache(x_user_email)
+        invalidate_cluster_list_cache(tenant.user_email, org_id=tenant.org_id)
 
-        if cluster.addons:
+        initial_ng_req = None
+        if cluster.createNodeGroup:
+            initial_ng_req = NodeGroupCreateRequest(
+                nodegroupName=cluster.nodeGroupName or f"{cluster.name}-ng",
+                amiType=cluster.amiType or "amazon-linux-2023/x86_64/standard",
+                amiId=cluster.amiId,
+                amiManual=bool(cluster.amiManual),
+                instanceTypes=[cluster.instanceType or "t3.medium"],
+                capacityType=(cluster.capacityType or "ON_DEMAND").upper(),
+                minSize=max(0, int(cluster.minNodes)),
+                desiredSize=max(1, int(cluster.desiredNodes)),
+                maxSize=max(1, int(cluster.maxNodes)),
+                diskSize=max(20, int(cluster.diskSize)),
+            )
+
+        if cluster.addons or initial_ng_req:
             asyncio.create_task(
                 _finalize_cluster_addons(
                     conn,
                     region,
                     cluster.name,
-                    cluster.addons,
-                    aws_cluster.get("version", "1.33"),
+                    cluster.addons or [],
+                    aws_cluster.get("version", "1.37"),
+                    nodegroup_req=initial_ng_req,
+                    user_email=tenant.user_email,
+                    org_id=tenant.org_id,
                 )
             )
 
@@ -726,27 +1545,45 @@ async def create_cluster(cluster: ClusterRequest, x_user_email: str = Header(...
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-def _list_clusters_sync(connection: Any, x_user_email: str, account_id: Optional[str] = None) -> List[ClusterResponse]:
+DELETED_CLUSTER_RETENTION_DAYS = 7
+
+
+def _parse_utc_naive(val: Any) -> Optional[datetime]:
+    """Normalize an ISO string or datetime object into a naive UTC datetime."""
+    if not val:
+        return None
+    try:
+        if isinstance(val, datetime):
+            dt = val
+        elif isinstance(val, str):
+            dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+        else:
+            return None
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
+    except Exception:
+        return None
+
+
+def _list_clusters_sync(
+    connection: Any,
+    x_user_email: str,
+    account_id: Optional[str] = None,
+    org_id: Optional[str] = None,
+) -> List[ClusterResponse]:
     region = connection.region or "us-east-1"
-    eks_client = boto3.client(
-        "eks",
-        aws_access_key_id=connection.accessKey,
-        aws_secret_access_key=connection.secretKey,
-        region_name=region,
-        config=AWS_FAST_CFG,
-    )
+    eks_client = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
     if not account_id:
-        sts_client = boto3.client(
-            "sts",
-            aws_access_key_id=connection.accessKey,
-            aws_secret_access_key=connection.secretKey,
-            region_name=region,
-            config=AWS_FAST_CFG,
-        )
+        sts_client = _pooled_boto_client("sts", connection, region=region, config=AWS_FAST_CFG)
         account_id = sts_client.get_caller_identity()["Account"]
 
     response = eks_client.list_clusters()
-    local_cluster_names = state_manager.list_user_clusters(x_user_email)
+    local_cluster_names = (
+        state_manager.list_user_clusters(x_user_email, org_id=org_id)
+        if org_id is not None
+        else state_manager.list_user_clusters(x_user_email)
+    )
     aws_cluster_names = response.get("clusters", [])
     all_cluster_names = sorted(set(local_cluster_names) | set(aws_cluster_names))
     if not all_cluster_names:
@@ -755,7 +1592,11 @@ def _list_clusters_sync(connection: Any, x_user_email: str, account_id: Optional
     current_time = datetime.utcnow()
 
     def _describe_one(cname: str) -> Optional[ClusterResponse]:
-        cstate = state_manager.get_cluster_state(x_user_email, cname)
+        cstate = (
+            state_manager.get_cluster_state(x_user_email, cname, org_id=org_id)
+            if org_id is not None
+            else state_manager.get_cluster_state(x_user_email, cname)
+        )
         if cstate:
             state = dict(cstate.get("state", cstate))
             if "name" not in state:
@@ -763,42 +1604,55 @@ def _list_clusters_sync(connection: Any, x_user_email: str, account_id: Optional
         else:
             state = {"name": cname, "_aws_only": True}
 
-        if state.get("deletedAt"):
-            deleted_at = datetime.fromisoformat(state["deletedAt"])
-            if (current_time - deleted_at).days > 7:
+        if state.get("deletedAt") and cname not in aws_cluster_names:
+            deleted_at = _parse_utc_naive(state["deletedAt"])
+            if deleted_at and (current_time - deleted_at) >= timedelta(days=DELETED_CLUSTER_RETENTION_DAYS):
+                try:
+                    if org_id is not None:
+                        state_manager.delete_cluster_state(x_user_email, cname, org_id=org_id)
+                    else:
+                        state_manager.delete_cluster_state(x_user_email, cname)
+                except Exception:
+                    pass
                 return None
 
-        local_eks = boto3.client(
-            "eks",
-            aws_access_key_id=connection.accessKey,
-            aws_secret_access_key=connection.secretKey,
-            region_name=region,
-            config=AWS_FAST_CFG,
-        )
+        local_eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
         try:
             cluster_info = local_eks.describe_cluster(name=cname)["cluster"]
+            try:
+                ng_names = local_eks.list_nodegroups(clusterName=cname).get("nodegroups", [])
+            except Exception:
+                ng_names = []
             aws_state = {
                 "status": cluster_info["status"],
                 "endpoint": cluster_info.get("endpoint"),
                 "version": cluster_info.get("version"),
+                "nodeGroups": [{"nodegroupName": n} for n in ng_names],
                 "aws_response": cluster_info,
             }
+            differences: List[str] = []
             if state.get("_aws_only"):
                 state_status = "missing_local"
+                differences = ["Cluster exists on AWS EKS; click Sync to import into local state"]
             else:
                 try:
-                    comparison = state_manager.compare_with_aws_state(x_user_email, cname, aws_state)
+                    comparison = (
+                        state_manager.compare_with_aws_state(x_user_email, cname, aws_state, org_id=org_id)
+                        if org_id is not None
+                        else state_manager.compare_with_aws_state(x_user_email, cname, aws_state)
+                    )
                     state_status = comparison["status"]
+                    differences = comparison.get("differences", [])
                     if state_status == "in_sync":
                         state_status = "synced"
                 except Exception:
                     state_status = "unknown"
 
-            raw_created = state.get("createdAt") or cluster_info.get("createdAt") or datetime.utcnow()
-            if isinstance(raw_created, str):
-                created_at_val = datetime.fromisoformat(raw_created.replace("Z", "+00:00"))
-            else:
-                created_at_val = raw_created
+            created_at_val = (
+                _parse_utc_naive(state.get("createdAt"))
+                or _parse_utc_naive(cluster_info.get("createdAt"))
+                or current_time
+            )
 
             return ClusterResponse(
                 name=cluster_info["name"],
@@ -808,15 +1662,34 @@ def _list_clusters_sync(connection: Any, x_user_email: str, account_id: Optional
                 version=cluster_info["version"],
                 endpoint=cluster_info.get("endpoint"),
                 stateStatus=state_status,
+                stateDifferences=differences,
                 createdAt=created_at_val,
-                deletedAt=state.get("deletedAt"),
-                deletedBy=state.get("deletedBy"),
+                deletedAt=None,
+                deletedBy=None,
             )
         except local_eks.exceptions.ResourceNotFoundException:
-            if not state.get("deletedAt"):
+            deleted_at = _parse_utc_naive(state.get("deletedAt"))
+            if not deleted_at:
+                deleted_at = current_time
                 state["deletedAt"] = current_time.isoformat()
-                state["deletedBy"] = "aws-console"
-                state_manager.save_cluster_state(x_user_email, cname, state)
+                state["deletedBy"] = (
+                    state.get("deletedBy")
+                    or state.get("deleteInitiatedBy")
+                    or "aws-console"
+                )
+                if org_id is not None:
+                    state_manager.save_cluster_state(x_user_email, cname, state, org_id=org_id)
+                else:
+                    state_manager.save_cluster_state(x_user_email, cname, state)
+            elif (current_time - deleted_at) >= timedelta(days=DELETED_CLUSTER_RETENTION_DAYS):
+                try:
+                    if org_id is not None:
+                        state_manager.delete_cluster_state(x_user_email, cname, org_id=org_id)
+                    else:
+                        state_manager.delete_cluster_state(x_user_email, cname)
+                except Exception:
+                    pass
+                return None
             return ClusterResponse(
                 name=cname,
                 status="NOT_AVAILABLE",
@@ -825,8 +1698,8 @@ def _list_clusters_sync(connection: Any, x_user_email: str, account_id: Optional
                 version=state.get("version", "unknown"),
                 endpoint=None,
                 stateStatus="deleted",
-                createdAt=datetime.fromisoformat(state["createdAt"]) if state.get("createdAt") else datetime.utcnow(),
-                deletedAt=datetime.fromisoformat(state["deletedAt"]) if state.get("deletedAt") else None,
+                createdAt=_parse_utc_naive(state.get("createdAt")) or current_time,
+                deletedAt=deleted_at,
                 deletedBy=state.get("deletedBy"),
             )
 
@@ -839,44 +1712,482 @@ def _list_clusters_sync(connection: Any, x_user_email: str, account_id: Optional
 
 
 @app.get("/clusters", response_model=List[ClusterResponse], dependencies=[Depends(require_auth_if_configured)])
-async def list_clusters(refresh: bool = False, x_user_email: str = Header(...)):
+async def list_clusters(
+    request: Request,
+    refresh: bool = False,
+    account_id: Optional[str] = None,
+):
     try:
-        cache_key = x_user_email.strip().lower()
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
+        cache_key = f"{tenant.org_id}::{(account_id or 'default').strip()}"
+        db_cache_key = f"eks_clusters::{cache_key}"
         if not refresh:
             cached = _CLUSTER_LIST_CACHE.get(cache_key)
             if cached and cached[0] > time.monotonic():
                 return cached[1]
+            try:
+                with get_db().session_scope() as session:
+                    db_row = session.get(MetadataCacheRecord, db_cache_key)
+                    if db_row and isinstance(db_row.payload_json, dict):
+                        ts = float(db_row.payload_json.get("_ts") or 0)
+                        items = db_row.payload_json.get("clusters")
+                        if isinstance(items, list) and (time.time() - ts) < 300.0:
+                            _CLUSTER_LIST_CACHE[cache_key] = (time.monotonic() + 60.0, items)
+                            return items
+            except Exception:
+                pass
 
-        connection = await connection_manager.get_valid_connection(x_user_email)
-        if not connection:
-            raise HTTPException(
-                status_code=400,
-                detail="No valid AWS connection found. Please add AWS credentials in the Connectors section.",
-            )
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
 
-        _, _, account_id = await connection_manager.test_connection(connection, use_cache=True)
-        clusters = await asyncio.to_thread(_list_clusters_sync, connection, x_user_email, account_id)
-        _CLUSTER_LIST_CACHE[cache_key] = (time.monotonic() + 20.0, clusters)
+        _, _, resolved_account_id = await connection_manager.test_connection(connection, use_cache=not refresh)
+        clusters = await asyncio.to_thread(
+            _list_clusters_sync,
+            connection,
+            tenant.user_email,
+            resolved_account_id,
+            tenant.org_id,
+        )
+        _CLUSTER_LIST_CACHE[cache_key] = (time.monotonic() + 60.0, clusters)
+        try:
+            serialized = [c.model_dump() if hasattr(c, "model_dump") else dict(c) for c in clusters]
+            with get_db().session_scope() as session:
+                db_row = session.get(MetadataCacheRecord, db_cache_key)
+                payload = {"_ts": time.time(), "clusters": serialized}
+                now_iso = datetime.now(timezone.utc).isoformat()
+                if db_row:
+                    db_row.payload_json = payload
+                    db_row.updated_at = now_iso
+                else:
+                    session.add(MetadataCacheRecord(cache_key=db_cache_key, payload_json=payload, updated_at=now_iso))
+        except Exception:
+            pass
         return clusters
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-def _get_cluster_details_sync(connection: Any, x_user_email: str, cluster_name: str, account_id: Optional[str] = None) -> Dict[str, Any]:
+_MEM_UNITS = {
+    "Ki": 1024,
+    "Mi": 1024 ** 2,
+    "Gi": 1024 ** 3,
+    "Ti": 1024 ** 4,
+    "Pi": 1024 ** 5,
+    "Ei": 1024 ** 6,
+    "K": 1000,
+    "k": 1000,
+    "M": 1000 ** 2,
+    "G": 1000 ** 3,
+    "T": 1000 ** 4,
+    "P": 1000 ** 5,
+    "E": 1000 ** 6,
+}
+
+
+def _parse_k8s_cpu_millicores(raw: Any) -> float:
+    if raw is None:
+        return 0.0
+    s = str(raw).strip()
+    if not s:
+        return 0.0
+    try:
+        if s.endswith("m"):
+            return float(s[:-1])
+        if s.endswith("n"):
+            return float(s[:-1]) / 1_000_000.0
+        return float(s) * 1000.0
+    except ValueError:
+        return 0.0
+
+
+def _parse_k8s_memory_bytes(raw: Any) -> int:
+    if raw is None:
+        return 0
+    s = str(raw).strip()
+    if not s:
+        return 0
+    for suffix, mult in _MEM_UNITS.items():
+        if s.endswith(suffix):
+            try:
+                return int(float(s[: -len(suffix)]) * mult)
+            except ValueError:
+                return 0
+    try:
+        return int(float(s))
+    except ValueError:
+        return 0
+
+
+def _derive_pod_display_status(pod: Dict[str, Any]) -> str:
+    meta = pod.get("metadata", {}) or {}
+    if meta.get("deletionTimestamp"):
+        return "Terminating"
+    status = pod.get("status", {}) or {}
+    for cs in (status.get("initContainerStatuses") or []) + (status.get("containerStatuses") or []):
+        waiting = (cs.get("state") or {}).get("waiting") or {}
+        if waiting.get("reason"):
+            return str(waiting["reason"])
+        terminated = (cs.get("state") or {}).get("terminated") or {}
+        if terminated.get("reason") and terminated.get("exitCode", 0) != 0:
+            return str(terminated["reason"])
+    return str(status.get("phase") or "Unknown")
+
+
+def _parse_container_state(raw_state: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not raw_state:
+        return None
+    if "running" in raw_state:
+        r = raw_state["running"] or {}
+        return {"status": "Running", "startedAt": r.get("startedAt")}
+    if "waiting" in raw_state:
+        w = raw_state["waiting"] or {}
+        return {"status": "Waiting", "reason": w.get("reason"), "message": w.get("message")}
+    if "terminated" in raw_state:
+        t = raw_state["terminated"] or {}
+        return {
+            "status": "Terminated",
+            "reason": t.get("reason"),
+            "message": t.get("message"),
+            "exitCode": t.get("exitCode"),
+            "startedAt": t.get("startedAt"),
+            "finishedAt": t.get("finishedAt"),
+        }
+    return None
+
+
+def _build_container_details(
+    specs: List[Dict[str, Any]],
+    statuses: List[Dict[str, Any]],
+    *,
+    is_init: bool = False,
+) -> List[Dict[str, Any]]:
+    status_by_name = {s.get("name"): s for s in (statuses or []) if s.get("name")}
+    out: List[Dict[str, Any]] = []
+    for c in specs or []:
+        cname = c.get("name") or ""
+        cs = status_by_name.get(cname, {})
+        res = c.get("resources") or {}
+        out.append({
+            "name": cname,
+            "isInit": is_init,
+            "image": cs.get("image") or c.get("image"),
+            "imagePullPolicy": c.get("imagePullPolicy"),
+            "imageId": cs.get("imageID"),
+            "containerId": cs.get("containerID"),
+            "ready": bool(cs.get("ready", False)),
+            "started": bool(cs.get("started", False)),
+            "restartCount": int(cs.get("restartCount") or 0),
+            "state": _parse_container_state(cs.get("state")),
+            "lastState": _parse_container_state(cs.get("lastState")),
+            "ports": c.get("ports") or [],
+            "requests": res.get("requests") or {},
+            "limits": res.get("limits") or {},
+            "volumeMounts": c.get("volumeMounts") or [],
+            "envNames": [e.get("name") for e in (c.get("env") or []) if e.get("name")],
+            "command": c.get("command") or [],
+            "args": c.get("args") or [],
+        })
+    return out
+
+
+def _extract_pod_summary(pod: Dict[str, Any]) -> Dict[str, Any]:
+    meta = pod.get("metadata", {}) or {}
+    spec = pod.get("spec", {}) or {}
+    status = pod.get("status", {}) or {}
+    c_statuses = status.get("containerStatuses") or []
+    init_statuses = status.get("initContainerStatuses") or []
+    total_containers = len(spec.get("containers") or [])
+    ready_containers = sum(1 for c in c_statuses if c.get("ready"))
+    restarts = sum(int(c.get("restartCount") or 0) for c in c_statuses)
+
+    conditions = status.get("conditions") or []
+    ready_cond = next((cond for cond in conditions if cond.get("type") == "Ready"), None)
+    last_transition = (ready_cond or {}).get("lastTransitionTime") or max(
+        (str(cond.get("lastTransitionTime") or "") for cond in conditions),
+        default="",
+    ) or None
+
+    controlled_by = [
+        {"kind": ref.get("kind"), "name": ref.get("name"), "uid": ref.get("uid")}
+        for ref in (meta.get("ownerReferences") or [])
+        if ref.get("kind") or ref.get("name")
+    ]
+    volumes = [
+        {
+            "name": v.get("name"),
+            "source": next((k for k in v.keys() if k != "name"), "volume"),
+        }
+        for v in (spec.get("volumes") or [])
+    ]
+
+    raw_meta = {k: v for k, v in meta.items() if k != "managedFields"}
+    raw_clean = {"kind": pod.get("kind") or "Pod", "apiVersion": pod.get("apiVersion") or "v1", "metadata": raw_meta, "spec": spec, "status": status}
+
+    return {
+        "name": meta.get("name") or "",
+        "namespace": meta.get("namespace") or "default",
+        "uid": meta.get("uid"),
+        "status": _derive_pod_display_status(pod),
+        "phase": status.get("phase") or "Unknown",
+        "ready": f"{ready_containers}/{total_containers}" if total_containers else "0/0",
+        "restarts": restarts,
+        "podIp": status.get("podIP"),
+        "hostIp": status.get("hostIP"),
+        "nodeName": spec.get("nodeName"),
+        "createdAt": meta.get("creationTimestamp"),
+        "lastTransitionTime": last_transition,
+        "controlledBy": controlled_by,
+        "qosClass": status.get("qosClass"),
+        "serviceAccountName": spec.get("serviceAccountName") or spec.get("serviceAccount"),
+        "restartPolicy": spec.get("restartPolicy"),
+        "terminationGracePeriodSeconds": spec.get("terminationGracePeriodSeconds"),
+        "labels": meta.get("labels") or {},
+        "annotations": meta.get("annotations") or {},
+        "conditions": conditions,
+        "volumes": volumes,
+        "containers": _build_container_details(spec.get("containers") or [], c_statuses, is_init=False),
+        "initContainers": _build_container_details(spec.get("initContainers") or [], init_statuses, is_init=True),
+        "raw": raw_clean,
+    }
+
+
+def _fetch_k8s_runtime_sync(
+    conn: Any,
+    cluster_name: str,
+    cluster_info: Dict[str, Any],
+    region: str,
+) -> tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]], Optional[str]]:
+    """Query live Kubernetes Nodes and Pods via scoped EKS IAM kubeconfig."""
+    if cluster_info.get("status") != "ACTIVE":
+        return {}, [], None
+    endpoint = cluster_info.get("endpoint")
+    ca_data = (cluster_info.get("certificateAuthority") or {}).get("data")
+    if not endpoint or not ca_data:
+        return {}, [], None
+
+    tmpdir = tempfile.mkdtemp(prefix="tesserak_k8s_")
+    try:
+        kc_path = Path(tmpdir) / "kubeconfig"
+        kc_path.write_text(build_eks_kubeconfig_yaml(cluster_name, endpoint, ca_data, region))
+        env = _pip_cli_env(build_eks_cli_env(conn, kc_path, region))
+        proc = subprocess.run(
+            ["kubectl", "--kubeconfig", str(kc_path), "get", "nodes,pods", "-A", "-o", "json"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip().splitlines()
+            msg = err[-1] if err else "Unable to query Kubernetes API"
+            return {}, [], msg
+        data = json.loads(proc.stdout or "{}")
+        nodes_by_key: Dict[str, Dict[str, Any]] = {}
+        pods: List[Dict[str, Any]] = []
+        for item in data.get("items") or []:
+            kind = item.get("kind")
+            if kind == "Node":
+                kname = (item.get("metadata") or {}).get("name")
+                if kname:
+                    nodes_by_key[kname] = item
+            elif kind == "Pod":
+                pods.append(_extract_pod_summary(item))
+        pods.sort(key=lambda p: str(p.get("createdAt") or ""), reverse=True)
+        return nodes_by_key, pods, None
+    except FileNotFoundError:
+        return {}, [], "kubectl CLI not installed on backend host"
+    except subprocess.TimeoutExpired:
+        return {}, [], "Timed out querying Kubernetes API for nodes and pods"
+    except Exception as exc:
+        return {}, [], f"Kubernetes API query skipped: {exc}"
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _merge_nodes_and_compute_allocations(
+    ec2_nodes: List[Dict[str, Any]],
+    k8s_nodes_map: Dict[str, Dict[str, Any]],
+    pods: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Combine AWS EC2 instance data with Kubernetes node status, capacity allocation, conditions, labels & raw JSON."""
+    pods_by_node: Dict[str, List[Dict[str, Any]]] = {}
+    for p in pods:
+        nname = p.get("nodeName")
+        if nname:
+            pods_by_node.setdefault(nname, []).append(p)
+
+    # Index Kubernetes nodes by EC2 instanceId and private IP for exact matching
+    k8s_by_instance: Dict[str, Dict[str, Any]] = {}
+    k8s_by_ip: Dict[str, Dict[str, Any]] = {}
+    matched_k8s_names: set[str] = set()
+    for kname, knode in k8s_nodes_map.items():
+        prov_id = str((knode.get("spec") or {}).get("providerID") or "")
+        if "/" in prov_id:
+            inst_id = prov_id.rsplit("/", 1)[-1]
+            if inst_id.startswith("i-"):
+                k8s_by_instance[inst_id] = knode
+        for addr in (knode.get("status") or {}).get("addresses") or []:
+            if addr.get("type") == "InternalIP" and addr.get("address"):
+                k8s_by_ip[str(addr["address"])] = knode
+
+    def _enrich_one(ec2_item: Dict[str, Any], knode: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        node = dict(ec2_item)
+        if not knode:
+            return node
+        meta = dict(knode.get("metadata") or {})
+        meta.pop("managedFields", None)
+        spec = knode.get("spec") or {}
+        status = knode.get("status") or {}
+        node_info = status.get("nodeInfo") or {}
+        conditions = status.get("conditions") or []
+        ready_cond = next((c for c in conditions if c.get("type") == "Ready"), {})
+        kname = meta.get("name") or ""
+        if kname:
+            matched_k8s_names.add(kname)
+
+        cap = status.get("capacity") or {}
+        alloc = status.get("allocatable") or {}
+        node_pods = pods_by_node.get(kname, [])
+        active_node_pods = [p for p in node_pods if p.get("phase") not in ("Succeeded", "Failed")]
+
+        req_cpu_mc = 0.0
+        req_mem_bytes = 0
+        for p in active_node_pods:
+            for c in p.get("containers") or []:
+                reqs = c.get("requests") or {}
+                req_cpu_mc += _parse_k8s_cpu_millicores(reqs.get("cpu"))
+                req_mem_bytes += _parse_k8s_memory_bytes(reqs.get("memory"))
+
+        cap_cpu_mc = _parse_k8s_cpu_millicores(cap.get("cpu"))
+        alloc_cpu_mc = _parse_k8s_cpu_millicores(alloc.get("cpu"))
+        cap_mem_bytes = _parse_k8s_memory_bytes(cap.get("memory"))
+        alloc_mem_bytes = _parse_k8s_memory_bytes(alloc.get("memory"))
+        cap_ephem_bytes = _parse_k8s_memory_bytes(cap.get("ephemeral-storage"))
+        alloc_ephem_bytes = _parse_k8s_memory_bytes(alloc.get("ephemeral-storage"))
+        max_pods = int(float(alloc.get("pods") or cap.get("pods") or 0))
+        used_pods = len(active_node_pods)
+
+        labels = meta.get("labels") or {}
+        if not node.get("nodegroupName") or node.get("nodegroupName") == "—":
+            node["nodegroupName"] = labels.get("eks.amazonaws.com/nodegroup", "—")
+        if not node.get("capacityType"):
+            node["capacityType"] = labels.get("eks.amazonaws.com/capacityType", "ON_DEMAND")
+        if not node.get("instanceType") and labels.get("node.kubernetes.io/instance-type"):
+            node["instanceType"] = labels["node.kubernetes.io/instance-type"]
+
+        raw_clean = {
+            "apiVersion": knode.get("apiVersion", "v1"),
+            "kind": knode.get("kind", "Node"),
+            "metadata": meta,
+            "spec": spec,
+            "status": status,
+        }
+
+        node.update({
+            "nodeName": kname,
+            "k8sStatus": "Ready" if ready_cond.get("status") == "True" else ("NotReady" if ready_cond else "Unknown"),
+            "createdAt": meta.get("creationTimestamp") or node.get("launchTime"),
+            "lastTransitionTime": ready_cond.get("lastTransitionTime"),
+            "kernelVersion": node_info.get("kernelVersion"),
+            "osImage": node_info.get("osImage"),
+            "operatingSystem": node_info.get("operatingSystem"),
+            "architecture": node_info.get("architecture") or node.get("architecture"),
+            "containerRuntimeVersion": node_info.get("containerRuntimeVersion"),
+            "kubeletVersion": node_info.get("kubeletVersion"),
+            "kubeProxyVersion": node_info.get("kubeProxyVersion"),
+            "providerID": spec.get("providerID"),
+            "podCIDRs": spec.get("podCIDRs") or [],
+            "capacity": cap,
+            "allocatable": alloc,
+            "allocation": {
+                "cpu": {
+                    "capacityMillicores": round(cap_cpu_mc),
+                    "allocatableMillicores": round(alloc_cpu_mc),
+                    "systemReservedMillicores": max(0, round(cap_cpu_mc - alloc_cpu_mc)),
+                    "workloadReservedMillicores": round(req_cpu_mc),
+                    "availableMillicores": max(0, round(alloc_cpu_mc - req_cpu_mc)),
+                },
+                "memory": {
+                    "capacityBytes": cap_mem_bytes,
+                    "allocatableBytes": alloc_mem_bytes,
+                    "systemReservedBytes": max(0, cap_mem_bytes - alloc_mem_bytes),
+                    "workloadReservedBytes": req_mem_bytes,
+                    "availableBytes": max(0, alloc_mem_bytes - req_mem_bytes),
+                },
+                "pods": {
+                    "max": max_pods,
+                    "used": used_pods,
+                    "available": max(0, max_pods - used_pods),
+                },
+                "ephemeralStorage": {
+                    "capacityBytes": cap_ephem_bytes,
+                    "allocatableBytes": alloc_ephem_bytes,
+                    "systemReservedBytes": max(0, cap_ephem_bytes - alloc_ephem_bytes),
+                    "availableBytes": alloc_ephem_bytes,
+                },
+            },
+            "conditions": conditions,
+            "taints": spec.get("taints") or [],
+            "labels": labels,
+            "annotations": meta.get("annotations") or {},
+            "addresses": status.get("addresses") or [],
+            "podCount": len(node_pods),
+            "rawNode": raw_clean,
+        })
+        return node
+
+    merged: List[Dict[str, Any]] = []
+    for ec2_item in ec2_nodes:
+        knode = k8s_by_instance.get(str(ec2_item.get("instanceId") or "")) or k8s_by_ip.get(
+            str(ec2_item.get("privateIpAddress") or "")
+        )
+        merged.append(_enrich_one(ec2_item, knode))
+
+    # Append Kubernetes nodes that don't match an EC2 instance (e.g., EKS Auto Mode / Karpenter / Fargate)
+    for kname, knode in k8s_nodes_map.items():
+        if kname not in matched_k8s_names:
+            prov_id = str((knode.get("spec") or {}).get("providerID") or "")
+            inst_id = prov_id.rsplit("/", 1)[-1] if "/" in prov_id else kname
+            labels = (knode.get("metadata") or {}).get("labels") or {}
+            addrs = (knode.get("status") or {}).get("addresses") or []
+            priv_ip = next((a.get("address") for a in addrs if a.get("type") == "InternalIP"), None)
+            pub_ip = next((a.get("address") for a in addrs if a.get("type") == "ExternalIP"), None)
+            stub = {
+                "instanceId": inst_id,
+                "name": kname,
+                "nodegroupName": labels.get("eks.amazonaws.com/nodegroup", "—"),
+                "instanceType": labels.get("node.kubernetes.io/instance-type"),
+                "availabilityZone": labels.get("topology.kubernetes.io/zone"),
+                "privateIpAddress": priv_ip,
+                "publicIpAddress": pub_ip,
+                "state": "running",
+            }
+            merged.append(_enrich_one(stub, knode))
+
+    return merged
+
+
+def _get_cluster_details_sync(
+    connection: Any,
+    x_user_email: str,
+    cluster_name: str,
+    account_id: Optional[str] = None,
+    org_id: Optional[str] = None,
+) -> Dict[str, Any]:
     region = connection.region or "us-east-1"
-    sess = boto3.Session(
-        aws_access_key_id=connection.accessKey,
-        aws_secret_access_key=connection.secretKey,
-        region_name=region,
-    )
-    eks = sess.client("eks", config=AWS_FAST_CFG)
-    ec2 = sess.client("ec2", config=AWS_FAST_CFG)
+    eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
+    ec2 = _pooled_boto_client("ec2", connection, region=region, config=AWS_FAST_CFG)
 
     if not account_id:
-        account_id = sess.client("sts", config=AWS_FAST_CFG).get_caller_identity()["Account"]
+        account_id = _pooled_boto_client("sts", connection, region=region, config=AWS_FAST_CFG).get_caller_identity()["Account"]
 
-    local_wrapper = state_manager.get_cluster_state(x_user_email, cluster_name)
+    local_wrapper = (
+        state_manager.get_cluster_state(x_user_email, cluster_name, org_id=org_id)
+        if org_id is not None
+        else state_manager.get_cluster_state(x_user_email, cluster_name)
+    )
     local_state = dict(local_wrapper.get("state", local_wrapper)) if local_wrapper else None
 
     try:
@@ -896,6 +2207,8 @@ def _get_cluster_details_sync(connection: Any, x_user_email: str, cluster_name: 
                     "cluster": None,
                     "networking": {},
                     "nodegroups": [],
+                    "workerNodes": [],
+                    "pods": [],
                     "fargateProfiles": [],
                     "addons": [],
                     "updateHistory": [],
@@ -911,6 +2224,7 @@ def _get_cluster_details_sync(connection: Any, x_user_email: str, cluster_name: 
             )
         )
 
+    _cache_cluster_endpoint_info(connection, region, cluster_name, cluster_info, org_id=org_id)
     aws_region = cluster_info["arn"].split(":")[3]
     vpc_cfg = cluster_info.get("resourcesVpcConfig", {})
     vpc_id = vpc_cfg.get("vpcId")
@@ -921,31 +2235,80 @@ def _get_cluster_details_sync(connection: Any, x_user_email: str, cluster_name: 
         ng_names = eks.list_nodegroups(clusterName=cluster_name).get("nodegroups", [])
         if not ng_names:
             return []
-        local_eks = boto3.client("eks", aws_access_key_id=connection.accessKey, aws_secret_access_key=connection.secretKey, region_name=region, config=AWS_FAST_CFG)
-        return [local_eks.describe_nodegroup(clusterName=cluster_name, nodegroupName=n)["nodegroup"] for n in ng_names[:20]]
+        local_eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
+        results = []
+        for n in ng_names[:20]:
+            ng = local_eks.describe_nodegroup(clusterName=cluster_name, nodegroupName=n)["nodegroup"]
+            ng_updates = []
+            try:
+                upd_ids = local_eks.list_updates(name=cluster_name, nodegroupName=n).get("updateIds", [])
+                for uid in upd_ids[:10]:
+                    ng_updates.append(
+                        local_eks.describe_update(name=cluster_name, nodegroupName=n, updateId=uid)["update"]
+                    )
+                ng_updates.sort(key=lambda u: str(u.get("createdAt", "")), reverse=True)
+            except Exception:
+                ng_updates = []
+            ng["updateHistory"] = ng_updates
+            results.append(ng)
+        return results
 
     def _fetch_addons():
         addon_names = eks.list_addons(clusterName=cluster_name).get("addons", [])
         if not addon_names:
             return []
-        local_eks = boto3.client("eks", aws_access_key_id=connection.accessKey, aws_secret_access_key=connection.secretKey, region_name=region, config=AWS_FAST_CFG)
+        local_eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
         return [local_eks.describe_addon(clusterName=cluster_name, addonName=a)["addon"] for a in addon_names[:25]]
 
     def _fetch_fargate():
         fp_names = eks.list_fargate_profiles(clusterName=cluster_name).get("fargateProfileNames", [])
         if not fp_names:
             return []
-        local_eks = boto3.client("eks", aws_access_key_id=connection.accessKey, aws_secret_access_key=connection.secretKey, region_name=region, config=AWS_FAST_CFG)
+        local_eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
         return [local_eks.describe_fargate_profile(clusterName=cluster_name, fargateProfileName=f)["fargateProfile"] for f in fp_names[:10]]
 
     def _fetch_updates():
         upd_ids = eks.list_updates(name=cluster_name).get("updateIds", [])
         if not upd_ids:
             return []
-        local_eks = boto3.client("eks", aws_access_key_id=connection.accessKey, aws_secret_access_key=connection.secretKey, region_name=region, config=AWS_FAST_CFG)
+        local_eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
         updates = [local_eks.describe_update(name=cluster_name, updateId=uid)["update"] for uid in upd_ids[:15]]
         updates.sort(key=lambda u: str(u.get("createdAt", "")), reverse=True)
         return updates
+
+    def _fetch_worker_nodes():
+        try:
+            local_ec2 = _pooled_boto_client("ec2", connection, region=region, config=AWS_FAST_CFG)
+            resp = local_ec2.describe_instances(
+                Filters=[
+                    {"Name": "tag:eks:cluster-name", "Values": [cluster_name]},
+                    {"Name": "instance-state-name", "Values": ["pending", "running", "stopping", "stopped"]},
+                ]
+            )
+            nodes = []
+            for res in resp.get("Reservations", []):
+                for inst in res.get("Instances", []):
+                    tags = {t.get("Key", ""): t.get("Value", "") for t in inst.get("Tags", [])}
+                    nodes.append({
+                        "instanceId": inst.get("InstanceId"),
+                        "name": tags.get("Name") or inst.get("InstanceId"),
+                        "nodegroupName": tags.get("eks:nodegroup-name", "—"),
+                        "instanceType": inst.get("InstanceType"),
+                        "capacityType": "SPOT" if inst.get("InstanceLifecycle") == "spot" else "ON_DEMAND",
+                        "availabilityZone": inst.get("Placement", {}).get("AvailabilityZone"),
+                        "subnetId": inst.get("SubnetId"),
+                        "vpcId": inst.get("VpcId"),
+                        "amiId": inst.get("ImageId"),
+                        "architecture": inst.get("Architecture"),
+                        "privateDnsName": inst.get("PrivateDnsName"),
+                        "privateIpAddress": inst.get("PrivateIpAddress"),
+                        "publicIpAddress": inst.get("PublicIpAddress"),
+                        "state": inst.get("State", {}).get("Name", "unknown"),
+                        "launchTime": inst.get("LaunchTime"),
+                    })
+            return nodes
+        except Exception:
+            return []
 
     def _fetch_networking():
         vpc_details = {}
@@ -975,6 +2338,7 @@ def _get_cluster_details_sync(connection: Any, x_user_email: str, cluster_name: 
                         "cidrBlock": sub.get("CidrBlock"),
                         "availabilityZone": sub.get("AvailabilityZone"),
                         "mapPublicIpOnLaunch": sub.get("MapPublicIpOnLaunch", False),
+                        "isPublic": bool(sub.get("MapPublicIpOnLaunch", False)) or ("public" in sname.lower()),
                         "availableIpAddressCount": sub.get("AvailableIpAddressCount"),
                     })
             except Exception:
@@ -1002,18 +2366,140 @@ def _get_cluster_details_sync(connection: Any, x_user_email: str, cluster_name: 
             "kubernetesNetworkConfig": cluster_info.get("kubernetesNetworkConfig", {}),
         }
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    def _fetch_k8s():
+        return _fetch_k8s_runtime_sync(connection, cluster_name, cluster_info, aws_region)
+
+    def _fetch_helm_releases():
+        if cluster_info.get("status") != "ACTIVE":
+            return []
+        helm_bin = _resolve_helm_binary()
+        endpoint = cluster_info.get("endpoint")
+        ca_data = (cluster_info.get("certificateAuthority") or {}).get("data")
+        if not helm_bin or not endpoint or not ca_data:
+            return []
+        tmpdir = tempfile.mkdtemp(prefix="tesserak_hl_")
+        try:
+            tmp_path = Path(tmpdir)
+            kc_path = tmp_path / "kubeconfig"
+            kc_path.write_text(build_eks_kubeconfig_yaml(cluster_name, endpoint, ca_data, aws_region))
+            env = _isolated_helm_env(connection, kc_path, aws_region, tmp_path)
+            proc = subprocess.run(
+                [helm_bin, "list", "-A", "-o", "json", "--kubeconfig", str(kc_path)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env=env,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return []
+            items = json.loads(proc.stdout or "[]")
+            return items if isinstance(items, list) else []
+        except Exception:
+            return []
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
         f_ng = pool.submit(_fetch_nodegroups)
         f_ad = pool.submit(_fetch_addons)
         f_fg = pool.submit(_fetch_fargate)
         f_up = pool.submit(_fetch_updates)
         f_net = pool.submit(_fetch_networking)
+        f_nodes = pool.submit(_fetch_worker_nodes)
+        f_k8s = pool.submit(_fetch_k8s)
+        f_helm = pool.submit(_fetch_helm_releases)
 
         nodegroups = f_ng.result()
         addons = f_ad.result()
         fargate_profiles = f_fg.result()
         updates = f_up.result()
         networking = f_net.result()
+        ec2_nodes = f_nodes.result()
+        k8s_nodes_map, pods, k8s_warning = f_k8s.result()
+        helm_releases = f_helm.result()
+
+    # Build unified Community / Helm add-ons view combining live Helm releases + tracked/requested add-ons
+    live_by_name = {str(rel.get("name") or "").lower(): rel for rel in helm_releases}
+    tracked_results = {str(r.get("id") or "").lower(): r for r in (local_state or {}).get("communityAddons", []) if isinstance(r, dict)}
+    requested_comm = [
+        a for a in (((local_state or {}).get("desiredState") or {}).get("addons") or [])
+        if isinstance(a, dict) and a.get("type") == "community"
+    ]
+    community_addons: List[Dict[str, Any]] = []
+    seen_comm_ids: set = set()
+    for a in requested_comm:
+        aid = str(a.get("id") or "")
+        cfg = _COMMUNITY_ADDON_REPOS.get(aid, {})
+        preset = _COMMUNITY_ADDON_PRESETS.get(aid, {})
+        rel_name = str(cfg.get("release") or aid).lower()
+        live = live_by_name.get(rel_name) or live_by_name.get(aid.lower())
+        tracked = tracked_results.get(aid.lower())
+        seen_comm_ids.add(rel_name)
+        if live:
+            community_addons.append({
+                "id": aid,
+                "name": a.get("name") or aid,
+                "releaseName": live.get("name"),
+                "namespace": live.get("namespace"),
+                "chart": live.get("chart"),
+                "version": live.get("app_version") or live.get("chart") or a.get("version"),
+                "requestedVersion": a.get("version"),
+                "status": str(live.get("status") or "deployed").upper(),
+                "source": "helm-live",
+                "details": live.get("updated") or (tracked or {}).get("details") or "",
+                "logs": (tracked or {}).get("logs") or "",
+                "notes": (tracked or {}).get("notes") or "",
+                "valuesYaml": (tracked or {}).get("valuesYaml") or "",
+                "presetValuesYaml": preset.get("presetValuesYaml") or "",
+                "accessHints": preset.get("accessHints") or [],
+            })
+        else:
+            hist = _latest_addon_history_entry(local_state or {}, aid)
+            community_addons.append({
+                "id": aid,
+                "name": a.get("name") or aid,
+                "releaseName": cfg.get("release") or aid,
+                "namespace": cfg.get("namespace") or "kube-system",
+                "chart": cfg.get("chart") or aid,
+                "version": a.get("version"),
+                "requestedVersion": a.get("version"),
+                "status": str((tracked or {}).get("status") or "NOT_INSTALLED").upper(),
+                "source": "requested",
+                "details": (tracked or {}).get("details") or hist.get("details") or "Selected during setup; click Install via Helm to deploy onto cluster.",
+                "logs": (tracked or {}).get("logs") or hist.get("logs") or "",
+                "notes": (tracked or {}).get("notes") or "",
+                "valuesYaml": (tracked or {}).get("valuesYaml") or "",
+                "presetValuesYaml": preset.get("presetValuesYaml") or "",
+                "accessHints": preset.get("accessHints") or [],
+            })
+    for rel in helm_releases:
+        rname = str(rel.get("name") or "").lower()
+        if rname and rname not in seen_comm_ids:
+            matched_id = next(
+                (k for k, v in _COMMUNITY_ADDON_REPOS.items() if str(v.get("release") or k).lower() == rname),
+                rname,
+            )
+            tracked = tracked_results.get(matched_id.lower())
+            preset = _COMMUNITY_ADDON_PRESETS.get(matched_id, {})
+            community_addons.append({
+                "id": matched_id,
+                "name": rel.get("name"),
+                "releaseName": rel.get("name"),
+                "namespace": rel.get("namespace"),
+                "chart": rel.get("chart"),
+                "version": rel.get("app_version") or rel.get("chart"),
+                "status": str(rel.get("status") or "deployed").upper(),
+                "source": "helm-live",
+                "details": rel.get("updated") or "",
+                "logs": (tracked or {}).get("logs") or "",
+                "notes": (tracked or {}).get("notes") or "",
+                "valuesYaml": (tracked or {}).get("valuesYaml") or "",
+                "presetValuesYaml": preset.get("presetValuesYaml") or "",
+                "accessHints": preset.get("accessHints") or [],
+            })
+
+    worker_nodes = _merge_nodes_and_compute_allocations(ec2_nodes, k8s_nodes_map, pods)
 
     aws_state = {
         "status": cluster_info["status"],
@@ -1025,7 +2511,11 @@ def _get_cluster_details_sync(connection: Any, x_user_email: str, cluster_name: 
         state_status = "missing_local"
         differences = ["missing_local_state"]
     else:
-        comparison = state_manager.compare_with_aws_state(x_user_email, cluster_name, aws_state)
+        comparison = (
+            state_manager.compare_with_aws_state(x_user_email, cluster_name, aws_state, org_id=org_id)
+            if org_id is not None
+            else state_manager.compare_with_aws_state(x_user_email, cluster_name, aws_state)
+        )
         state_status = "synced" if comparison.get("status") == "in_sync" else comparison.get("status", "unknown")
         differences = comparison.get("differences", [])
 
@@ -1055,8 +2545,12 @@ def _get_cluster_details_sync(connection: Any, x_user_email: str, cluster_name: 
         },
         "networking": networking,
         "nodegroups": nodegroups,
+        "workerNodes": worker_nodes,
+        "pods": pods,
+        "k8sRuntimeWarning": k8s_warning,
         "fargateProfiles": fargate_profiles,
         "addons": addons,
+        "communityAddons": community_addons,
         "updateHistory": updates,
         "localState": {
             "lastUpdated": local_wrapper.get("last_updated") if local_wrapper else None,
@@ -1070,21 +2564,23 @@ def _get_cluster_details_sync(connection: Any, x_user_email: str, cluster_name: 
 
 
 @app.get("/clusters/{cluster_name}", dependencies=[Depends(require_auth_if_configured)])
-async def get_cluster_details(cluster_name: str, x_user_email: str = Header(...)):
+async def get_cluster_details(
+    cluster_name: str,
+    request: Request,
+    account_id: Optional[str] = None,
+):
     try:
-        connection = await connection_manager.get_valid_connection(x_user_email)
-        if not connection:
-            raise HTTPException(
-                status_code=400,
-                detail="No valid AWS connection found. Please add AWS credentials in Integrations.",
-            )
-        _, _, account_id = await connection_manager.test_connection(connection, use_cache=True)
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+        _, _, resolved_account_id = await connection_manager.test_connection(connection, use_cache=True)
         return await asyncio.to_thread(
             _get_cluster_details_sync,
             connection,
-            x_user_email,
+            tenant.user_email,
             cluster_name,
-            account_id,
+            resolved_account_id,
+            tenant.org_id,
         )
     except HTTPException:
         raise
@@ -1092,19 +2588,488 @@ async def get_cluster_details(cluster_name: str, x_user_email: str = Header(...)
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.delete("/clusters/{cluster_name}", dependencies=[Depends(require_auth_if_configured)])
-async def delete_cluster(cluster_name: str, x_user_email: str = Header(...)):
+def _resolve_eks_node_role_arn(iam_client: Any, explicit_role: Optional[str] = None) -> str:
+    if explicit_role and explicit_role.strip():
+        return explicit_role.strip()
+    env_role = os.getenv("EKS_NODE_ROLE_ARN", "").strip()
+    if env_role:
+        return env_role
+
+    candidates = []
+    for role in iam_client.list_roles(MaxItems=200).get("Roles", []):
+        arn = role.get("Arn", "")
+        if "/aws-service-role/" in arn:
+            continue
+        doc = json.dumps(role.get("AssumeRolePolicyDocument", {}))
+        if "ec2.amazonaws.com" in doc:
+            candidates.append((role.get("RoleName", ""), arn))
+
+    for preferred in ("tesserakeksnodegrouprole", "amazoneksnoderole", "eks-node-role", "eksworkernoderole"):
+        for rname, rarn in candidates:
+            if rname.lower() == preferred:
+                return rarn
+    for rname, rarn in candidates:
+        if "node" in rname.lower() or "worker" in rname.lower() or "eks" in rname.lower():
+            try:
+                attached = [p["PolicyArn"] for p in iam_client.list_attached_role_policies(RoleName=rname).get("AttachedPolicies", [])]
+                if "arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy" in attached:
+                    return rarn
+            except Exception:
+                pass
+
+    role_name = "TesserakEKSNodeGroupRole"
     try:
-        # Get AWS client with user's credentials
-        eks_client = await connection_manager.get_aws_client(x_user_email)
+        existing = iam_client.get_role(RoleName=role_name)
+        return existing["Role"]["Arn"]
+    except iam_client.exceptions.NoSuchEntityException:
+        pass
+
+    trust_policy = json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"Service": "ec2.amazonaws.com"},
+            "Action": "sts:AssumeRole",
+        }],
+    })
+    created = iam_client.create_role(
+        RoleName=role_name,
+        AssumeRolePolicyDocument=trust_policy,
+        Description="EKS Worker Node Group Role managed by Tesserak",
+    )
+    for policy_arn in (
+        "arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy",
+        "arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy",
+        "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly",
+    ):
+        iam_client.attach_role_policy(RoleName=role_name, PolicyArn=policy_arn)
+    time.sleep(6)
+    return created["Role"]["Arn"]
+
+
+def _create_nodegroup_sync(
+    connection: Any,
+    cluster_name: str,
+    req: NodeGroupCreateRequest,
+    user_email: str,
+    region_override: Optional[str] = None,
+    org_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    if req.minSize > req.desiredSize or req.desiredSize > req.maxSize:
+        raise HTTPException(
+            status_code=400,
+            detail="Scaling config must satisfy minSize <= desiredSize <= maxSize.",
+        )
+
+    region = region_override or connection.region or "us-east-1"
+    eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
+    iam = _pooled_boto_client("iam", connection, region=region, config=AWS_FAST_CFG)
+    ec2 = _pooled_boto_client("ec2", connection, region=region, config=AWS_FAST_CFG)
+
+    cluster_info = eks.describe_cluster(name=cluster_name)["cluster"]
+    subnets = [s for s in (req.subnets or []) if s] or (cluster_info.get("resourcesVpcConfig", {}).get("subnetIds") or [])
+    if not subnets:
+        raise HTTPException(status_code=400, detail="No subnets available on cluster for node group creation.")
+
+    node_role_arn = _resolve_eks_node_role_arn(iam, req.nodeRoleArn)
+    instance_types = [i.strip() for i in (req.instanceTypes or ["t3.medium"]) if i.strip()] or ["t3.medium"]
+    capacity_type = (req.capacityType or "ON_DEMAND").upper()
+
+    ng_kwargs: Dict[str, Any] = {
+        "clusterName": cluster_name,
+        "nodegroupName": req.nodegroupName.strip(),
+        "scalingConfig": {
+            "minSize": req.minSize,
+            "desiredSize": req.desiredSize,
+            "maxSize": req.maxSize,
+        },
+        "subnets": subnets,
+        "nodeRole": node_role_arn,
+        "instanceTypes": instance_types,
+        "capacityType": capacity_type,
+        "tags": {"ManagedBy": "Tesserak"},
+    }
+
+    if req.amiManual and req.amiId and req.amiId.strip():
+        lt_name = f"tesserak-{cluster_name}-{req.nodegroupName.strip()}-{int(time.time())}"[:128]
+        lt_resp = ec2.create_launch_template(
+            LaunchTemplateName=lt_name,
+            LaunchTemplateData={
+                "ImageId": req.amiId.strip(),
+                "BlockDeviceMappings": [
+                    {
+                        "DeviceName": "/dev/xvda",
+                        "Ebs": {"VolumeSize": max(20, int(req.diskSize)), "VolumeType": "gp3"},
+                    }
+                ],
+            },
+        )
+        ng_kwargs["launchTemplate"] = {
+            "id": lt_resp["LaunchTemplate"]["LaunchTemplateId"],
+            "version": "$Latest",
+        }
+        ng_kwargs["amiType"] = "CUSTOM"
+    else:
+        eks_ami_enum = _SSM_AMI_TO_EKS_ENUM.get(req.amiType) or (
+            req.amiType if req.amiType in set(_SSM_AMI_TO_EKS_ENUM.values()) else "AL2023_x86_64_STANDARD"
+        )
+        ng_kwargs["amiType"] = eks_ami_enum
+        ng_kwargs["diskSize"] = max(20, int(req.diskSize))
+
+    resp = eks.create_nodegroup(**ng_kwargs)
+    ng = resp.get("nodegroup", {})
+    if user_email:
+        try:
+            current_state = (
+                state_manager.get_cluster_state(user_email, cluster_name, org_id=org_id)
+                if org_id is not None
+                else state_manager.get_cluster_state(user_email, cluster_name)
+            ) or {
+                "name": cluster_name,
+                "region": region,
+            }
+            updated = state_data.record_state_change(
+                current_state,
+                "nodegroup_created",
+                {"nodegroupName": req.nodegroupName.strip(), "instanceTypes": instance_types, "amiType": ng_kwargs.get("amiType"), "amiId": req.amiId},
+            )
+            if org_id is not None:
+                state_manager.save_cluster_state(user_email, cluster_name, updated, org_id=org_id)
+            else:
+                state_manager.save_cluster_state(user_email, cluster_name, updated)
+        except Exception:
+            pass
+    invalidate_cluster_list_cache(user_email, org_id=org_id)
+    return json.loads(json.dumps(ng, default=str))
+
+
+@app.post("/clusters/{cluster_name}/nodegroups", dependencies=[Depends(require_auth_if_configured)])
+async def create_cluster_nodegroup(
+    cluster_name: str,
+    payload: NodeGroupCreateRequest,
+    request: Request,
+    account_id: Optional[str] = None,
+):
+    try:
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:nodegroups")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+        return await asyncio.to_thread(
+            _create_nodegroup_sync,
+            connection,
+            cluster_name,
+            payload,
+            tenant.user_email,
+            None,
+            tenant.org_id,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Node group creation failed: {str(e)}")
+
+
+@app.patch("/clusters/{cluster_name}/nodegroups/{nodegroup_name}", dependencies=[Depends(require_auth_if_configured)])
+async def scale_cluster_nodegroup(
+    cluster_name: str,
+    nodegroup_name: str,
+    payload: NodeGroupScaleRequest,
+    request: Request,
+    account_id: Optional[str] = None,
+):
+    if payload.minSize > payload.desiredSize or payload.desiredSize > payload.maxSize:
+        raise HTTPException(status_code=400, detail="Scaling config must satisfy minSize <= desiredSize <= maxSize.")
+    try:
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:nodegroups")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+
+        def _scale_sync():
+            eks = _pooled_boto_client("eks", connection, region=connection.region or "us-east-1", config=AWS_FAST_CFG)
+            resp = eks.update_nodegroup_config(
+                clusterName=cluster_name,
+                nodegroupName=nodegroup_name,
+                scalingConfig={
+                    "minSize": payload.minSize,
+                    "desiredSize": payload.desiredSize,
+                    "maxSize": payload.maxSize,
+                },
+            )
+            return json.loads(json.dumps(resp.get("update", {}), default=str))
+
+        invalidate_cluster_list_cache(tenant.user_email, org_id=tenant.org_id)
+        return await asyncio.to_thread(_scale_sync)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Node group scaling failed: {str(e)}")
+
+
+@app.delete("/clusters/{cluster_name}/nodegroups/{nodegroup_name}", dependencies=[Depends(require_auth_if_configured)])
+async def delete_cluster_nodegroup(
+    cluster_name: str,
+    nodegroup_name: str,
+    request: Request,
+    account_id: Optional[str] = None,
+):
+    try:
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:nodegroups")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+
+        def _delete_ng_sync():
+            eks = _pooled_boto_client("eks", connection, region=connection.region or "us-east-1", config=AWS_FAST_CFG)
+            resp = eks.delete_nodegroup(clusterName=cluster_name, nodegroupName=nodegroup_name)
+            return json.loads(json.dumps(resp.get("nodegroup", {}), default=str))
+
+        invalidate_cluster_list_cache(tenant.user_email, org_id=tenant.org_id)
+        return await asyncio.to_thread(_delete_ng_sync)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Node group deletion failed: {str(e)}")
+
+
+_K8S_RESOURCE_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$")
+
+
+def _validate_k8s_name(value: str, label: str) -> str:
+    clean = (value or "").strip()
+    if not clean or len(clean) > 253 or not _K8S_RESOURCE_NAME_RE.match(clean):
+        raise HTTPException(status_code=400, detail=f"Invalid Kubernetes {label}: '{value}'")
+    return clean
+
+
+def _kubectl_pod_action_sync(
+    connection: Any,
+    cluster_name: str,
+    namespace: str,
+    pod_name: str,
+    action: str,
+    force: bool = False,
+    org_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    region = connection.region or "us-east-1"
+    ep_info = _get_cluster_endpoint_info(connection, region, cluster_name, org_id=org_id)
+    endpoint = ep_info.get("endpoint")
+    ca_data = ep_info.get("ca_data")
+    if not endpoint or not ca_data:
+        raise HTTPException(status_code=400, detail=f"Cluster '{cluster_name}' endpoint is not available.")
+
+    tmpdir = tempfile.mkdtemp(prefix="tesserak_pod_")
+    try:
+        kc_path = Path(tmpdir) / "kubeconfig"
+        kc_path.write_text(build_eks_kubeconfig_yaml(cluster_name, endpoint, ca_data, region))
+        env = _pip_cli_env(build_eks_cli_env(connection, kc_path, region))
+        cmd = [
+            "kubectl",
+            "--kubeconfig",
+            str(kc_path),
+            "delete",
+            "pod",
+            pod_name,
+            "-n",
+            namespace,
+            "--wait=false",
+        ]
+        if force and action == "delete":
+            cmd.extend(["--grace-period=0", "--force"])
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, env=env, check=False)
+        out = (proc.stdout or proc.stderr or "").strip()
+        if proc.returncode != 0:
+            if "NotFound" in out or "not found" in out.lower():
+                raise HTTPException(status_code=404, detail=f"Pod '{namespace}/{pod_name}' not found.")
+            raise HTTPException(status_code=400, detail=out or f"kubectl failed while trying to {action} pod.")
+        if action == "restart":
+            return {
+                "status": "restarting",
+                "clusterName": cluster_name,
+                "namespace": namespace,
+                "podName": pod_name,
+                "message": f'Pod "{pod_name}" in namespace "{namespace}" restart triggered (controller will recreate a fresh pod).',
+            }
+        return {
+            "status": "deleting",
+            "clusterName": cluster_name,
+            "namespace": namespace,
+            "podName": pod_name,
+            "message": f'Pod "{pod_name}" in namespace "{namespace}" deletion requested.',
+        }
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail=f"Timed out waiting for kubectl to {action} pod '{namespace}/{pod_name}'.")
+    except FileNotFoundError:
+        raise HTTPException(status_code=500, detail="kubectl CLI is not installed on the backend host.")
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+@app.post("/clusters/{cluster_name}/pods/{namespace}/{pod_name}/restart", dependencies=[Depends(require_auth_if_configured)])
+async def restart_cluster_pod(
+    cluster_name: str,
+    namespace: str,
+    pod_name: str,
+    request: Request,
+    account_id: Optional[str] = None,
+):
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    clean_ns = _validate_k8s_name(namespace, "namespace")
+    clean_pod = _validate_k8s_name(pod_name, "pod name")
+    eff = await _require_platform_scope(tenant, "clusters:write")
+    require_k8s_permission(eff, cluster_name, clean_ns, "pods", "delete")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+    return await asyncio.to_thread(_kubectl_pod_action_sync, connection, cluster_name, clean_ns, clean_pod, "restart", False, tenant.org_id)
+
+
+@app.delete("/clusters/{cluster_name}/pods/{namespace}/{pod_name}", dependencies=[Depends(require_auth_if_configured)])
+async def delete_cluster_pod(
+    cluster_name: str,
+    namespace: str,
+    pod_name: str,
+    request: Request,
+    force: bool = False,
+    account_id: Optional[str] = None,
+):
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    clean_ns = _validate_k8s_name(namespace, "namespace")
+    clean_pod = _validate_k8s_name(pod_name, "pod name")
+    eff = await _require_platform_scope(tenant, "clusters:write")
+    require_k8s_permission(eff, cluster_name, clean_ns, "pods", "delete")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+    return await asyncio.to_thread(_kubectl_pod_action_sync, connection, cluster_name, clean_ns, clean_pod, "delete", force, tenant.org_id)
+
+
+def _format_k8s_event_item(ev: Dict[str, Any]) -> Dict[str, Any]:
+    meta = ev.get("metadata") or {}
+    src = ev.get("source") or {}
+    involved = ev.get("involvedObject") or {}
+    last_ts = ev.get("lastTimestamp") or ev.get("eventTime") or meta.get("creationTimestamp")
+    first_ts = ev.get("firstTimestamp") or ev.get("eventTime") or meta.get("creationTimestamp")
+    source_name = src.get("component") or ev.get("reportingComponent") or ""
+    if src.get("host"):
+        source_name = f"{source_name} ({src['host']})" if source_name else src["host"]
+    return {
+        "type": ev.get("type") or "Normal",
+        "reason": ev.get("reason") or "Event",
+        "message": ev.get("message") or "",
+        "count": int(ev.get("count") or 1),
+        "source": source_name or "kubernetes",
+        "involvedKind": involved.get("kind") or "",
+        "involvedName": involved.get("name") or "",
+        "firstSeen": first_ts,
+        "lastSeen": last_ts,
+    }
+
+
+def _fetch_pod_events_sync(
+    connection: Any,
+    cluster_name: str,
+    namespace: str,
+    pod_name: str,
+) -> Dict[str, Any]:
+    region = connection.region or "us-east-1"
+    eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
+    cluster_info = eks.describe_cluster(name=cluster_name).get("cluster", {})
+    endpoint = cluster_info.get("endpoint")
+    ca_data = (cluster_info.get("certificateAuthority") or {}).get("data")
+    if not endpoint or not ca_data:
+        return {"events": [], "pod": None, "warning": f"Cluster '{cluster_name}' endpoint not ready"}
+
+    tmpdir = tempfile.mkdtemp(prefix="tesserak_pe_")
+    try:
+        kc_path = Path(tmpdir) / "kubeconfig"
+        kc_path.write_text(build_eks_kubeconfig_yaml(cluster_name, endpoint, ca_data, region))
+        env = _pip_cli_env(build_eks_cli_env(connection, kc_path, region))
+        ev_proc = subprocess.run(
+            [
+                "kubectl",
+                "--kubeconfig",
+                str(kc_path),
+                "get",
+                "events",
+                "-n",
+                namespace,
+                "--field-selector",
+                f"involvedObject.name={pod_name},involvedObject.kind=Pod",
+                "-o",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+            check=False,
+        )
+        events: List[Dict[str, Any]] = []
+        warning: Optional[str] = None
+        if ev_proc.returncode == 0:
+            raw_items = (json.loads(ev_proc.stdout or "{}").get("items")) or []
+            events = [_format_k8s_event_item(it) for it in raw_items]
+            events.sort(key=lambda e: str(e.get("lastSeen") or ""), reverse=True)
+        else:
+            err = (ev_proc.stderr or ev_proc.stdout or "").strip().splitlines()
+            warning = err[-1] if err else "Unable to query pod events"
+
+        pod_summary: Optional[Dict[str, Any]] = None
+        pod_proc = subprocess.run(
+            ["kubectl", "--kubeconfig", str(kc_path), "get", "pod", pod_name, "-n", namespace, "-o", "json"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+            check=False,
+        )
+        if pod_proc.returncode == 0 and pod_proc.stdout.strip():
+            pod_summary = _extract_pod_summary(json.loads(pod_proc.stdout))
+
+        return {"events": events, "pod": pod_summary, "warning": warning}
+    except subprocess.TimeoutExpired:
+        return {"events": [], "pod": None, "warning": "Timed out fetching pod events"}
+    except FileNotFoundError:
+        return {"events": [], "pod": None, "warning": "kubectl CLI not installed"}
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+@app.get("/clusters/{cluster_name}/pods/{namespace}/{pod_name}/events", dependencies=[Depends(require_auth_if_configured)])
+async def get_cluster_pod_events(
+    cluster_name: str,
+    namespace: str,
+    pod_name: str,
+    request: Request,
+    account_id: Optional[str] = None,
+):
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    clean_ns = _validate_k8s_name(namespace, "namespace")
+    clean_pod = _validate_k8s_name(pod_name, "pod name")
+    eff = await _require_platform_scope(tenant, "clusters:read")
+    require_k8s_permission(eff, cluster_name, clean_ns, "events", "view")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+    return await asyncio.to_thread(_fetch_pod_events_sync, connection, cluster_name, clean_ns, clean_pod)
+
+
+@app.delete("/clusters/{cluster_name}", dependencies=[Depends(require_auth_if_configured)])
+async def delete_cluster(
+    cluster_name: str,
+    request: Request,
+    account_id: Optional[str] = None,
+):
+    tenant: Optional[TenantContext] = None
+    try:
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:write")
+        eks_client = await connection_manager.get_aws_client(
+            tenant.user_email, account_id=account_id, org_id=tenant.org_id
+        )
         if not eks_client:
             raise HTTPException(
                 status_code=400,
-                detail="No valid AWS connection found. Please add AWS credentials in the Connectors section."
+                detail=f"No valid AWS connection found{' for account ' + account_id if account_id else ''}. Please add AWS credentials in Integrations.",
             )
 
         # Get current state before deletion
-        current_state = state_manager.get_cluster_state(x_user_email, cluster_name)
+        current_state = state_manager.get_cluster_state(
+            tenant.user_email, cluster_name, org_id=tenant.org_id
+        )
         updated_state = None
         if current_state:
             updated_state = state_data.record_state_change(
@@ -1112,11 +3077,13 @@ async def delete_cluster(cluster_name: str, x_user_email: str = Header(...)):
                 "delete_initiated",
                 {"timestamp": datetime.utcnow().isoformat()}
             )
-            state_manager.save_cluster_state(x_user_email, cluster_name, updated_state)
+            state_manager.save_cluster_state(
+                tenant.user_email, cluster_name, updated_state, org_id=tenant.org_id
+            )
         
         # Delete from AWS
         await asyncio.to_thread(eks_client.delete_cluster, name=cluster_name)
-        invalidate_cluster_list_cache(x_user_email)
+        invalidate_cluster_list_cache(tenant.user_email, org_id=tenant.org_id)
         
         if current_state and updated_state:
             final_state = state_data.record_state_change(
@@ -1124,99 +3091,752 @@ async def delete_cluster(cluster_name: str, x_user_email: str = Header(...)):
                 "deleted",
                 {"timestamp": datetime.utcnow().isoformat(), "status": "DELETING"}
             )
-            state_manager.save_cluster_state(x_user_email, cluster_name, final_state)
+            final_state["deleteInitiatedBy"] = "tesserak"
+            state_manager.save_cluster_state(
+                tenant.user_email, cluster_name, final_state, org_id=tenant.org_id
+            )
         
         return {"message": f"Cluster {cluster_name} deletion initiated"}
+    except HTTPException:
+        raise
     except Exception as e:
-        if 'current_state' in locals() and current_state and 'updated_state' in locals() and updated_state:
+        if tenant is not None and 'current_state' in locals() and current_state and 'updated_state' in locals() and updated_state:
             failed_state = state_data.record_state_change(
                 updated_state,
                 "delete_failed",
                 {"error": str(e)}
             )
-            state_manager.save_cluster_state(x_user_email, cluster_name, failed_state)
+            state_manager.save_cluster_state(
+                tenant.user_email, cluster_name, failed_state, org_id=tenant.org_id
+            )
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/clusters/{cluster_name}/sync", dependencies=[Depends(require_auth_if_configured)])
-async def sync_cluster_state(cluster_name: str, x_user_email: str = Header(...)):
+async def sync_cluster_state(
+    cluster_name: str,
+    request: Request,
+    account_id: Optional[str] = None,
+):
     try:
-        eks_client = await connection_manager.get_aws_client(x_user_email)
-        if not eks_client:
-            raise HTTPException(
-                status_code=400,
-                detail="No valid AWS connection found. Please add AWS credentials in the Connectors section."
-            )
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:sync")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+        region = connection.region or "us-east-1"
 
-        cluster_info = await asyncio.to_thread(lambda: eks_client.describe_cluster(name=cluster_name)['cluster'])
-        aws_state = json.loads(
-            json.dumps(
-                {
-                    "status": cluster_info['status'],
-                    "endpoint": cluster_info.get('endpoint'),
-                    "version": cluster_info.get('version'),
-                    "aws_response": cluster_info,
-                },
-                default=str,
+        def _sync_pull():
+            eks_client = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
+            cluster_info = eks_client.describe_cluster(name=cluster_name)["cluster"]
+            try:
+                ng_names = eks_client.list_nodegroups(clusterName=cluster_name).get("nodegroups", [])
+                nodegroups = [
+                    eks_client.describe_nodegroup(clusterName=cluster_name, nodegroupName=n)["nodegroup"]
+                    for n in ng_names[:20]
+                ]
+            except Exception:
+                nodegroups = []
+            aws_state = json.loads(
+                json.dumps(
+                    {
+                        "status": cluster_info["status"],
+                        "endpoint": cluster_info.get("endpoint"),
+                        "version": cluster_info.get("version"),
+                        "nodeGroups": nodegroups,
+                        "aws_response": cluster_info,
+                    },
+                    default=str,
+                )
             )
-        )
-        
-        current_state = state_manager.get_cluster_state(x_user_email, cluster_name)
-        if current_state:
+            current_wrapper = state_manager.get_cluster_state(
+                tenant.user_email, cluster_name, org_id=tenant.org_id
+            )
+            base_state = (
+                dict(current_wrapper.get("state", current_wrapper))
+                if current_wrapper
+                else {"name": cluster_name, "region": cluster_info["arn"].split(":")[3]}
+            )
+            change_type = "sync" if current_wrapper else "initial_sync"
             updated_state = state_data.record_state_change(
-                current_state,
-                "sync",
-                {"aws_state": aws_state}
+                base_state,
+                change_type,
+                {"aws_state": aws_state},
             )
-        else:
-            updated_state = state_data.record_state_change(
-                {"name": cluster_name, "region": cluster_info["arn"].split(":")[3]},
-                "initial_sync",
-                {"aws_state": aws_state}
+            state_manager.save_cluster_state(
+                tenant.user_email, cluster_name, updated_state, org_id=tenant.org_id
             )
-        
-        state_manager.save_cluster_state(x_user_email, cluster_name, updated_state)
-        invalidate_cluster_list_cache(x_user_email)
-        
-        return {"message": "State synchronized successfully"}
+            return {
+                "message": "State synchronized successfully",
+                "status": aws_state["status"],
+                "version": aws_state["version"],
+                "nodeGroupsCount": len(nodegroups),
+            }
+
+        res = await asyncio.to_thread(_sync_pull)
+        invalidate_cluster_list_cache(tenant.user_email, org_id=tenant.org_id)
+        return res
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
+@app.post("/clusters/{cluster_name}/community-addons", dependencies=[Depends(require_auth_if_configured)])
+async def install_cluster_community_addon(
+    cluster_name: str,
+    payload: CommunityAddonInstallRequest,
+    request: Request,
+    account_id: Optional[str] = None,
+):
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:addons")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+    region = connection.region or "us-east-1"
+    addon = AddonModel(
+        id=payload.addonId.strip(),
+        name=payload.name or payload.addonId.strip(),
+        type="community",
+        version=payload.version,
+        valuesYaml=payload.valuesYaml,
+    )
+    res = await install_community_addon(connection, region, cluster_name, addon)
+
+    def _record_result():
+        wrapper = state_manager.get_cluster_state(tenant.user_email, cluster_name, org_id=tenant.org_id)
+        if not wrapper:
+            return
+        base = dict(wrapper.get("state", wrapper))
+        existing = [r for r in (base.get("communityAddons") or []) if isinstance(r, dict) and r.get("id") != res.get("id")]
+        existing.append(res)
+        updated = state_data.record_state_change(
+            base,
+            "community_addon_install",
+            {"communityAddons": existing, "addon": res},
+        )
+        state_manager.save_cluster_state(tenant.user_email, cluster_name, updated, org_id=tenant.org_id)
+
+    await asyncio.to_thread(_record_result)
+    _invalidate_addon_details_cache(
+        user_email=tenant.user_email,
+        cluster_name=cluster_name,
+        addon_id=addon.id,
+        org_id=tenant.org_id,
+    )
+    if res.get("status") in ("failed", "unsupported"):
+        raise HTTPException(status_code=400, detail=res.get("details") or f"Failed to install {addon.id}")
+    return res
+
+
+def _latest_addon_history_entry(state_dict: Dict[str, Any], addon_id: str) -> Dict[str, str]:
+    target = (addon_id or "").lower()
+    for entry in reversed(state_dict.get("history") or []):
+        if not isinstance(entry, dict):
+            continue
+        etype = entry.get("type")
+        details = entry.get("details") if isinstance(entry.get("details"), dict) else {}
+        if etype == "community_addon_uninstall" and str(details.get("addonId") or "").lower() == target:
+            return {
+                "logs": str(details.get("logs") or ""),
+                "details": str(details.get("details") or ""),
+                "timestamp": str(entry.get("timestamp") or ""),
+            }
+        if etype == "community_addon_install":
+            addon_obj = details.get("addon") if isinstance(details.get("addon"), dict) else {}
+            if str(addon_obj.get("id") or "").lower() == target:
+                return {
+                    "logs": str(addon_obj.get("logs") or ""),
+                    "details": str(addon_obj.get("details") or ""),
+                    "timestamp": str(entry.get("timestamp") or ""),
+                }
+    return {"logs": "", "details": "", "timestamp": ""}
+
+
+_ADDON_RESOURCE_ALIASES: Dict[str, List[str]] = {
+    "argo-cd": ["argocd", "argo-cd"],
+    "argo-workflow": ["argo-workflows", "argo-server", "workflow-controller"],
+    "argo-workflows": ["argo-workflows", "argo-server", "workflow-controller"],
+    "aws-load-balancer-controller": ["aws-load-balancer-controller", "aws-load-balancer-webhook"],
+    "grafana-stack": ["grafana-stack", "kube-prometheus-stack", "grafana", "prometheus", "alertmanager"],
+}
+
+
+def _cache_cluster_endpoint_info(
+    connection: Any,
+    region: str,
+    cluster_name: str,
+    cluster_info: Dict[str, Any],
+    org_id: Optional[str] = None,
+) -> None:
+    endpoint = cluster_info.get("endpoint")
+    ca_data = (cluster_info.get("certificateAuthority") or {}).get("data")
+    status = cluster_info.get("status")
+    if endpoint and ca_data and status == "ACTIVE":
+        scope = (
+            (org_id or "").strip()
+            or getattr(connection, "accessKey", None)
+            or getattr(connection, "accountId", None)
+            or "default"
+        )
+        cache_key = f"cluster_ep:{scope}:{region}:{cluster_name}"
+        _EKS_META_CACHE[cache_key] = (
+            time.monotonic() + 90.0,
+            {"endpoint": endpoint, "ca_data": ca_data, "status": status},
+        )
+
+
+def _get_cluster_endpoint_info(
+    connection: Any,
+    region: str,
+    cluster_name: str,
+    org_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    scope = (
+        (org_id or "").strip()
+        or getattr(connection, "accessKey", None)
+        or getattr(connection, "accountId", None)
+        or "default"
+    )
+    cache_key = f"cluster_ep:{scope}:{region}:{cluster_name}"
+    cached = _EKS_META_CACHE.get(cache_key)
+    if cached and cached[0] > time.monotonic():
+        return cached[1]
+    eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
+    cluster_info = eks.describe_cluster(name=cluster_name).get("cluster", {})
+    _cache_cluster_endpoint_info(connection, region, cluster_name, cluster_info, org_id=org_id)
+    return {
+        "endpoint": cluster_info.get("endpoint"),
+        "ca_data": (cluster_info.get("certificateAuthority") or {}).get("data"),
+        "status": cluster_info.get("status"),
+    }
+
+
+def _invalidate_addon_details_cache(
+    user_email: str,
+    cluster_name: str,
+    addon_id: str,
+    org_id: Optional[str] = None,
+) -> None:
+    scopes = [s for s in (org_id, (user_email or "").strip().lower()) if s]
+    for scope in scopes:
+        prefix = f"addon_details:{scope}:{cluster_name}:{addon_id.lower()}:"
+        for key in list(_EKS_META_CACHE.keys()):
+            if key.startswith(prefix):
+                _EKS_META_CACHE.pop(key, None)
+
+
+def _build_addon_release_tokens(
+    addon_id: str,
+    release: str,
+    chart: Optional[str] = None,
+) -> Tuple[set, set]:
+    exact: set = set()
+    stems: set = set()
+    for raw in (addon_id, release, chart or ""):
+        val = str(raw or "").strip().lower()
+        if not val:
+            continue
+        exact.add(val)
+        chart_base = re.sub(r"-\d+\.\d+.*$", "", val)
+        if chart_base:
+            exact.add(chart_base)
+            stems.add(chart_base)
+    for key in list(exact):
+        for alias in _ADDON_RESOURCE_ALIASES.get(key, []):
+            exact.add(alias)
+            stems.add(alias)
+    if any(t.endswith("-controller") for t in exact):
+        for t in list(exact):
+            if t.endswith("-controller"):
+                stem = t[: -len("-controller")]
+                if len(stem) >= 4:
+                    stems.add(f"{stem}-webhook")
+    stems.update(exact)
+    return {t for t in exact if len(t) >= 2}, {t for t in stems if len(t) >= 2}
+
+
+def _matches_prefix_or_exact(candidate: str, tokens: set) -> bool:
+    c = (candidate or "").strip().lower()
+    if not c:
+        return False
+    return any(c == tok or c.startswith(f"{tok}-") for tok in tokens)
+
+
+def _k8s_item_matches_release(item: Dict[str, Any], exact_tokens: set, stem_tokens: set) -> bool:
+    meta = item.get("metadata") or {}
+    labels = {str(k).lower(): str(v).lower() for k, v in (meta.get("labels") or {}).items()}
+    annotations = {str(k).lower(): str(v).lower() for k, v in (meta.get("annotations") or {}).items()}
+    name = str(meta.get("name") or "").lower()
+    owners = [str(ref.get("name") or "").lower() for ref in (meta.get("ownerReferences") or []) if ref.get("name")]
+
+    helm_rel = annotations.get("meta.helm.sh/release-name", "").strip()
+    if helm_rel:
+        return helm_rel in exact_tokens
+
+    app_inst = labels.get("app.kubernetes.io/instance", "").strip()
+    if app_inst:
+        return app_inst in exact_tokens
+
+    lbl_rel = labels.get("release", "").strip()
+    if lbl_rel:
+        return lbl_rel in exact_tokens
+
+    helm_chart = labels.get("helm.sh/chart", "").strip()
+    if helm_chart:
+        chart_base = re.sub(r"-\d+\.\d+.*$", "", helm_chart)
+        return _matches_prefix_or_exact(chart_base, stem_tokens)
+
+    for lbl_key in ("app.kubernetes.io/name", "app.kubernetes.io/part-of", "app", "k8s-app"):
+        val = labels.get(lbl_key, "").strip()
+        if val and _matches_prefix_or_exact(val, stem_tokens):
+            return True
+
+    if _matches_prefix_or_exact(name, stem_tokens):
+        return True
+
+    return any(_matches_prefix_or_exact(owner, stem_tokens) for owner in owners)
+
+
+def _k8s_event_matches_release(ev: Dict[str, Any], stem_tokens: set, matched_names: set) -> bool:
+    involved = str(((ev.get("involvedObject") or {}).get("name")) or "").strip().lower()
+    if not involved:
+        return False
+    if involved in matched_names:
+        return True
+    return _matches_prefix_or_exact(involved, stem_tokens)
+
+
+def _resolve_community_addon_target(
+    user_email: str,
+    cluster_name: str,
+    addon_id: str,
+    namespace_override: Optional[str] = None,
+    release_override: Optional[str] = None,
+    org_id: Optional[str] = None,
+) -> Tuple[str, str, Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+    cfg = _COMMUNITY_ADDON_REPOS.get(addon_id, {})
+    preset = _COMMUNITY_ADDON_PRESETS.get(addon_id, {})
+    release = str(cfg.get("release") or addon_id)
+    namespace = str(cfg.get("namespace") or "kube-system")
+
+    wrapper = (
+        state_manager.get_cluster_state(user_email, cluster_name, org_id=org_id)
+        if org_id is not None
+        else state_manager.get_cluster_state(user_email, cluster_name)
+    )
+    base_state = dict(wrapper.get("state", wrapper)) if wrapper else {}
+    tracked = next(
+        (
+            r for r in (base_state.get("communityAddons") or [])
+            if isinstance(r, dict) and str(r.get("id") or "").lower() == addon_id.lower()
+        ),
+        {},
+    )
+    if tracked.get("releaseName"):
+        release = str(tracked["releaseName"])
+    if tracked.get("namespace"):
+        namespace = str(tracked["namespace"])
+    if release_override:
+        release = str(release_override).strip()
+    if namespace_override:
+        namespace = str(namespace_override).strip()
+    return release, namespace, cfg, preset, tracked, base_state
+
+
+def _fetch_community_addon_details_sync(
+    connection: Any,
+    user_email: str,
+    cluster_name: str,
+    addon_id: str,
+    namespace_override: Optional[str] = None,
+    release_override: Optional[str] = None,
+    refresh: bool = False,
+    org_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    region = connection.region or "us-east-1"
+    release, namespace, cfg, preset, tracked, base_state = _resolve_community_addon_target(
+        user_email,
+        cluster_name,
+        addon_id,
+        namespace_override=namespace_override,
+        release_override=release_override,
+        org_id=org_id,
+    )
+    cache_scope = org_id or (user_email or "").strip().lower()
+    details_cache_key = f"addon_details:{cache_scope}:{cluster_name}:{addon_id.lower()}:{namespace}:{release}"
+    if not refresh:
+        cached_details = _EKS_META_CACHE.get(details_cache_key)
+        if cached_details and cached_details[0] > time.monotonic():
+            return cached_details[1]
+
+    ep_info = _get_cluster_endpoint_info(connection, region, cluster_name, org_id=org_id)
+    endpoint = ep_info.get("endpoint")
+    ca_data = ep_info.get("ca_data")
+
+    helm_status: Optional[Dict[str, Any]] = None
+    notes = tracked.get("notes") or ""
+    values_yaml = tracked.get("valuesYaml") or ""
+    pods: List[Dict[str, Any]] = []
+    services: List[Dict[str, Any]] = []
+    ingresses: List[Dict[str, Any]] = []
+    events: List[Dict[str, Any]] = []
+
+    exact_tokens, stem_tokens = _build_addon_release_tokens(
+        addon_id,
+        release,
+        chart=str(tracked.get("chart") or cfg.get("chart") or ""),
+    )
+
+    if endpoint and ca_data and ep_info.get("status") == "ACTIVE":
+        tmpdir = tempfile.mkdtemp(prefix="tesserak_cad_")
+        try:
+            tmp_path = Path(tmpdir)
+            kc_path = tmp_path / "kubeconfig"
+            kc_path.write_text(build_eks_kubeconfig_yaml(cluster_name, endpoint, ca_data, region))
+            helm_bin = _resolve_helm_binary()
+
+            def _run_helm_status() -> Optional[Dict[str, Any]]:
+                if not helm_bin:
+                    return None
+                env_st = _isolated_helm_env(connection, kc_path, region, tmp_path / "st")
+                st_p = subprocess.run(
+                    [helm_bin, "status", release, "-n", namespace, "-o", "json", "--kubeconfig", str(kc_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    env=env_st,
+                    check=False,
+                )
+                if st_p.returncode == 0 and st_p.stdout.strip():
+                    return json.loads(st_p.stdout)
+                return None
+
+            def _run_helm_values() -> str:
+                if not helm_bin:
+                    return ""
+                env_val = _isolated_helm_env(connection, kc_path, region, tmp_path / "val")
+                val_p = subprocess.run(
+                    [helm_bin, "get", "values", release, "-n", namespace, "-o", "yaml", "--kubeconfig", str(kc_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    env=env_val,
+                    check=False,
+                )
+                if val_p.returncode != 0:
+                    return ""
+                lines = [
+                    ln for ln in (val_p.stdout or "").splitlines()
+                    if ln.strip() != "USER-SUPPLIED VALUES:"
+                ]
+                cleaned = "\n".join(lines).strip()
+                if cleaned and cleaned.lower() not in ("null", "{}"):
+                    return cleaned
+                return ""
+
+            def _run_kubectl_resources() -> List[Dict[str, Any]]:
+                env_k8s = _isolated_helm_env(connection, kc_path, region, tmp_path / "k8s")
+                res_p = subprocess.run(
+                    [
+                        "kubectl",
+                        "--kubeconfig",
+                        str(kc_path),
+                        "get",
+                        "pods,svc,ingress,events",
+                        "-n",
+                        namespace,
+                        "-o",
+                        "json",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    env=env_k8s,
+                    check=False,
+                )
+                if res_p.returncode == 0 and res_p.stdout.strip():
+                    return (json.loads(res_p.stdout) or {}).get("items") or []
+                return []
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f_st = pool.submit(_run_helm_status)
+                f_val = pool.submit(_run_helm_values)
+                f_k8s = pool.submit(_run_kubectl_resources)
+
+                helm_status = f_st.result()
+                fetched_val = f_val.result()
+                items = f_k8s.result()
+
+            info_notes = ((helm_status or {}).get("info") or {}).get("notes")
+            if info_notes and not notes:
+                notes = info_notes
+            if fetched_val:
+                values_yaml = fetched_val
+
+            matched_obj_names: set = set()
+            raw_events: List[Dict[str, Any]] = []
+            for it in items:
+                kind = it.get("kind")
+                if kind == "Event":
+                    raw_events.append(it)
+                    continue
+                if not _k8s_item_matches_release(it, exact_tokens, stem_tokens):
+                    continue
+                meta = it.get("metadata") or {}
+                obj_name = str(meta.get("name") or "").lower()
+                if obj_name:
+                    matched_obj_names.add(obj_name)
+                if kind == "Pod":
+                    pods.append(_extract_pod_summary(it))
+                elif kind == "Service":
+                    spec = it.get("spec") or {}
+                    status = it.get("status") or {}
+                    lb_ing = ((status.get("loadBalancer") or {}).get("ingress")) or []
+                    external_hosts = [
+                        x.get("hostname") or x.get("ip")
+                        for x in lb_ing
+                        if x.get("hostname") or x.get("ip")
+                    ]
+                    services.append({
+                        "name": meta.get("name"),
+                        "type": spec.get("type"),
+                        "clusterIP": spec.get("clusterIP"),
+                        "externalEndpoints": external_hosts,
+                        "ports": [
+                            f"{p.get('port')}/{p.get('protocol', 'TCP')}"
+                            + (f" -> {p.get('nodePort')}" if p.get("nodePort") else "")
+                            for p in (spec.get("ports") or [])
+                        ],
+                    })
+                elif kind == "Ingress":
+                    spec = it.get("spec") or {}
+                    status = it.get("status") or {}
+                    hosts = [r.get("host") for r in (spec.get("rules") or []) if r.get("host")]
+                    lb_ing = ((status.get("loadBalancer") or {}).get("ingress")) or []
+                    addresses = [x.get("hostname") or x.get("ip") for x in lb_ing if x.get("hostname") or x.get("ip")]
+                    ingresses.append({
+                        "name": meta.get("name"),
+                        "className": spec.get("ingressClassName"),
+                        "hosts": hosts,
+                        "addresses": addresses,
+                        "tls": bool(spec.get("tls")),
+                    })
+
+            for ev_raw in raw_events:
+                if _k8s_event_matches_release(ev_raw, stem_tokens, matched_obj_names):
+                    events.append(_format_k8s_event_item(ev_raw))
+            events.sort(key=lambda e: str(e.get("lastSeen") or ""), reverse=True)
+        except Exception as exc:
+            logger.warning(f"Community addon live inspection warning for {addon_id}: {exc}")
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    hist_entry = _latest_addon_history_entry(base_state, addon_id)
+    payload = {
+        "id": addon_id,
+        "releaseName": release,
+        "namespace": namespace,
+        "helmStatus": (helm_status or {}).get("info") or {},
+        "notes": notes,
+        "valuesYaml": values_yaml,
+        "presetValuesYaml": preset.get("presetValuesYaml") or "",
+        "accessHints": preset.get("accessHints") or [],
+        "logs": tracked.get("logs") or hist_entry.get("logs") or "",
+        "details": tracked.get("details") or hist_entry.get("details") or "",
+        "updatedAt": tracked.get("updatedAt") or hist_entry.get("timestamp") or None,
+        "resources": {
+            "pods": pods,
+            "services": services,
+            "ingresses": ingresses,
+        },
+        "events": events[:50],
+    }
+    _EKS_META_CACHE[details_cache_key] = (time.monotonic() + 30.0, payload)
+    return payload
+
+
+@app.get("/clusters/{cluster_name}/community-addons/{addon_id}/details", dependencies=[Depends(require_auth_if_configured)])
+async def get_cluster_community_addon_details(
+    cluster_name: str,
+    addon_id: str,
+    request: Request,
+    account_id: Optional[str] = None,
+    namespace: Optional[str] = None,
+    release_name: Optional[str] = None,
+    refresh: bool = False,
+):
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:read")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+    return await asyncio.to_thread(
+        _fetch_community_addon_details_sync,
+        connection,
+        tenant.user_email,
+        cluster_name,
+        addon_id,
+        namespace,
+        release_name,
+        refresh,
+        tenant.org_id,
+    )
+
+
+def _uninstall_community_addon_sync(
+    connection: Any,
+    user_email: str,
+    cluster_name: str,
+    addon_id: str,
+    org_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    region = connection.region or "us-east-1"
+    release, namespace, _cfg, _preset, _tracked, _base_state = _resolve_community_addon_target(
+        user_email, cluster_name, addon_id, org_id=org_id
+    )
+    helm_bin = _resolve_helm_binary()
+    if not helm_bin:
+        raise HTTPException(status_code=500, detail="Helm CLI is not installed on the backend host.")
+
+    ep_info = _get_cluster_endpoint_info(connection, region, cluster_name, org_id=org_id)
+    endpoint = ep_info.get("endpoint")
+    ca_data = ep_info.get("ca_data")
+    if not endpoint or not ca_data:
+        raise HTTPException(status_code=400, detail=f"Cluster '{cluster_name}' endpoint is not available.")
+
+    with _get_helm_lock(cluster_name, release):
+        tmpdir = tempfile.mkdtemp(prefix="tesserak_hu_")
+        try:
+            tmp_path = Path(tmpdir)
+            kc_path = tmp_path / "kubeconfig"
+            kc_path.write_text(build_eks_kubeconfig_yaml(cluster_name, endpoint, ca_data, region))
+            env = _isolated_helm_env(connection, kc_path, region, tmp_path)
+            proc = subprocess.run(
+                [helm_bin, "uninstall", release, "-n", namespace, "--kubeconfig", str(kc_path)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env=env,
+                check=False,
+            )
+            combined_out = "\n".join(
+                part for part in [(proc.stdout or "").strip(), (proc.stderr or "").strip()] if part
+            ).strip()
+            trace_log = f"$ helm uninstall {release} -n {namespace}\n{combined_out or 'release uninstalled'}"
+            if proc.returncode != 0 and "not found" not in combined_out.lower():
+                raise HTTPException(status_code=400, detail=combined_out or f"Failed to uninstall {release}")
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    details_msg = combined_out or f'Uninstalled Helm release "{release}" from namespace "{namespace}".'
+    wrapper = (
+        state_manager.get_cluster_state(user_email, cluster_name, org_id=org_id)
+        if org_id is not None
+        else state_manager.get_cluster_state(user_email, cluster_name)
+    )
+    if wrapper:
+        base = dict(wrapper.get("state", wrapper))
+        remaining_comm = [
+            r for r in (base.get("communityAddons") or [])
+            if isinstance(r, dict) and r.get("id") != addon_id
+        ]
+        remaining_addons = [
+            a for a in (base.get("addons") or [])
+            if isinstance(a, dict) and a.get("id") != addon_id
+        ]
+        updated = state_data.record_state_change(
+            base,
+            "community_addon_uninstall",
+            {
+                "communityAddons": remaining_comm,
+                "addons": remaining_addons,
+                "addonId": addon_id,
+                "logs": trace_log,
+                "details": details_msg,
+            },
+        )
+        if org_id is not None:
+            state_manager.save_cluster_state(user_email, cluster_name, updated, org_id=org_id)
+        else:
+            state_manager.save_cluster_state(user_email, cluster_name, updated)
+    _invalidate_addon_details_cache(user_email, cluster_name, addon_id, org_id=org_id)
+
+    return {
+        "status": "uninstalled",
+        "id": addon_id,
+        "releaseName": release,
+        "namespace": namespace,
+        "logs": trace_log,
+        "message": details_msg,
+    }
+
+
+@app.delete("/clusters/{cluster_name}/community-addons/{addon_id}", dependencies=[Depends(require_auth_if_configured)])
+async def uninstall_cluster_community_addon(
+    cluster_name: str,
+    addon_id: str,
+    request: Request,
+    account_id: Optional[str] = None,
+):
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:addons")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+    return await asyncio.to_thread(
+        _uninstall_community_addon_sync,
+        connection,
+        tenant.user_email,
+        cluster_name,
+        addon_id,
+        tenant.org_id,
+    )
+
 @app.post("/api/connections/test", dependencies=[Depends(require_auth_if_configured)])
-async def test_connection(connection: ConnectionBase):
+async def test_connection(connection: ConnectionBase, request: Request):
     try:
+        tenant = await resolve_tenant_context(request, allow_default_email=True)
+        await _require_platform_scope(tenant, "connectors:write")
         is_valid, message, account_id = await connection_manager.test_connection(connection)
         if is_valid:
             return {"status": "success", "message": message, "accountId": account_id}
         raise HTTPException(status_code=400, detail=message)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 @app.post("/api/connections", response_model=Connection, dependencies=[Depends(require_auth_if_configured)])
-async def create_connection(connection: ConnectionBase, x_user_email: str = Header(...)):
+async def create_connection(connection: ConnectionBase, request: Request):
     try:
-        created = await connection_manager.create_connection(connection, x_user_email)
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "connectors:write")
+        created = await connection_manager.create_connection(
+            connection, tenant.user_email, org_id=tenant.org_id
+        )
         from resources_service import invalidate_resource_cache
-        invalidate_resource_cache(x_user_email)
-        invalidate_cluster_list_cache(x_user_email)
+        invalidate_resource_cache(tenant.user_email, org_id=tenant.org_id)
+        invalidate_cluster_list_cache(tenant.user_email, org_id=tenant.org_id)
         return created
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 @app.get("/api/connections", response_model=List[Connection], dependencies=[Depends(require_auth_if_configured)])
-async def list_connections(x_user_email: str = Header(...)):
+async def list_connections(request: Request):
     try:
-        return await connection_manager.list_connections(x_user_email)
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "connectors:read")
+        return await connection_manager.list_connections(tenant.user_email, org_id=tenant.org_id)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 @app.delete("/api/connections/{connection_id}", dependencies=[Depends(require_auth_if_configured)])
-async def delete_connection(connection_id: str):
+async def delete_connection(connection_id: str, request: Request):
     try:
-        if await connection_manager.delete_connection(connection_id):
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "connectors:write")
+        if await connection_manager.delete_connection(connection_id, org_id=tenant.org_id):
             from resources_service import invalidate_resource_cache
-            invalidate_resource_cache()
-            invalidate_cluster_list_cache()
+            invalidate_resource_cache(tenant.user_email, org_id=tenant.org_id)
+            invalidate_cluster_list_cache(tenant.user_email, org_id=tenant.org_id)
             return {"status": "success"}
         raise HTTPException(status_code=404, detail="Connection not found")
     except HTTPException:
@@ -1225,9 +3845,11 @@ async def delete_connection(connection_id: str):
         raise HTTPException(status_code=400, detail=str(e))
 
 @app.get("/api/connections/status", response_model=List[Dict], dependencies=[Depends(require_auth_if_configured)])
-async def check_connections_status(x_user_email: str = Header(...)):
+async def check_connections_status(request: Request):
     try:
-        connections = await connection_manager.list_connections(x_user_email)
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "connectors:read")
+        connections = await connection_manager.list_connections(tenant.user_email, org_id=tenant.org_id)
         if not connections:
             return []
 
@@ -1246,29 +3868,24 @@ async def check_connections_status(x_user_email: str = Header(...)):
             }
             for conn, (is_valid, message, account_id) in zip(connections, results)
         ]
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/aws/regions/{account_id}", dependencies=[Depends(require_auth_if_configured)])
-async def get_aws_regions(account_id: str, x_user_email: str = Header(...)):
+async def get_aws_regions(account_id: str, request: Request):
     try:
-        cache_key = f"regions:{account_id}"
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+        cache_key = f"regions:{tenant.org_id}:{account_id}"
         cached = _EKS_META_CACHE.get(cache_key)
         if cached and cached[0] > time.monotonic():
             return cached[1]
 
-        connection = await connection_manager.get_valid_connection(x_user_email)
-        if not connection:
-            raise HTTPException(status_code=400, detail="No active connection found")
-
         def _fetch_regions_sync():
-            client = boto3.client(
-                'ec2',
-                aws_access_key_id=connection.accessKey,
-                aws_secret_access_key=connection.secretKey,
-                region_name='us-east-1',
-                config=AWS_FAST_CFG,
-            )
+            client = _pooled_boto_client("ec2", connection, region="us-east-1", config=AWS_FAST_CFG)
             return [r['RegionName'] for r in client.describe_regions()['Regions']]
 
         regions = await asyncio.to_thread(_fetch_regions_sync)
@@ -1281,25 +3898,18 @@ async def get_aws_regions(account_id: str, x_user_email: str = Header(...)):
 
 
 @app.get("/api/aws/vpcs/{account_id}/{region}", dependencies=[Depends(require_auth_if_configured)])
-async def get_aws_vpcs(account_id: str, region: str, x_user_email: str = Header(...)):
+async def get_aws_vpcs(account_id: str, region: str, request: Request):
     try:
-        cache_key = f"vpcs:{account_id}:{region}"
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+        cache_key = f"vpcs:{tenant.org_id}:{account_id}:{region}"
         cached = _EKS_META_CACHE.get(cache_key)
         if cached and cached[0] > time.monotonic():
             return cached[1]
 
-        connection = await connection_manager.get_valid_connection(x_user_email)
-        if not connection:
-            raise HTTPException(status_code=400, detail="No active connection found")
-
         def _fetch_vpcs_sync():
-            client = boto3.client(
-                'ec2',
-                aws_access_key_id=connection.accessKey,
-                aws_secret_access_key=connection.secretKey,
-                region_name=region,
-                config=AWS_FAST_CFG,
-            )
+            client = _pooled_boto_client("ec2", connection, region=region, config=AWS_FAST_CFG)
             vpcs = []
             for vpc in client.describe_vpcs().get('Vpcs', []):
                 name = ''
@@ -1325,25 +3935,18 @@ async def get_aws_vpcs(account_id: str, region: str, x_user_email: str = Header(
 
 
 @app.get("/api/aws/zones/{account_id}/{region}", dependencies=[Depends(require_auth_if_configured)])
-async def get_aws_availability_zones(account_id: str, region: str, x_user_email: str = Header(...)):
+async def get_aws_availability_zones(account_id: str, region: str, request: Request):
     try:
-        cache_key = f"zones:{account_id}:{region}"
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+        cache_key = f"zones:{tenant.org_id}:{account_id}:{region}"
         cached = _EKS_META_CACHE.get(cache_key)
         if cached and cached[0] > time.monotonic():
             return cached[1]
 
-        connection = await connection_manager.get_valid_connection(x_user_email)
-        if not connection:
-            raise HTTPException(status_code=400, detail="No active connection found")
-
         def _fetch_zones_sync():
-            client = boto3.client(
-                'ec2',
-                aws_access_key_id=connection.accessKey,
-                aws_secret_access_key=connection.secretKey,
-                region_name=region,
-                config=AWS_FAST_CFG,
-            )
+            client = _pooled_boto_client("ec2", connection, region=region, config=AWS_FAST_CFG)
             response = client.describe_availability_zones(
                 Filters=[
                     {'Name': 'region-name', 'Values': [region]},
@@ -1368,6 +3971,427 @@ async def get_aws_availability_zones(account_id: str, region: str, x_user_email:
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
+@app.get("/api/aws/subnets/{account_id}/{region}/{vpc_id}", dependencies=[Depends(require_auth_if_configured)])
+async def get_aws_vpc_subnets(account_id: str, region: str, vpc_id: str, request: Request):
+    try:
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+        cache_key = f"subnets:{tenant.org_id}:{account_id}:{region}:{vpc_id}"
+        cached = _EKS_META_CACHE.get(cache_key)
+        if cached and cached[0] > time.monotonic():
+            return cached[1]
+
+        def _fetch_subnets_sync():
+            client = _pooled_boto_client("ec2", connection, region=region, config=AWS_FAST_CFG)
+            subnets = []
+            for sub in client.describe_subnets(Filters=[{"Name": "vpc-id", "Values": [vpc_id]}]).get("Subnets", []):
+                name = next((t.get("Value", "") for t in sub.get("Tags", []) if t.get("Key") == "Name"), "")
+                map_public = bool(sub.get("MapPublicIpOnLaunch", False))
+                is_public = map_public or ("public" in name.lower())
+                subnets.append({
+                    "id": sub["SubnetId"],
+                    "name": name or sub["SubnetId"],
+                    "cidr": sub.get("CidrBlock", ""),
+                    "availabilityZone": sub.get("AvailabilityZone", ""),
+                    "isPublic": is_public,
+                    "availableIpAddressCount": sub.get("AvailableIpAddressCount"),
+                })
+            subnets.sort(key=lambda s: (not s["isPublic"], s["availabilityZone"], s["name"]))
+            return subnets
+
+        subnets = await asyncio.to_thread(_fetch_subnets_sync)
+        _EKS_META_CACHE[cache_key] = (time.monotonic() + 60.0, subnets)
+        return subnets
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+def _get_eks_ami_sync(
+    connection: Any,
+    region: str,
+    ami_type: str,
+    kubernetes_version: Optional[str] = None,
+) -> Dict[str, Any]:
+    clean_ami_type = (ami_type or "amazon-linux-2023/x86_64/standard").strip().lstrip("/")
+    if clean_ami_type not in _ALLOWED_EKS_AMI_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported AMI type '{clean_ami_type}'. Allowed values: {', '.join(_ALLOWED_EKS_AMI_TYPES.keys())}",
+        )
+
+    target_k8s = (kubernetes_version or "").strip()
+    if not target_k8s:
+        supported = _get_eks_supported_versions_sync(connection, region)
+        target_k8s = supported.get("latest") or "1.35"
+
+    cache_key = f"eks_ami:{region}:{target_k8s}:{clean_ami_type}"
+    cached = _EKS_META_CACHE.get(cache_key)
+    if cached and cached[0] > time.monotonic():
+        return cached[1]
+
+    ssm = _pooled_boto_client("ssm", connection, region=region, config=AWS_FAST_CFG)
+
+    candidate_versions = [target_k8s]
+    if not kubernetes_version:
+        supported = _get_eks_supported_versions_sync(connection, region)
+        for v in supported.get("versions", []):
+            ver = v.get("version")
+            if ver and ver not in candidate_versions:
+                candidate_versions.append(ver)
+
+    last_err = None
+    for ver in candidate_versions[:4]:
+        param_name = f"/aws/service/eks/optimized-ami/{ver}/{clean_ami_type}/recommended/image_id"
+        try:
+            resp = ssm.get_parameter(Name=param_name)
+            param = resp.get("Parameter", {})
+            last_mod = param.get("LastModifiedDate")
+            result = {
+                "amiId": param.get("Value", ""),
+                "amiType": clean_ami_type,
+                "amiLabel": _ALLOWED_EKS_AMI_TYPES[clean_ami_type],
+                "kubernetesVersion": ver,
+                "region": region,
+                "parameterName": param_name,
+                "lastModified": last_mod.isoformat() if hasattr(last_mod, "isoformat") else last_mod,
+            }
+            _EKS_META_CACHE[cache_key] = (time.monotonic() + 300.0, result)
+            return result
+        except ssm.exceptions.ParameterNotFound as exc:
+            last_err = exc
+            if kubernetes_version:
+                break
+
+    raise HTTPException(
+        status_code=404,
+        detail=f"No recommended AWS EKS AMI found in {region} for Kubernetes {target_k8s} ({clean_ami_type}): {last_err}",
+    )
+
+
+@app.get("/api/aws/eks-ami/{account_id}/{region}", dependencies=[Depends(require_auth_if_configured)])
+async def get_eks_recommended_ami(
+    account_id: str,
+    region: str,
+    request: Request,
+    ami_type: str = "amazon-linux-2023/x86_64/standard",
+    kubernetes_version: Optional[str] = None,
+):
+    try:
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
+        connection = await connection_manager.get_catalog_connection(
+            tenant.user_email, account_id, org_id=tenant.org_id
+        )
+        if not connection:
+            raise HTTPException(
+                status_code=400,
+                detail="No active connection or platform catalog credentials found",
+            )
+        return await asyncio.to_thread(_get_eks_ami_sync, connection, region, ami_type, kubernetes_version)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to fetch recommended EKS AMI: {str(e)}")
+
+
+_EC2_CATALOG_TTL_SECONDS = 86400  # 24 hours persistent DB cache per AWS region
+_EC2_WARMING_REGIONS: set[str] = set()
+_PREFERRED_FAMILY_ORDER = {
+    "t3": 0,
+    "t3a": 1,
+    "t4g": 2,
+    "t2": 3,
+    "m6i": 4,
+    "m7i": 5,
+    "m6a": 6,
+    "m5": 7,
+    "m6g": 8,
+    "m7g": 9,
+    "c6i": 10,
+    "c7i": 11,
+    "c5": 12,
+    "c6g": 13,
+    "c7g": 14,
+    "r6i": 15,
+    "r7i": 16,
+    "r5": 17,
+    "r6g": 18,
+    "r7g": 19,
+    "g5": 20,
+    "g4dn": 21,
+    "g6": 22,
+    "g5g": 23,
+    "p4d": 24,
+    "p5": 25,
+    "inf2": 26,
+    "inf1": 27,
+    "trn1": 28,
+}
+_SIZE_ORDER = {
+    "nano": 0,
+    "micro": 1,
+    "small": 2,
+    "medium": 3,
+    "large": 4,
+    "xlarge": 5,
+    "2xlarge": 6,
+    "3xlarge": 7,
+    "4xlarge": 8,
+    "6xlarge": 9,
+    "8xlarge": 10,
+    "9xlarge": 11,
+    "12xlarge": 12,
+    "16xlarge": 13,
+    "18xlarge": 14,
+    "24xlarge": 15,
+    "32xlarge": 16,
+    "48xlarge": 17,
+}
+
+
+def _serialize_ec2_instance_type(item: Dict[str, Any]) -> Dict[str, Any]:
+    itype = str(item.get("InstanceType") or "")
+    parts = itype.split(".", 1)
+    family = parts[0] if parts else itype
+    size_label = parts[1] if len(parts) > 1 else ""
+    vcpus = int((item.get("VCpuInfo") or {}).get("DefaultVCpus") or 0)
+    mem_mib = int((item.get("MemoryInfo") or {}).get("SizeInMiB") or 0)
+    memory_gib = round(mem_mib / 1024.0, 2)
+    if memory_gib.is_integer():
+        memory_gib = int(memory_gib)
+    archs = list((item.get("ProcessorInfo") or {}).get("SupportedArchitectures") or [])
+    gpus = list((item.get("GpuInfo") or {}).get("Gpus") or [])
+    neurons = list((item.get("NeuronInfo") or {}).get("NeuronDevices") or [])
+
+    if any(g.get("Manufacturer") == "NVIDIA" for g in gpus):
+        category = "nvidia"
+    elif neurons or item.get("NeuronInfo"):
+        category = "neuron"
+    elif gpus:
+        category = "other-gpu"
+    else:
+        category = "standard"
+
+    gpu_summary = ""
+    if gpus:
+        g0 = gpus[0]
+        gcount = sum(int(g.get("Count") or 1) for g in gpus)
+        gpu_summary = f"{gcount}x {g0.get('Manufacturer', '')} {g0.get('Name', '')}".strip()
+    elif neurons:
+        n0 = neurons[0]
+        ncount = sum(int(n.get("Count") or 1) for n in neurons)
+        gpu_summary = f"{ncount}x AWS {n0.get('Name', 'Neuron')}".strip()
+
+    return {
+        "instanceType": itype,
+        "family": family,
+        "size": size_label,
+        "vcpus": vcpus,
+        "memoryGiB": memory_gib,
+        "architectures": archs,
+        "category": category,
+        "accelerator": gpu_summary or None,
+        "currentGeneration": bool(item.get("CurrentGeneration", True)),
+        "freeTierEligible": bool(item.get("FreeTierEligible", False)),
+        "bareMetal": bool(item.get("BareMetal", False)),
+    }
+
+
+def _sort_instance_types(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return sorted(
+        items,
+        key=lambda t: (
+            bool(t.get("bareMetal")),
+            not bool(t.get("currentGeneration")),
+            _PREFERRED_FAMILY_ORDER.get(str(t.get("family")), 999),
+            str(t.get("family")),
+            _SIZE_ORDER.get(str(t.get("size")), 99),
+            t.get("vcpus", 0),
+            str(t.get("instanceType")),
+        ),
+    )
+
+
+def _filter_instance_types_for_ami(catalog: List[Dict[str, Any]], ami_type: str) -> List[Dict[str, Any]]:
+    clean_ami = (ami_type or "amazon-linux-2023/x86_64/standard").strip().lower()
+    want_arm = "/arm64/" in clean_ami
+    want_arch = "arm64" if want_arm else "x86_64"
+    if clean_ami.endswith("/nvidia"):
+        want_cat = "nvidia"
+    elif clean_ami.endswith("/neuron"):
+        want_cat = "neuron"
+    else:
+        want_cat = "standard"
+
+    return [
+        t
+        for t in catalog
+        if want_arch in (t.get("architectures") or []) and t.get("category") == want_cat
+    ]
+
+
+def _get_cached_ec2_catalog_only(region: str) -> Optional[Tuple[List[Dict[str, Any]], str]]:
+    clean_region = (region or "us-east-1").strip()
+    mem_key = f"ec2_instance_types:{clean_region}"
+    db_key = f"ec2_instance_types:{clean_region}"
+
+    cached = _EKS_META_CACHE.get(mem_key)
+    if cached and cached[0] > time.monotonic():
+        return cached[1], "memory-cache"
+
+    try:
+        db = get_db()
+        with db.session_scope() as session:
+            row = (
+                session.query(AwsCatalogCacheRecord)
+                .filter(AwsCatalogCacheRecord.cache_key == db_key)
+                .first()
+            )
+            if row and row.updated_at:
+                age_sec = (datetime.utcnow() - row.updated_at).total_seconds()
+                if age_sec < _EC2_CATALOG_TTL_SECONDS and isinstance(row.payload_json, list):
+                    _EKS_META_CACHE[mem_key] = (time.monotonic() + 3600.0, row.payload_json)
+                    return row.payload_json, "db-cache"
+    except Exception as db_exc:
+        logger.warning(f"EC2 catalog DB cache read skipped: {db_exc}")
+    return None
+
+
+def _load_ec2_catalog_sync(connection: Any, region: str, refresh: bool = False) -> Tuple[List[Dict[str, Any]], str]:
+    clean_region = (region or getattr(connection, "region", None) or "us-east-1").strip()
+    mem_key = f"ec2_instance_types:{clean_region}"
+    db_key = f"ec2_instance_types:{clean_region}"
+
+    if not refresh:
+        cached_hit = _get_cached_ec2_catalog_only(clean_region)
+        if cached_hit:
+            return cached_hit
+
+    ec2 = _pooled_boto_client(
+        "ec2",
+        connection,
+        region=clean_region,
+        config=Config(connect_timeout=5, read_timeout=30, retries={"max_attempts": 2}),
+    )
+    paginator = ec2.get_paginator("describe_instance_types")
+    serialized: List[Dict[str, Any]] = []
+    for page in paginator.paginate(PaginationConfig={"PageSize": 100}):
+        for raw in page.get("InstanceTypes", []):
+            serialized.append(_serialize_ec2_instance_type(raw))
+
+    catalog = _sort_instance_types(serialized)
+    _EKS_META_CACHE[mem_key] = (time.monotonic() + 3600.0, catalog)
+
+    try:
+        db = get_db()
+        with db.session_scope() as session:
+            existing = (
+                session.query(AwsCatalogCacheRecord)
+                .filter(AwsCatalogCacheRecord.cache_key == db_key)
+                .first()
+            )
+            if existing:
+                existing.payload_json = catalog
+                existing.updated_at = datetime.utcnow()
+            else:
+                session.add(
+                    AwsCatalogCacheRecord(
+                        cache_key=db_key,
+                        payload_json=catalog,
+                        updated_at=datetime.utcnow(),
+                    )
+                )
+    except Exception as db_exc:
+        logger.warning(f"EC2 catalog DB cache write skipped: {db_exc}")
+
+    return catalog, "aws-live"
+
+
+async def _warm_ec2_instance_catalog(connection: Any, region: str) -> None:
+    clean_region = (region or "us-east-1").strip()
+    mem_key = f"ec2_instance_types:{clean_region}"
+    cached = _EKS_META_CACHE.get(mem_key)
+    if (cached and cached[0] > time.monotonic()) or clean_region in _EC2_WARMING_REGIONS:
+        return
+    _EC2_WARMING_REGIONS.add(clean_region)
+    try:
+        await asyncio.to_thread(_load_ec2_catalog_sync, connection, clean_region, False)
+    except Exception as exc:
+        logger.debug(f"Background EC2 catalog warm skipped for {clean_region}: {exc}")
+    finally:
+        _EC2_WARMING_REGIONS.discard(clean_region)
+
+
+@app.get("/api/aws/eks-instance-types/{account_id}/{region}", dependencies=[Depends(require_auth_if_configured)])
+async def get_eks_compatible_instance_types(
+    account_id: str,
+    region: str,
+    request: Request,
+    ami_type: str = "amazon-linux-2023/x86_64/standard",
+    refresh: bool = False,
+):
+    try:
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
+        if not refresh:
+            cached_hit = await asyncio.to_thread(_get_cached_ec2_catalog_only, region)
+            if cached_hit:
+                catalog, source = cached_hit
+                compatible = _filter_instance_types_for_ami(catalog, ami_type)
+                return {
+                    "region": region,
+                    "amiType": ami_type,
+                    "source": source,
+                    "totalCatalogCount": len(catalog),
+                    "count": len(compatible),
+                    "instanceTypes": compatible,
+                }
+
+        connection = await connection_manager.get_catalog_connection(
+            tenant.user_email, account_id, org_id=tenant.org_id
+        )
+        if not connection:
+            raise HTTPException(
+                status_code=400,
+                detail="No active connection or platform catalog credentials found",
+            )
+        catalog, source = await asyncio.to_thread(_load_ec2_catalog_sync, connection, region, refresh)
+        compatible = _filter_instance_types_for_ami(catalog, ami_type)
+        return {
+            "region": region,
+            "amiType": ami_type,
+            "source": source,
+            "totalCatalogCount": len(catalog),
+            "count": len(compatible),
+            "instanceTypes": compatible,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to fetch EC2 instance types: {str(e)}")
+
+
 from tesserak_router import public_router as tesserak_public_router, router as tesserak_router
+from cluster_access import router as cluster_access_router
+from cluster_explorer import (
+    router as cluster_explorer_router,
+    shutdown_overview_refresher,
+    startup_overview_refresher,
+)
+from toolbox import router as toolbox_router, shutdown_toolbox, startup_toolbox
 app.include_router(tesserak_public_router)
 app.include_router(tesserak_router)
+app.include_router(org_context_router)
+app.include_router(org_portability_router)
+app.include_router(rbac_policy_router)
+app.include_router(cluster_access_router)
+app.include_router(cluster_explorer_router)
+app.include_router(toolbox_router)
+app.add_event_handler("startup", startup_toolbox)
+app.add_event_handler("shutdown", shutdown_toolbox)
+app.add_event_handler("startup", startup_overview_refresher)
+app.add_event_handler("shutdown", shutdown_overview_refresher)

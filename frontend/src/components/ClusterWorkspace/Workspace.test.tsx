@@ -1,0 +1,312 @@
+import React from 'react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { clearSwrCache } from '../../utils/swrCache';
+import { ClusterSummaryPanel, KubernetesFleet } from './Capacity';
+import ResourceExplorer from './ResourceExplorer';
+import { ClusterTarget, clusterApi, workspacePath } from './api';
+
+jest.setTimeout(30000);
+
+const mockNavigate = jest.fn();
+jest.mock('react-router-dom', () => ({ useNavigate: () => mockNavigate }), { virtual: true });
+jest.mock(
+  './TerminalSurface',
+  () =>
+    (props: {
+      ticketPath?: string;
+      wsPath?: string;
+      onStatus?: (frame: { type?: string; status?: string; code?: string; message?: string }) => void;
+      onDisconnect?: (reason?: string) => void;
+    }) => (
+      <div data-testid="terminal-surface" data-ticket-path={props.ticketPath || ''} data-ws-path={props.wsPath || ''}>
+        <span>Terminal stream</span>
+        <button type="button" onClick={() => props.onStatus?.({ type: 'status', status: 'connected' })}>
+          Simulate connected
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            props.onStatus?.({ type: 'error', code: 'SHELL_EXITED' });
+            props.onDisconnect?.();
+          }}
+        >
+          Simulate shell exited
+        </button>
+      </div>
+    )
+);
+
+const cluster: ClusterTarget = { accountId:'111111111111', region:'us-east-1', name:'shared-name' };
+const another = { ...cluster, accountId:'222222222222', region:'eu-west-1' };
+const amounts = { capacity: 4, allocatable: 3, requests: 2, limits: 6, usage:null };
+const summary = { health:'warning', namespace:null, version:'v1.30', observed_at:'2026-01-01T10:00:00Z',
+  nodes:{ total:3, ready:2, unschedulable:1 }, pods:{ total:8, pending:2, failed:0 }, cpu:amounts,
+  memory:{ ...amounts, capacity:16 }, metrics_coverage:{ reporting:null, expected:3 }, unavailable:['metrics'], availability:{ metrics:'not_served' } };
+const originalFetch = global.fetch;
+const respond = (value: unknown, status = 200) => ({
+  ok: status >= 200 && status < 300, status, headers: new Headers({ 'Content-Type':'application/json' }),
+  json: async () => value, text: async () => JSON.stringify(value),
+} as Response);
+afterEach(() => {
+  clearSwrCache();
+  global.fetch = originalFetch;
+});
+
+test('reports unavailable measurements separately from overcommitted limits', async () => {
+  global.fetch = jest.fn().mockResolvedValue(respond(summary));
+  render(<ClusterSummaryPanel cluster={cluster} revision={0} navigate={mockNavigate} />);
+  expect(await screen.findByText('16 GiB')).toBeInTheDocument();
+  expect(screen.getByText('6 cores (200%)')).toBeInTheDocument();
+  expect(screen.getAllByText('Unavailable')).toHaveLength(2);
+  fireEvent.click(screen.getByRole('button', {name:'Investigate warnings'}));
+  expect(mockNavigate).toHaveBeenCalledWith(`${workspacePath(cluster,'browse')}?kind=events&q=Warning`);
+});
+
+test('does not count a forbidden same-name cluster as healthy or include it in capacity', async () => {
+  global.fetch = jest.fn(async input => {
+    const url = String(input);
+    if (url.endsWith('/api/kubernetes/fleet-summary')) {
+      return respond({
+        clusters: [
+          { ...cluster, summary },
+          { ...another, summary: null, summaryError: '403 Not permitted' },
+        ],
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  render(<KubernetesFleet />);
+  expect(await screen.findByText('403 Not permitted')).toBeVisible();
+  expect(screen.getAllByText('1 of 2 clusters reporting')).toHaveLength(2);
+  fireEvent.click(screen.getAllByRole('button', {name:'Inspect cluster'})[1]);
+  expect(mockNavigate).toHaveBeenCalledWith(workspacePath(another,'overview'));
+});
+
+test('falls back to legacy clusters and summary endpoints on 404 but surfaces 500 errors without fallback', async () => {
+  const legacyFetcher = jest.fn(async input => {
+    const url = String(input);
+    if (url.endsWith('/api/kubernetes/fleet-summary')) return respond({ detail: 'Not found' }, 404);
+    if (url.endsWith('/api/kubernetes/clusters')) return respond({ clusters: [cluster, another] });
+    if (url.endsWith(`${clusterApi(cluster)}/summary`)) return respond(summary);
+    if (url.endsWith(`${clusterApi(another)}/summary`)) return respond({ detail: 'Not permitted' }, 403);
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  global.fetch = legacyFetcher;
+
+  const { unmount } = render(<KubernetesFleet />);
+  expect(await screen.findByText('403 Not permitted')).toBeVisible();
+  expect(screen.getAllByText('1 of 2 clusters reporting')).toHaveLength(2);
+  expect(legacyFetcher.mock.calls.some(([u]) => String(u).endsWith('/api/kubernetes/clusters'))).toBe(true);
+
+  unmount();
+  clearSwrCache();
+
+  const failingFetcher = jest.fn(async input => {
+    const url = String(input);
+    if (url.endsWith('/api/kubernetes/fleet-summary')) {
+      return respond({ detail: 'Fleet backend unavailable' }, 500);
+    }
+    throw new Error(`Should not fall back on 500: ${url}`);
+  });
+  global.fetch = failingFetcher;
+
+  render(<KubernetesFleet />);
+  expect(await screen.findByText('500 Fleet backend unavailable')).toBeVisible();
+  expect(failingFetcher.mock.calls.some(([u]) => String(u).endsWith('/api/kubernetes/clusters'))).toBe(false);
+  expect(failingFetcher.mock.calls.some(([u]) => String(u).includes('/summary'))).toBe(false);
+});
+
+const podKind = {group:'core',version:'v1',resource:'pods',kind:'Pod',namespaced:true,can_list:true,can_get:true};
+const row = {name:'web',namespace:'team',kind:'Pod',uid:'pod-uid',node:'worker-1',created_at:'2026-01-01T00:00:00Z',status:'Running'};
+test('keeps namespace and list search in the link and pins a drill-down to the observed object UID', async () => {
+  const navigate = jest.fn();
+  global.fetch = jest.fn(async input => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/kinds')) return respond({items:[podKind],namespace:'team',partial:false});
+    if (url.pathname.endsWith('/resources/core/v1/pods') && url.searchParams.get('namespace') === 'team') {
+      return respond({items:[row],continue_token:'next-token',observed_at:summary.observed_at});
+    }
+    throw new Error('Unexpected request');
+  });
+  render(<ResourceExplorer cluster={cluster} revision={0} search={new URLSearchParams('kind=pods&ns=team&q=web')} onChange={navigate} />);
+  fireEvent.click(await screen.findByText('web', {}, { timeout: 4000 }));
+  const params: URLSearchParams = navigate.mock.calls[0][0];
+  expect(Object.fromEntries(params.entries())).toMatchObject({kind:'pods', ns:'team', q:'web', object:'web', objectNs:'team', uid:'pod-uid'});
+  fireEvent.click(screen.getByRole('button',{name:'Next page'}));
+  expect(navigate.mock.calls[1][0].get('cursor')).toBe('next-token');
+});
+
+test('does not open logs for a replaced pod from an old bookmark', async () => {
+  const fetcher = jest.fn(async input => {
+    if (String(input).includes('/kinds')) return respond({items:[podKind],partial:false,namespace:'team'});
+    return respond({detail:'The object UID has changed.'},409);
+  });
+  global.fetch = fetcher;
+  render(<ResourceExplorer cluster={cluster} revision={0}
+    search={new URLSearchParams('kind=pods&object=web&objectNs=team&uid=old&view=logs')} onChange={jest.fn()} />);
+  expect(await screen.findByText('409 The object UID has changed.')).toBeVisible();
+  await waitFor(() => expect(fetcher.mock.calls).toHaveLength(2));
+  expect(fetcher.mock.calls.some(([u]) => String(u).includes('/logs'))).toBe(false);
+});
+
+const podDetail = {
+  summary: row,
+  metadata_only: false,
+  containers: ['app'],
+  manifest: {
+    kind: 'Pod',
+    metadata: { name: 'web', namespace: 'team', uid: 'pod-uid' },
+    spec: { containers: [{ name: 'app' }] },
+    status: { containerStatuses: [{ name: 'app', state: { running: { startedAt: '2026-01-01T00:00:00Z' } } }] },
+  },
+};
+
+test('streams pod logs over SSE, filters displayed lines, and falls back to /logs on 404', async () => {
+  const encode = (s: string) => Uint8Array.from(s, (c) => c.charCodeAt(0));
+  const chunks = [
+    encode('event: log\ndata: {"line":"2026-01-01T00:00:01Z INFO server started"}\n\n'),
+    encode('event: log\ndata: {"line":"2026-01-01T00:00:02Z ERROR upstream timeout"}\n\n'),
+    encode('event: end\ndata: {}\n\n'),
+  ];
+  let chunkIdx = 0;
+
+  const fetcher = jest.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/kinds')) {
+      return respond({ items: [podKind], namespace: 'team', partial: false });
+    }
+    if (url.pathname.endsWith('/resources/core/v1/pods/web')) {
+      return respond(podDetail);
+    }
+    if (url.pathname.endsWith('/logs/stream')) {
+      if (url.searchParams.get('previous') === 'true') {
+        return respond({ detail: 'Streaming endpoint not found' }, 404);
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'Content-Type': 'text/event-stream' }),
+        body: {
+          getReader: () => ({
+            read: async () =>
+              chunkIdx < chunks.length
+                ? { done: false, value: chunks[chunkIdx++] }
+                : { done: true, value: undefined },
+            cancel: async () => undefined,
+          }),
+        },
+      } as unknown as Response;
+    }
+    if (url.pathname.endsWith('/logs')) {
+      return respond({ text: 'previous container line 1\nprevious container line 2' });
+    }
+    throw new Error(`Unexpected request: ${url.toString()}`);
+  });
+  global.fetch = fetcher;
+
+  render(
+    <ResourceExplorer
+      cluster={cluster}
+      revision={0}
+      search={new URLSearchParams('kind=pods&object=web&objectNs=team&uid=pod-uid&view=logs')}
+      onChange={jest.fn()}
+    />
+  );
+
+  expect(await screen.findByText(/INFO server started/)).toBeVisible();
+  expect(screen.getByText(/ERROR upstream timeout/)).toBeVisible();
+
+  fireEvent.change(screen.getByLabelText('Filter displayed lines'), { target: { value: 'ERROR' } });
+  expect(screen.getByText(/ERROR upstream timeout/)).toBeVisible();
+  expect(screen.queryByText(/INFO server started/)).not.toBeInTheDocument();
+
+  fireEvent.change(screen.getByLabelText('Filter displayed lines'), { target: { value: '' } });
+  fireEvent.click(screen.getByLabelText('Previous container'));
+
+  expect(await screen.findByText(/previous container line 1/)).toBeVisible();
+  expect(screen.getByText(/previous container line 2/)).toBeVisible();
+  expect(fetcher.mock.calls.some(([u]) => new URL(String(u)).pathname.endsWith('/logs'))).toBe(true);
+});
+
+test('launches ephemeral debug container, polls until running, switches terminal, and handles SHELL_EXITED cleanly', async () => {
+  let ephPolls = 0;
+  let launched = false;
+
+  const fetcher = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/kinds')) {
+      return respond({ items: [podKind], namespace: 'team', partial: false });
+    }
+    if (url.pathname.endsWith('/pods/team/web/ephemeral-containers') && init?.method === 'POST') {
+      launched = true;
+      return respond({ name: 'debugger-xyz', image: 'nicolaka/netshoot:latest', targetContainerName: 'app' });
+    }
+    if (url.pathname.endsWith('/resources/core/v1/pods/web')) {
+      if (!launched) return respond(podDetail);
+      // Direct poll from PodTerminalTab omits uid; ResourceExplorer refresh includes uid
+      if (!url.searchParams.get('uid')) {
+        ephPolls += 1;
+      }
+      const running = ephPolls >= 2;
+      return respond({
+        ...podDetail,
+        manifest: {
+          ...podDetail.manifest,
+          spec: {
+            containers: [{ name: 'app' }],
+            ephemeralContainers: [{ name: 'debugger-xyz' }],
+          },
+          status: {
+            containerStatuses: [{ name: 'app', state: { running: { startedAt: '2026-01-01T00:00:00Z' } } }],
+            ephemeralContainerStatuses: [
+              {
+                name: 'debugger-xyz',
+                state: running
+                  ? { running: { startedAt: '2026-01-01T00:01:00Z' } }
+                  : { waiting: { reason: 'ContainerCreating' } },
+              },
+            ],
+          },
+        },
+      });
+    }
+    throw new Error(`Unexpected request: ${url.toString()}`);
+  });
+  global.fetch = fetcher;
+
+  render(
+    <ResourceExplorer
+      cluster={cluster}
+      revision={0}
+      search={new URLSearchParams('kind=pods&object=web&objectNs=team&uid=pod-uid&view=terminal')}
+      onChange={jest.fn()}
+    />
+  );
+
+  const initialSurface = await screen.findByTestId('terminal-surface');
+  expect(initialSurface.getAttribute('data-ticket-path')).toContain('container=app');
+
+  fireEvent.click(screen.getByRole('button', { name: 'Launch Ephemeral Container' }));
+  const dialog = await screen.findByRole('dialog');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Launch container' }));
+
+  await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument(), { timeout: 5000 });
+  await waitFor(() =>
+    expect(screen.getByTestId('terminal-surface').getAttribute('data-ticket-path')).toContain('container=debugger-xyz')
+  );
+
+  const postCall = fetcher.mock.calls.find(
+    ([u, init]) => String(u).includes('/ephemeral-containers') && init?.method === 'POST'
+  );
+  expect(postCall).toBeDefined();
+  expect(JSON.parse(String(postCall![1]?.body))).toMatchObject({
+    image: 'nicolaka/netshoot:latest',
+    targetContainer: 'app',
+    namePrefix: 'debugger',
+  });
+  expect(ephPolls).toBeGreaterThanOrEqual(2);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Simulate shell exited' }));
+  expect(await screen.findByText('Shell exited')).toBeVisible();
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+});

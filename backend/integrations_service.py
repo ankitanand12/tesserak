@@ -104,6 +104,7 @@ async def verify_integration_credentials(
     region: Optional[str] = None,
     connection_manager: Any = None,
     user_email: str = "",
+    org_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Validate credentials directly against the real external provider API or AWS SDK.
@@ -291,7 +292,11 @@ async def verify_integration_credentials(
         reg = (region or "").strip()
 
         if not (ak and sk) and connection_manager is not None and user_email:
-            conn = await connection_manager.get_active_connection(user_email)
+            conn = (
+                await connection_manager.get_active_connection(user_email, org_id=org_id)
+                if org_id is not None
+                else await connection_manager.get_active_connection(user_email)
+            )
             if conn:
                 ak = conn.accessKey
                 sk = conn.secretKey

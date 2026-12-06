@@ -1,0 +1,89 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-tesserak}
+      POSTGRES_USER: ${POSTGRES_USER:-tesserak}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tesserak123}
+    volumes:
+      - tesserak_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-tesserak} -d $${POSTGRES_DB:-tesserak}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    profiles: ["scale"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-tesserak}:${POSTGRES_PASSWORD:-tesserak123}@postgres:5432/${POSTGRES_DB:-tesserak}
+      TESSERAK_SESSION_SECRET: ${TESSERAK_SESSION_SECRET:-}
+      REDIS_URL: ${REDIS_URL:-}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      CORS_ALLOW_ORIGIN_REGEX: ${CORS_ALLOW_ORIGIN_REGEX:-}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      AUTH0_DOMAIN: ${AUTH0_DOMAIN:-}
+      AUTH0_AUDIENCE: ${AUTH0_AUDIENCE:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
+      SMTP_USE_SSL: ${SMTP_USE_SSL:-false}
+      TESSERAK_DISABLE_BG_REFRESH: ${TESSERAK_DISABLE_BG_REFRESH:-0}
+      TESSERAK_CATALOG_AWS_ACCESS_KEY_ID: ${TESSERAK_CATALOG_AWS_ACCESS_KEY_ID:-}
+      TESSERAK_CATALOG_AWS_SECRET_ACCESS_KEY: ${TESSERAK_CATALOG_AWS_SECRET_ACCESS_KEY:-}
+      TESSERAK_CATALOG_AWS_REGION: ${TESSERAK_CATALOG_AWS_REGION:-us-east-1}
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/auth/status', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      TESSERAK_API_URL: ${TESSERAK_API_URL:-}
+      TESSERAK_AUTH0_DOMAIN: ${TESSERAK_AUTH0_DOMAIN:-}
+      TESSERAK_AUTH0_CLIENT_ID: ${TESSERAK_AUTH0_CLIENT_ID:-}
+      TESSERAK_AUTH0_AUDIENCE: ${TESSERAK_AUTH0_AUDIENCE:-}
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/runtime-config.js"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  tesserak_pgdata:

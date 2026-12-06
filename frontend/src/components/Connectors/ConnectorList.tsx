@@ -15,6 +15,7 @@ import {
 import DeleteIcon from '@mui/icons-material/Delete';
 import CloudIcon from '@mui/icons-material/Cloud';
 import { useTesserakAuth } from '../../auth/AuthContext';
+import { apiUrl } from '../../config/api';
 import Perspective3DCard from '../Perspective3DCard';
 
 export interface Connector {
@@ -54,7 +55,7 @@ const ConnectorList: React.FC<ConnectorListProps> = ({
     let cancelled = false;
     const checkStatus = async () => {
       try {
-        const response = await fetch('http://localhost:8000/api/connections/status', {
+        const response = await fetch(apiUrl('/api/connections/status'), {
           headers: {
             'x-user-email': userEmail,
             Accept: 'application/json',

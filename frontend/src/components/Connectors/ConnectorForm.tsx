@@ -7,6 +7,7 @@ import {
   CircularProgress,
   Alert
 } from '@mui/material';
+import { apiUrl } from '../../config/api';
 
 interface ConnectorFormProps {
   onSubmit: (credentials: {
@@ -39,7 +40,7 @@ const ConnectorForm: React.FC<ConnectorFormProps> = ({ onSubmit }) => {
     setErrorMessage('');
 
     try {
-      const response = await fetch('http://localhost:8000/api/connections/test', {
+      const response = await fetch(apiUrl('/api/connections/test'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
