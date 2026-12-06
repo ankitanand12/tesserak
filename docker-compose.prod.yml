@@ -1,0 +1,22 @@
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      frontend:
+        condition: service_healthy
+    environment:
+      DOMAIN: ${DOMAIN:-app.technophilesworld.com}
+      ACME_EMAIL: ${ACME_EMAIL:-admin@technophilesworld.com}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - tesserak_caddy_data:/data
+      - tesserak_caddy_config:/config
+
+volumes:
+  tesserak_caddy_data:
+  tesserak_caddy_config:

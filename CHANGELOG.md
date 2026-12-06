@@ -6,7 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v1.4.0] - 2026-12-06
+
 ### Added
+- **2026-12-06** — Public HTTPS Reverse Proxy Deployment Overlay (`Caddyfile`, `docker-compose.prod.yml`, `docker-compose.yml`, `frontend/nginx.conf`, `.env.docker.example`, `README.md`, `PROJECT_CONTEXT.md`):
+  - Added `Caddyfile` (`app.technophilesworld.com` default via `$DOMAIN`/`$ACME_EMAIL`, `flush_interval -1` for unbuffered SSE/WebSockets, `50MB` request limit) and `docker-compose.prod.yml` (`caddy:2-alpine` on ports `80`/`443` with persistent `tesserak_caddy_data` / `tesserak_caddy_config` volumes).
+  - Updated `docker-compose.yml` port bindings to parameterize `${BACKEND_BIND_ADDR:-0.0.0.0}` and `${FRONTEND_BIND_ADDR:-0.0.0.0}` (preserving default local access while letting `.env` lock host ports to `127.0.0.1` in production), updated `frontend/nginx.conf` to preserve incoming `X-Forwarded-Proto` (`$forwarded_proto`) and `X-Forwarded-Host`, and documented `DOMAIN`, `ACME_EMAIL`, and bind variables in `.env.docker.example` and `README.md`.
 - **2026-12-06** — Host-Role Fail-Closed Gating, Multi-Method Connector Portability & Docker/Docs Finalization (Phase 6) (`backend/connections.py`, `backend/main.py`, `backend/org_portability.py`, `backend/requirements.txt`, `docker-compose.yml`, `.env.docker.example`, `README.md`, `backend/test_aws_auth_methods.py`):
   - Added `is_host_role_enabled()` in `backend/connections.py` (reused in `backend/main.py` `/api/connections/onboarding-config`) and gated `host_role` fail-closed inside `_validate_connection_fields` so `test_connection`, `create_connection`, `update_connection` (`validate=True` or `False`), and `_resolve_credentials_with_cache` reject `host_role` whenever `TESSERAK_ENABLE_HOST_ROLE` is not explicitly enabled (while still permitting migrations away from `host_role` to `iam_role`/`oidc_role`/`access_key`).
   - Extended `backend/org_portability.py` (`export_org_bundle` / `import_org_bundle`) to preserve `authMethod`, `roleArn`, `externalId` (passphrase-encrypted `bundle:v1:` or `"[REDACTED]"`), `accountId`, `clusterRoleArn`, `nodeRoleArn`, and `permissionTier` across workspace exports/imports, re-encrypting imported `externalId`s under the destination org DEK (`enc:v2:`) while marking redacted `iam_role` connectors, `oidc_role` connectors (whose `org:<org_id>:aws:<account_id>` `sub` claim changes in a new org), and disabled `host_role` connectors as `needs_credentials`.

@@ -1,0 +1,19 @@
+{
+	email {$ACME_EMAIL:admin@technophilesworld.com}
+}
+
+{$DOMAIN:app.technophilesworld.com} {
+	encode zstd gzip
+
+	request_body {
+		max_size 50MB
+	}
+
+	reverse_proxy frontend:80 {
+		flush_interval -1
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+	}
+}

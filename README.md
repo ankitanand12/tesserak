@@ -70,8 +70,10 @@ python -m org_portability import <bundle.json> [--passphrase ...] [--owner ...] 
 ```text
 tesserak/
 ├── .dockerignore
-├── .env.docker.example          # Docker Compose env template (local & EC2)
+├── .env.docker.example          # Docker Compose env template (local & public HTTPS)
+├── Caddyfile                    # Caddy auto-HTTPS reverse proxy for public domain deployment
 ├── docker-compose.yml           # postgres, optional redis (--profile scale), backend, frontend
+├── docker-compose.prod.yml      # Production Caddy HTTPS overlay (ports 80/443)
 ├── README.md
 ├── PROJECT_CONTEXT.md
 ├── GEMINI.md
@@ -161,10 +163,15 @@ docker compose --profile scale up -d --build
 ### Runtime Config Injection (`/runtime-config.js`)
 The frontend container injects `window.__TESSERAK_CONFIG__` into `/usr/share/nginx/html/runtime-config.js` at startup via `frontend/docker-entrypoint.sh` (served with `Cache-Control: no-store, no-cache, must-revalidate` and loaded before the React bundle in `frontend/public/index.html`). `frontend/src/config/api.ts` (`getApiBaseUrl`, `getRuntimeAuth0Config`) and `frontend/src/auth/AuthContext.tsx` read `TESSERAK_API_URL`, `TESSERAK_AUTH0_DOMAIN`, `TESSERAK_AUTH0_CLIENT_ID`, and `TESSERAK_AUTH0_AUDIENCE` dynamically at boot (falling back to `REACT_APP_*` when unset), so a single image works across localhost and EC2 without rebuilding.
 
-### Amazon EC2 Deployment Notes
-1. Generate a strong `TESSERAK_SESSION_SECRET` (`openssl rand -hex 32`) and `POSTGRES_PASSWORD` in `.env`.
-2. Set `FRONTEND_URL` and `CORS_ALLOWED_ORIGINS` to your EC2 public DNS/domain (e.g. `https://tesserak.example.com` or `http://<EC2_PUBLIC_IP>:3000`), and leave `TESSERAK_API_URL` empty to route API, SSE, and WebSocket traffic through Nginx on the same origin.
-3. If using Auth0, configure `TESSERAK_AUTH0_DOMAIN`, `TESSERAK_AUTH0_CLIENT_ID`, `TESSERAK_AUTH0_AUDIENCE`, `AUTH0_DOMAIN`, and `AUTH0_AUDIENCE` in `.env` and add your EC2 origin to Auth0 Allowed Callback/Logout/Web Origins.
+### Public HTTPS Deployment (GCP / EC2 + Custom Domain)
+1. Configure a DNS `A` record for your subdomain (e.g., `app.technophilesworld.com`) pointing to your VM's static public IP, and allow inbound TCP ports `80` and `443` in your cloud firewall (keep `3000`, `8000`, and `5432` closed externally).
+2. Generate a strong `TESSERAK_SESSION_SECRET` (`openssl rand -hex 32`) and `POSTGRES_PASSWORD` in `.env`, set `FRONTEND_BIND_ADDR=127.0.0.1` and `BACKEND_BIND_ADDR=127.0.0.1`, and set `DOMAIN`, `ACME_EMAIL`, `FRONTEND_URL`, `CORS_ALLOWED_ORIGINS`, and `TESSERAK_OIDC_ISSUER_URL` to your HTTPS origin (`https://app.technophilesworld.com`). Leave `TESSERAK_API_URL` empty to route API, SSE, OIDC, and WebSocket traffic through Nginx + Caddy on the same origin.
+3. If using Auth0, configure `TESSERAK_AUTH0_DOMAIN`, `TESSERAK_AUTH0_CLIENT_ID`, `TESSERAK_AUTH0_AUDIENCE`, `AUTH0_DOMAIN`, and `AUTH0_AUDIENCE` in `.env` and add `https://app.technophilesworld.com` to Auth0 Allowed Callback/Logout/Web Origins & CORS.
+4. Start the stack with the Caddy HTTPS overlay (`docker-compose.prod.yml`):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+```
 
 ---
 
