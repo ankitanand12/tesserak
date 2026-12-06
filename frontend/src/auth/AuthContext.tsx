@@ -1,9 +1,28 @@
-import React, { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { Auth0Provider, useAuth0 } from '@auth0/auth0-react';
 import { useNavigate } from 'react-router-dom';
-import { clearSwrCache } from '../utils/swrCache';
-import { apiUrl, isBackendApiRequest } from '../config/api';
-import type { AccountType } from '../types/user';
+import {
+  clearSwrCache,
+  getActiveSwrOrgId,
+  setActiveSwrOrgId,
+} from '../utils/swrCache';
+import { apiUrl, getRuntimeAuth0Config, isBackendApiRequest } from '../config/api';
+import type {
+  AccountType,
+  CreateOrgPayload,
+  EffectivePermissionsSummary,
+  OrgSummary,
+  PolicyRule,
+} from '../types/user';
 
 export const POST_LOGIN_REDIRECT_KEY = 'tesserakReturnTo';
 
@@ -70,21 +89,22 @@ interface TesserakAuthContextValue {
   isAuth0Configured: boolean;
   authMode: 'auth0' | 'local-fallback';
   authError: string | null;
+  orgs: OrgSummary[];
+  activeOrg: OrgSummary | null;
+  activeOrgId: string;
+  orgsLoading: boolean;
+  effectivePermissions: EffectivePermissionsSummary | null;
+  canPlatform: (scope: string) => boolean;
+  refreshAccess: () => Promise<void>;
+  switchOrg: (orgId: string) => void;
+  refreshOrgs: () => Promise<OrgSummary[]>;
+  createOrg: (payload: CreateOrgPayload) => Promise<OrgSummary>;
   loginWithLocal: (email: string, options?: LocalLoginOptions) => void;
   loginWithAuth0: (options?: Auth0LoginOptions) => Promise<void>;
   simulateAuth0Sso: (email: string, organization?: string) => void;
   logout: () => void;
   getAccessToken: () => Promise<string | null>;
 }
-
-const AUTH0_DOMAIN = (process.env.REACT_APP_AUTH0_DOMAIN || '').trim();
-const AUTH0_CLIENT_ID = (process.env.REACT_APP_AUTH0_CLIENT_ID || '').trim();
-const AUTH0_AUDIENCE = (process.env.REACT_APP_AUTH0_AUDIENCE || '').trim();
-
-const isRealAuth0EnvConfigured =
-  Boolean(AUTH0_DOMAIN && AUTH0_CLIENT_ID) &&
-  !AUTH0_DOMAIN.includes('your-tenant') &&
-  !AUTH0_CLIENT_ID.includes('your-auth0');
 
 const SESSION_TOKEN_KEY = 'tesserakSessionToken';
 
@@ -129,8 +149,11 @@ const resolveAuth0Identity = (auth0User: Record<string, any>) => {
 
 const TesserakAuthContext = createContext<TesserakAuthContextValue | null>(null);
 
-const readStoredUserProfile = (email: string | null): AuthSessionUser | null => {
-  if (!email) return null;
+const readStoredUserProfile = (
+  email: string | null,
+  profileRevision = 0
+): AuthSessionUser | null => {
+  if (!email || profileRevision < 0) return null;
   try {
     const users = JSON.parse(localStorage.getItem('users') || '{}');
     const profile = users[email] || {};
@@ -181,7 +204,8 @@ const persistLocalProfile = (
 
 const installBackendAuthInterceptor = (
   resolveToken: () => Promise<string | null>,
-  resolveUserEmail: () => string | null
+  resolveUserEmail: () => string | null,
+  resolveOrgId: () => string
 ): (() => void) => {
   const origFetch = window.fetch.bind(window);
   let inflightTokenPromise: Promise<string | null> | null = null;
@@ -211,6 +235,10 @@ const installBackendAuthInterceptor = (
       if (activeEmail) {
         headers.set('x-user-email', activeEmail);
       }
+      const activeOrgId = resolveOrgId();
+      if (activeOrgId && !headers.has('X-Org-Id')) {
+        headers.set('X-Org-Id', activeOrgId);
+      }
       try {
         const token = await getSingleFlightToken();
         if (token && !headers.has('Authorization')) {
@@ -226,6 +254,352 @@ const installBackendAuthInterceptor = (
 
   return () => {
     window.fetch = origFetch;
+  };
+};
+
+const normalizeOrgList = (raw: any): OrgSummary[] => {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item) => item && typeof item.id === 'string' && item.id.trim().length > 0)
+    .map((item) => ({
+      id: String(item.id),
+      slug: String(item.slug || item.id),
+      name: String(item.name || item.slug || 'Workspace'),
+      accountType: String(item.accountType || (item.isPersonal ? 'personal' : 'organization')),
+      baseRole: String(item.baseRole || 'owner'),
+      isPersonal: Boolean(item.isPersonal ?? item.accountType === 'personal'),
+      memberCount: typeof item.memberCount === 'number' ? item.memberCount : undefined,
+      createdAt: typeof item.createdAt === 'string' ? item.createdAt : undefined,
+      updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : undefined,
+    }));
+};
+
+const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) => {
+  const normalizedEmail = (userEmail || '').trim().toLowerCase() || null;
+  const [orgs, setOrgs] = useState<OrgSummary[]>([]);
+  const [activeOrgId, setActiveOrgId] = useState<string>(() => {
+    const stored = getActiveSwrOrgId();
+    return stored && stored !== 'default' ? stored : '';
+  });
+  const [orgsLoading, setOrgsLoading] = useState<boolean>(false);
+
+  const activeOrgIdRef = useRef<string>(activeOrgId);
+  activeOrgIdRef.current = activeOrgId;
+  const prevEmailRef = useRef<string | null>(normalizedEmail);
+
+  const resetOrgs = useCallback(() => {
+    setActiveSwrOrgId('default');
+    activeOrgIdRef.current = '';
+    setActiveOrgId('');
+    setOrgs([]);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (prevEmailRef.current !== normalizedEmail) {
+      prevEmailRef.current = normalizedEmail;
+      resetOrgs();
+    }
+  }, [normalizedEmail, resetOrgs]);
+
+  const switchOrg = useCallback((nextOrgId: string) => {
+    const cleaned = (nextOrgId || '').trim();
+    activeOrgIdRef.current = cleaned;
+    setActiveSwrOrgId(cleaned || 'default');
+    setActiveOrgId(cleaned);
+  }, []);
+
+  const refreshOrgs = useCallback(async (): Promise<OrgSummary[]> => {
+    if (!isAuthenticated || !normalizedEmail) {
+      return [];
+    }
+    setOrgsLoading(true);
+    try {
+      const res = await fetch(apiUrl('/api/orgs'));
+      if (!res || !res.ok) {
+        return [];
+      }
+      const data = await res.json().catch(() => null);
+      if (!data || !Array.isArray(data.orgs)) {
+        return [];
+      }
+      const nextOrgs = normalizeOrgList(data.orgs);
+      const currentStored = getActiveSwrOrgId();
+      const preferredId =
+        activeOrgIdRef.current || (currentStored !== 'default' ? currentStored : '');
+
+      let resolvedId = '';
+      if (preferredId && nextOrgs.some((o) => o.id === preferredId)) {
+        resolvedId = preferredId;
+      } else if (
+        typeof data.activeOrgId === 'string' &&
+        nextOrgs.some((o) => o.id === data.activeOrgId)
+      ) {
+        resolvedId = data.activeOrgId;
+      } else if (nextOrgs.length > 0) {
+        resolvedId = nextOrgs[0].id;
+      }
+
+      activeOrgIdRef.current = resolvedId;
+      setActiveSwrOrgId(resolvedId || 'default');
+      setActiveOrgId(resolvedId);
+      setOrgs(nextOrgs);
+      return nextOrgs;
+    } catch {
+      return [];
+    } finally {
+      setOrgsLoading(false);
+    }
+  }, [isAuthenticated, normalizedEmail]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !normalizedEmail) return;
+    void refreshOrgs();
+  }, [isAuthenticated, normalizedEmail, refreshOrgs]);
+
+  const createOrg = useCallback(
+    async (payload: CreateOrgPayload): Promise<OrgSummary> => {
+      const res = await fetch(apiUrl('/api/orgs'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: payload.name.trim(),
+          ...(payload.slug?.trim() ? { slug: payload.slug.trim() } : {}),
+          accountType: payload.accountType || 'organization',
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg =
+          (typeof body?.detail === 'string' && body.detail) ||
+          body?.detail?.message ||
+          body?.message ||
+          'Failed to create organization';
+        throw new Error(msg);
+      }
+      const rawOrg = body?.org || body;
+      const [created] = normalizeOrgList([rawOrg]);
+      if (!created) {
+        throw new Error('Organization created without a valid workspace ID');
+      }
+      setOrgs((prev) => {
+        const filtered = prev.filter((o) => o.id !== created.id);
+        return [...filtered, created];
+      });
+      switchOrg(created.id);
+      return created;
+    },
+    [switchOrg]
+  );
+
+  const activeOrg = useMemo(
+    () => orgs.find((o) => o.id === activeOrgId) || orgs[0] || null,
+    [orgs, activeOrgId]
+  );
+
+  return {
+    orgs,
+    activeOrg,
+    activeOrgId,
+    activeOrgIdRef,
+    orgsLoading,
+    switchOrg,
+    refreshOrgs,
+    createOrg,
+    resetOrgs,
+  };
+};
+
+const normalizePolicyRules = (raw: any): PolicyRule[] => {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((r) => r && typeof r === 'object')
+    .map((r) => ({
+      effect: r.effect === 'deny' ? 'deny' : 'allow',
+      clusters: Array.isArray(r.clusters) ? r.clusters.map(String) : ['*'],
+      namespaces: Array.isArray(r.namespaces) ? r.namespaces.map(String) : ['*'],
+      k8sResources: Array.isArray(r.k8sResources ?? r.k8s_resources)
+        ? (r.k8sResources ?? r.k8s_resources).map(String)
+        : ['*'],
+      actions: Array.isArray(r.actions) ? r.actions.map(String) : ['view'],
+      platformScopes: Array.isArray(r.platformScopes ?? r.platform_scopes)
+        ? (r.platformScopes ?? r.platform_scopes).map(String)
+        : [],
+    }));
+};
+
+const normalizeEffectivePermissions = (
+  raw: any,
+  fallbackOrgId: string,
+  fallbackEmail: string | null,
+  fallbackBaseRole?: string
+): EffectivePermissionsSummary | null => {
+  if (!raw || typeof raw !== 'object') return null;
+  const payload = raw.effective && typeof raw.effective === 'object' ? raw.effective : raw;
+  const hasAnyRbacField =
+    'baseRole' in payload ||
+    'base_role' in payload ||
+    'platformScopes' in payload ||
+    'platform_scopes' in payload ||
+    'policyFingerprint' in payload ||
+    'policy_fingerprint' in payload;
+  if (!hasAnyRbacField) {
+    return null;
+  }
+
+  return {
+    orgId: String(payload.orgId ?? payload.org_id ?? fallbackOrgId),
+    userEmail: String(payload.userEmail ?? payload.user_email ?? fallbackEmail ?? ''),
+    baseRole: String(payload.baseRole ?? payload.base_role ?? fallbackBaseRole ?? 'owner'),
+    groupIds: Array.isArray(payload.groupIds ?? payload.group_ids)
+      ? (payload.groupIds ?? payload.group_ids).map(String)
+      : undefined,
+    groupNames: Array.isArray(payload.groupNames ?? payload.group_names)
+      ? (payload.groupNames ?? payload.group_names).map(String)
+      : undefined,
+    groups: Array.isArray(payload.groups) ? payload.groups : [],
+    platformScopes: Array.isArray(payload.platformScopes ?? payload.platform_scopes)
+      ? (payload.platformScopes ?? payload.platform_scopes).map(String)
+      : [],
+    denyPlatformScopes: Array.isArray(payload.denyPlatformScopes ?? payload.deny_platform_scopes)
+      ? (payload.denyPlatformScopes ?? payload.deny_platform_scopes).map(String)
+      : [],
+    allowRules: normalizePolicyRules(payload.allowRules ?? payload.allow_rules),
+    denyRules: normalizePolicyRules(payload.denyRules ?? payload.deny_rules),
+    policyFingerprint: String(payload.policyFingerprint ?? payload.policy_fingerprint ?? ''),
+    isClusterAdmin: Boolean(payload.isClusterAdmin ?? payload.is_cluster_admin ?? false),
+    clusterWide:
+      typeof (payload.clusterWide ?? payload.cluster_wide) === 'boolean'
+        ? Boolean(payload.clusterWide ?? payload.cluster_wide)
+        : undefined,
+    allowedNamespaces: Array.isArray(payload.allowedNamespaces ?? payload.allowed_namespaces)
+      ? (payload.allowedNamespaces ?? payload.allowed_namespaces).map(String)
+      : undefined,
+    deniedNamespaces: Array.isArray(payload.deniedNamespaces ?? payload.denied_namespaces)
+      ? (payload.deniedNamespaces ?? payload.denied_namespaces).map(String)
+      : undefined,
+  };
+};
+
+const matchesPlatformScope = (pattern: string, wanted: string): boolean => {
+  const p = (pattern || '').trim();
+  if (!p) return false;
+  if (p === '*' || p === wanted) return true;
+  if (p.endsWith(':*')) {
+    return wanted.startsWith(p.slice(0, -1));
+  }
+  if (p.startsWith('*:')) {
+    return wanted.endsWith(p.slice(1));
+  }
+  return false;
+};
+
+const useEffectiveAccess = (
+  isAuthenticated: boolean,
+  userEmail: string | null,
+  activeOrgId: string,
+  activeOrg: OrgSummary | null
+) => {
+  const [effectivePermissions, setEffectivePermissions] =
+    useState<EffectivePermissionsSummary | null>(null);
+
+  const normalizedEmail = (userEmail || '').trim().toLowerCase() || null;
+
+  useLayoutEffect(() => {
+    setEffectivePermissions(null);
+  }, [isAuthenticated, normalizedEmail, activeOrgId]);
+
+  const refreshAccess = useCallback(async (): Promise<void> => {
+    if (!isAuthenticated || !normalizedEmail || !activeOrgId) {
+      setEffectivePermissions(null);
+      return;
+    }
+    try {
+      const res = await fetch(
+        apiUrl(`/api/orgs/${encodeURIComponent(activeOrgId)}/access/me`)
+      );
+      if (!res || !res.ok) {
+        setEffectivePermissions(null);
+        return;
+      }
+      const data = await res.json().catch(() => null);
+      const parsed = normalizeEffectivePermissions(
+        data,
+        activeOrgId,
+        normalizedEmail,
+        activeOrg?.baseRole
+      );
+      setEffectivePermissions(parsed);
+    } catch {
+      setEffectivePermissions(null);
+    }
+  }, [isAuthenticated, normalizedEmail, activeOrgId, activeOrg?.baseRole]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !normalizedEmail || !activeOrgId) {
+      return;
+    }
+    void refreshAccess();
+  }, [isAuthenticated, normalizedEmail, activeOrgId, refreshAccess]);
+
+  const canPlatform = useCallback(
+    (scope: string): boolean => {
+      const wanted = (scope || '').trim();
+      if (!wanted) return true;
+
+      if (effectivePermissions) {
+        if (effectivePermissions.baseRole === 'owner') return true;
+        const explicitlyDeniedScope = (effectivePermissions.denyPlatformScopes || []).some(
+          (pattern) => matchesPlatformScope(pattern, wanted)
+        );
+        if (explicitlyDeniedScope) return false;
+        const explicitlyDenied = effectivePermissions.denyRules.some((rule) =>
+          (rule.platformScopes || []).some((pattern) => matchesPlatformScope(pattern, wanted))
+        );
+        if (explicitlyDenied) return false;
+
+        if (
+          effectivePermissions.platformScopes.some((pattern) =>
+            matchesPlatformScope(pattern, wanted)
+          )
+        ) {
+          return true;
+        }
+        return effectivePermissions.allowRules.some((rule) =>
+          (rule.platformScopes || []).some((pattern) => matchesPlatformScope(pattern, wanted))
+        );
+      }
+
+      // Safe fallback while access/me is loading or mocked with {} in unit tests
+      const role = (activeOrg?.baseRole || '').toLowerCase();
+      if (!role) return true;
+      if (role === 'owner') return true;
+      if (role === 'admin') {
+        return wanted !== 'org:delete' && wanted !== 'org:export';
+      }
+      if (role === 'viewer') {
+        return wanted.endsWith(':read');
+      }
+      if (role === 'operator') {
+        return ![
+          'org:delete',
+          'org:export',
+          'members:manage',
+          'groups:manage',
+          'policies:manage',
+        ].includes(wanted);
+      }
+      if (role === 'custom') {
+        return false;
+      }
+      return true;
+    },
+    [effectivePermissions, activeOrg?.baseRole]
+  );
+
+  return {
+    effectivePermissions,
+    canPlatform,
+    refreshAccess,
   };
 };
 
@@ -259,9 +633,42 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
   }, []);
 
   const lastSyncedSigRef = useRef<string>('');
+  const hasAuth0User = Boolean(auth0User);
+  const auth0Email = auth0User?.email;
+  const auth0Sub = auth0User?.sub;
+  const auth0Nickname = auth0User?.nickname;
+  const auth0Picture = auth0User?.picture;
+  const auth0GivenName = auth0User?.given_name;
+  const auth0FamilyName = auth0User?.family_name;
+  const auth0Name = auth0User?.name;
+  const auth0OrgId = auth0User?.org_id;
+
+  const auth0Identity = useMemo(() => {
+    if (!hasAuth0User) return null;
+    return resolveAuth0Identity({
+      email: auth0Email,
+      sub: auth0Sub,
+      nickname: auth0Nickname,
+      picture: auth0Picture,
+      given_name: auth0GivenName,
+      family_name: auth0FamilyName,
+      name: auth0Name,
+      org_id: auth0OrgId,
+    });
+  }, [
+    hasAuth0User,
+    auth0Email,
+    auth0Sub,
+    auth0Nickname,
+    auth0Picture,
+    auth0GivenName,
+    auth0FamilyName,
+    auth0Name,
+    auth0OrgId,
+  ]);
 
   useLayoutEffect(() => {
-    if (auth0Authed && auth0User) {
+    if (auth0Authed && auth0Identity) {
       const {
         email,
         firstName,
@@ -269,7 +676,7 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
         orgId,
         defaultOrganization,
         picture: ssoPicture,
-      } = resolveAuth0Identity(auth0User);
+      } = auth0Identity;
       const sig = `${email}|${ssoPicture}|${firstName}|${lastName}|${orgId}`;
       if (lastSyncedSigRef.current === sig) {
         return;
@@ -297,24 +704,15 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
     } else {
       lastSyncedSigRef.current = '';
     }
-  }, [
-    auth0Authed,
-    auth0User?.email,
-    auth0User?.sub,
-    auth0User?.nickname,
-    auth0User?.picture,
-    auth0User?.given_name,
-    auth0User?.family_name,
-    auth0User?.name,
-    auth0User?.org_id,
-  ]);
+  }, [auth0Authed, auth0Identity]);
 
   const hasEmailSession = Boolean(localEmail && localToken);
   const effectiveEmail = auth0Authed
-    ? (auth0User ? resolveAuth0Identity(auth0User).email : localEmail || '').toLowerCase() || null
+    ? (auth0Identity ? auth0Identity.email : localEmail || '').toLowerCase() || null
     : hasEmailSession
     ? localEmail
     : null;
+  const isAuthed = Boolean(auth0Authed || hasEmailSession);
 
   const auth0AuthedRef = useRef(auth0Authed);
   auth0AuthedRef.current = auth0Authed;
@@ -324,29 +722,54 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
   effectiveEmailRef.current = effectiveEmail;
   const getTokenRef = useRef(getAccessTokenSilently);
   getTokenRef.current = getAccessTokenSilently;
+  const loginWithRedirectRef = useRef(loginWithRedirect);
+  loginWithRedirectRef.current = loginWithRedirect;
+  const auth0LogoutRef = useRef(auth0Logout);
+  auth0LogoutRef.current = auth0Logout;
+
+  const {
+    orgs,
+    activeOrg,
+    activeOrgId,
+    activeOrgIdRef,
+    orgsLoading,
+    switchOrg,
+    refreshOrgs,
+    createOrg,
+    resetOrgs,
+  } = useWorkspaceOrgs(isAuthed, effectiveEmail);
+
+  const { effectivePermissions, canPlatform, refreshAccess } = useEffectiveAccess(
+    isAuthed,
+    effectiveEmail,
+    activeOrgId,
+    activeOrg
+  );
 
   const hasBackendAuth = auth0Authed || Boolean(localToken);
 
-  // Attach Auth0 RS256 JWT or signed email session token + normalized x-user-email to FastAPI requests
+  // Attach Auth0 RS256 JWT or signed email session token + normalized x-user-email + X-Org-Id to FastAPI requests
   useLayoutEffect(() => {
     if (!hasBackendAuth) return;
     return installBackendAuthInterceptor(
       async () => {
         if (auth0AuthedRef.current) {
+          const { audience } = getRuntimeAuth0Config();
           const token = await getTokenRef.current({
-            authorizationParams: AUTH0_AUDIENCE ? { audience: AUTH0_AUDIENCE } : undefined,
+            authorizationParams: audience ? { audience } : undefined,
           });
           return token ?? null;
         }
         return localTokenRef.current;
       },
-      () => effectiveEmailRef.current
+      () => effectiveEmailRef.current,
+      () => activeOrgIdRef.current
     );
-  }, [hasBackendAuth]);
+  }, [hasBackendAuth, activeOrgIdRef]);
 
   // Persist/hydrate Auth0 SSO user profile with PostgreSQL once authenticated
   useEffect(() => {
-    if (!auth0Authed || !auth0User || !effectiveEmail) return;
+    if (!auth0Authed || !auth0Identity || !effectiveEmail) return;
     let active = true;
     const syncProfile = async () => {
       try {
@@ -357,7 +780,7 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
         const dbProfile = await res.json();
         const users = JSON.parse(localStorage.getItem('users') || '{}');
         const existing = users[effectiveEmail] || {};
-        const identity = resolveAuth0Identity(auth0User);
+        const identity = auth0Identity;
         const ssoPicture = identity.picture;
         const resolvedAvatar =
           (dbProfile?.avatarUrl || '').trim() ||
@@ -408,52 +831,52 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
     return () => {
       active = false;
     };
-  }, [auth0Authed, auth0User, effectiveEmail]);
+  }, [auth0Authed, auth0Identity, effectiveEmail]);
 
   const sessionUser = useMemo(() => {
-    const base = readStoredUserProfile(effectiveEmail);
+    const base = readStoredUserProfile(effectiveEmail, profileTick);
     if (!base) return null;
     return {
       ...base,
-      avatarUrl: base.avatarUrl || auth0User?.picture || '',
+      avatarUrl: base.avatarUrl || auth0Picture || '',
       authProvider,
     };
-  }, [effectiveEmail, authProvider, auth0User?.picture, profileTick]);
+  }, [effectiveEmail, authProvider, auth0Picture, profileTick]);
 
-  const value: TesserakAuthContextValue = {
-    sessionKey: auth0Authed ? `auth0:${auth0User?.sub || effectiveEmail}` : `email:${effectiveEmail}`,
-    isAuthenticated: Boolean(auth0Authed || hasEmailSession),
-    isLoading,
-    userEmail: effectiveEmail,
-    sessionUser,
-    isAuth0Configured: true,
-    authMode: 'auth0',
-    authError: error?.message || null,
-    loginWithLocal: (email: string, options?: LocalLoginOptions) => {
-      const provider: AuthSessionUser['authProvider'] = options?.token ? 'email' : 'local';
-      persistLocalProfile(email, provider, options);
-      setAuthProvider(provider);
-      setLocalToken(options?.token || null);
-      setLocalEmail(email);
-      setProfileTick((t) => t + 1);
-    },
-    loginWithAuth0: async (options?: Auth0LoginOptions) => {
-      const targetReturnTo =
-        (isSafeWorkspaceRedirect(options?.returnTo) ? options?.returnTo : null) ||
-        peekPostLoginRedirect() ||
-        '/overview';
-      await loginWithRedirect({
-        appState: {
-          returnTo: targetReturnTo,
-        },
-        authorizationParams: {
-          ...(options?.connection ? { connection: options.connection } : {}),
-          ...(options?.screen_hint ? { screen_hint: options.screen_hint } : {}),
-          ...(options?.login_hint ? { login_hint: options.login_hint } : {}),
-        },
-      });
-    },
-    simulateAuth0Sso: (email: string, organization = 'Enterprise SSO') => {
+  const baseSessionKey = auth0Authed
+    ? `auth0:${auth0Sub || effectiveEmail}`
+    : `email:${effectiveEmail}`;
+  const sessionKey = `${baseSessionKey}::${activeOrgId || 'default'}`;
+  const authError = error?.message || null;
+
+  const loginWithLocal = useCallback((email: string, options?: LocalLoginOptions) => {
+    const provider: AuthSessionUser['authProvider'] = options?.token ? 'email' : 'local';
+    persistLocalProfile(email, provider, options);
+    setAuthProvider(provider);
+    setLocalToken(options?.token || null);
+    setLocalEmail(email);
+    setProfileTick((t) => t + 1);
+  }, []);
+
+  const loginWithAuth0 = useCallback(async (options?: Auth0LoginOptions) => {
+    const targetReturnTo =
+      (isSafeWorkspaceRedirect(options?.returnTo) ? options?.returnTo : null) ||
+      peekPostLoginRedirect() ||
+      '/overview';
+    await loginWithRedirectRef.current({
+      appState: {
+        returnTo: targetReturnTo,
+      },
+      authorizationParams: {
+        ...(options?.connection ? { connection: options.connection } : {}),
+        ...(options?.screen_hint ? { screen_hint: options.screen_hint } : {}),
+        ...(options?.login_hint ? { login_hint: options.login_hint } : {}),
+      },
+    });
+  }, []);
+
+  const simulateAuth0Sso = useCallback(
+    (email: string, organization = 'Enterprise SSO') => {
       persistLocalProfile(email, 'auth0-demo-sso', {
         profile: {
           firstName: email.split('@')[0],
@@ -465,36 +888,94 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
       setAuthProvider('auth0-demo-sso');
       setLocalEmail(email);
     },
-    logout: () => {
-      const wasAuth0 = auth0Authed;
-      clearSwrCache();
+    []
+  );
+
+  const logout = useCallback(() => {
+    const wasAuth0 = auth0AuthedRef.current;
+    resetOrgs();
+    clearSwrCache();
+    try {
+      sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
+    } catch {
+      // Ignore sessionStorage access errors
+    }
+    localStorage.removeItem('currentUser');
+    localStorage.removeItem('authProvider');
+    localStorage.removeItem(SESSION_TOKEN_KEY);
+    setAuthProvider('local');
+    setLocalToken(null);
+    setLocalEmail(null);
+    if (wasAuth0) {
+      auth0LogoutRef.current({ logoutParams: { returnTo: window.location.origin } });
+    }
+  }, [resetOrgs]);
+
+  const getAccessToken = useCallback(async () => {
+    if (auth0AuthedRef.current) {
       try {
-        sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
+        const { audience } = getRuntimeAuth0Config();
+        const token = audience
+          ? await getTokenRef.current({ authorizationParams: { audience } })
+          : await getTokenRef.current();
+        return token ?? null;
       } catch {
-        // Ignore sessionStorage access errors
+        return null;
       }
-      localStorage.removeItem('currentUser');
-      localStorage.removeItem('authProvider');
-      localStorage.removeItem(SESSION_TOKEN_KEY);
-      setAuthProvider('local');
-      setLocalToken(null);
-      setLocalEmail(null);
-      if (wasAuth0) {
-        auth0Logout({ logoutParams: { returnTo: window.location.origin } });
-      }
-    },
-    getAccessToken: async () => {
-      if (auth0Authed) {
-        try {
-          const token = await getAccessTokenSilently();
-          return token ?? null;
-        } catch {
-          return null;
-        }
-      }
-      return localToken;
-    },
-  };
+    }
+    return localTokenRef.current;
+  }, []);
+
+  const value: TesserakAuthContextValue = useMemo(
+    () => ({
+      sessionKey,
+      isAuthenticated: isAuthed,
+      isLoading,
+      userEmail: effectiveEmail,
+      sessionUser,
+      isAuth0Configured: true,
+      authMode: 'auth0',
+      authError,
+      orgs,
+      activeOrg,
+      activeOrgId,
+      orgsLoading,
+      effectivePermissions,
+      canPlatform,
+      refreshAccess,
+      switchOrg,
+      refreshOrgs,
+      createOrg,
+      loginWithLocal,
+      loginWithAuth0,
+      simulateAuth0Sso,
+      logout,
+      getAccessToken,
+    }),
+    [
+      sessionKey,
+      isAuthed,
+      isLoading,
+      effectiveEmail,
+      sessionUser,
+      authError,
+      orgs,
+      activeOrg,
+      activeOrgId,
+      orgsLoading,
+      effectivePermissions,
+      canPlatform,
+      refreshAccess,
+      switchOrg,
+      refreshOrgs,
+      createOrg,
+      loginWithLocal,
+      loginWithAuth0,
+      simulateAuth0Sso,
+      logout,
+      getAccessToken,
+    ]
+  );
 
   return (
     <TesserakAuthContext.Provider value={value}>
@@ -522,39 +1003,65 @@ const FallbackAuthBridge: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => window.removeEventListener('tesserak-profile-updated', handleProfileUpdate);
   }, []);
 
+  const localEmailRef = useRef(localEmail);
+  localEmailRef.current = localEmail;
+  const localTokenRef = useRef(localToken);
+  localTokenRef.current = localToken;
+
+  const isAuthed = Boolean(localEmail);
+  const {
+    orgs,
+    activeOrg,
+    activeOrgId,
+    activeOrgIdRef,
+    orgsLoading,
+    switchOrg,
+    refreshOrgs,
+    createOrg,
+    resetOrgs,
+  } = useWorkspaceOrgs(isAuthed, localEmail);
+
+  const { effectivePermissions, canPlatform, refreshAccess } = useEffectiveAccess(
+    isAuthed,
+    localEmail,
+    activeOrgId,
+    activeOrg
+  );
+
+  const hasBackendAuth = Boolean(localToken || localEmail);
+
   useLayoutEffect(() => {
-    if (!localToken) return;
+    if (!hasBackendAuth) return;
     return installBackendAuthInterceptor(
-      async () => localToken,
-      () => localEmail
+      async () => localTokenRef.current,
+      () => localEmailRef.current,
+      () => activeOrgIdRef.current
     );
-  }, [localToken, localEmail]);
+  }, [hasBackendAuth, activeOrgIdRef]);
 
   const sessionUser = useMemo(() => {
-    const base = readStoredUserProfile(localEmail);
+    const base = readStoredUserProfile(localEmail, profileTick);
     return base ? { ...base, authProvider } : null;
   }, [localEmail, authProvider, profileTick]);
 
-  const value: TesserakAuthContextValue = {
-    isAuthenticated: Boolean(localEmail),
-    isLoading: false,
-    userEmail: localEmail,
-    sessionUser,
-    isAuth0Configured: false,
-    authMode: 'local-fallback',
-    authError: null,
-    loginWithLocal: (email: string, options?: LocalLoginOptions) => {
-      const provider: AuthSessionUser['authProvider'] = options?.token ? 'email' : 'local';
-      persistLocalProfile(email, provider, options);
-      setAuthProvider(provider);
-      setLocalToken(options?.token || null);
-      setLocalEmail(email);
-      setProfileTick((t) => t + 1);
-    },
-    loginWithAuth0: async () => {
-      throw new Error('AUTH0_NOT_CONFIGURED');
-    },
-    simulateAuth0Sso: (email: string, organization = 'Auth0 Enterprise SSO (Dev Mode)') => {
+  const baseSessionKey = localEmail ? `local:${localEmail}` : 'local:anon';
+  const sessionKey = `${baseSessionKey}::${activeOrgId || 'default'}`;
+
+  const loginWithLocal = useCallback((email: string, options?: LocalLoginOptions) => {
+    const provider: AuthSessionUser['authProvider'] = options?.token ? 'email' : 'local';
+    persistLocalProfile(email, provider, options);
+    setAuthProvider(provider);
+    setLocalToken(options?.token || null);
+    setLocalEmail(email);
+    setProfileTick((t) => t + 1);
+  }, []);
+
+  const loginWithAuth0 = useCallback(async () => {
+    throw new Error('AUTH0_NOT_CONFIGURED');
+  }, []);
+
+  const simulateAuth0Sso = useCallback(
+    (email: string, organization = 'Auth0 Enterprise SSO (Dev Mode)') => {
       persistLocalProfile(email, 'auth0-demo-sso', {
         profile: {
           firstName: email.split('@')[0],
@@ -566,22 +1073,75 @@ const FallbackAuthBridge: React.FC<{ children: React.ReactNode }> = ({ children 
       setAuthProvider('auth0-demo-sso');
       setLocalEmail(email);
     },
-    logout: () => {
-      clearSwrCache();
-      try {
-        sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
-      } catch {
-        // Ignore sessionStorage access errors
-      }
-      localStorage.removeItem('currentUser');
-      localStorage.removeItem('authProvider');
-      localStorage.removeItem(SESSION_TOKEN_KEY);
-      setAuthProvider('local');
-      setLocalToken(null);
-      setLocalEmail(null);
-    },
-    getAccessToken: async () => localToken,
-  };
+    []
+  );
+
+  const logout = useCallback(() => {
+    resetOrgs();
+    clearSwrCache();
+    try {
+      sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
+    } catch {
+      // Ignore sessionStorage access errors
+    }
+    localStorage.removeItem('currentUser');
+    localStorage.removeItem('authProvider');
+    localStorage.removeItem(SESSION_TOKEN_KEY);
+    setAuthProvider('local');
+    setLocalToken(null);
+    setLocalEmail(null);
+  }, [resetOrgs]);
+
+  const getAccessToken = useCallback(async () => localTokenRef.current, []);
+
+  const value: TesserakAuthContextValue = useMemo(
+    () => ({
+      sessionKey,
+      isAuthenticated: isAuthed,
+      isLoading: false,
+      userEmail: localEmail,
+      sessionUser,
+      isAuth0Configured: false,
+      authMode: 'local-fallback',
+      authError: null,
+      orgs,
+      activeOrg,
+      activeOrgId,
+      orgsLoading,
+      effectivePermissions,
+      canPlatform,
+      refreshAccess,
+      switchOrg,
+      refreshOrgs,
+      createOrg,
+      loginWithLocal,
+      loginWithAuth0,
+      simulateAuth0Sso,
+      logout,
+      getAccessToken,
+    }),
+    [
+      sessionKey,
+      isAuthed,
+      localEmail,
+      sessionUser,
+      orgs,
+      activeOrg,
+      activeOrgId,
+      orgsLoading,
+      effectivePermissions,
+      canPlatform,
+      refreshAccess,
+      switchOrg,
+      refreshOrgs,
+      createOrg,
+      loginWithLocal,
+      loginWithAuth0,
+      simulateAuth0Sso,
+      logout,
+      getAccessToken,
+    ]
+  );
 
   return (
     <TesserakAuthContext.Provider value={value}>
@@ -592,15 +1152,9 @@ const FallbackAuthBridge: React.FC<{ children: React.ReactNode }> = ({ children 
 
 export const TesserakAuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const navigate = useNavigate();
-  const domain = (process.env.REACT_APP_AUTH0_DOMAIN || AUTH0_DOMAIN).trim();
-  const clientId = (process.env.REACT_APP_AUTH0_CLIENT_ID || AUTH0_CLIENT_ID).trim();
-  const audience = (process.env.REACT_APP_AUTH0_AUDIENCE || AUTH0_AUDIENCE).trim();
-  const configured =
-    Boolean(domain && clientId) &&
-    !domain.includes('your-tenant') &&
-    !clientId.includes('your-auth0');
+  const { domain, clientId, audience, isConfigured } = getRuntimeAuth0Config();
 
-  if (configured || isRealAuth0EnvConfigured) {
+  if (isConfigured) {
     return (
       <Auth0Provider
         domain={domain}

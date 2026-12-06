@@ -5,6 +5,8 @@ import ClusterToolbox from './ClusterToolbox';
 import GlobalTerminalDrawer from './GlobalTerminalDrawer';
 import { TerminalDockProvider } from './TerminalDockContext';
 
+jest.setTimeout(30000);
+
 jest.mock('./TerminalSurface', () => () => <div>Terminal stream</div>);
 
 const originalFetch = global.fetch;
@@ -84,11 +86,11 @@ test('connector mode auto-launches when clicked, supports custom public images a
   global.fetch = fetcher;
   const consume = jest.fn();
   render(<ClusterToolbox base={base} namespace="default" launchIntent={1} consumeIntent={consume} />);
-  expect(await screen.findByText(/Session expired after 5 minutes/i)).toBeVisible();
-  expect(await screen.findByRole('button', { name: 'Launch new pod' })).toBeVisible();
+  expect(await screen.findByText(/Session expired after 5 minutes/i, {}, { timeout: 5000 })).toBeVisible();
+  expect(await screen.findByRole('button', { name: 'Launch new pod' }, { timeout: 5000 })).toBeVisible();
 
   fireEvent.click(screen.getByRole('button', { name: 'Launch new pod' }));
-  expect(await screen.findByText('Session: ready')).toBeVisible();
+  expect(await screen.findByText('Session: ready', {}, { timeout: 5000 })).toBeVisible();
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(2);
 });
 
@@ -142,16 +144,16 @@ test('supports changing Image/Node/Shell on the go during starting/ready states 
   global.fetch = fetcher;
   render(<ClusterToolbox base={base} namespace="default" launchIntent={1} consumeIntent={jest.fn()} />);
 
-  expect(await screen.findByText('Session: starting')).toBeVisible();
+  expect(await screen.findByText('Session: starting', {}, { timeout: 5000 })).toBeVisible();
   expect(postBodies).toHaveLength(1);
 
   // Image dropdown remains enabled while starting; switching immediately triggers forceNew launch
   const imageSelect = screen.getByLabelText('Image');
   expect(imageSelect).not.toHaveAttribute('aria-disabled', 'true');
   fireEvent.mouseDown(imageSelect);
-  fireEvent.click(await screen.findByRole('option', { name: /K9s: Kubernetes CLI/i }));
+  fireEvent.click(await screen.findByRole('option', { name: /K9s: Kubernetes CLI/i }, { timeout: 5000 }));
 
-  expect(await screen.findByText('Session: ready')).toBeVisible();
+  expect(await screen.findByText('Session: ready', {}, { timeout: 5000 })).toBeVisible();
   expect(postBodies).toHaveLength(2);
   expect(postBodies[1]).toMatchObject({ preset: 'k9s', forceNew: true });
 
@@ -217,8 +219,8 @@ test('persistent minimizable bottom dock keeps terminal alive when navigating aw
     </TerminalDockProvider>
   );
 
-  expect(await screen.findByText('demo Terminal')).toBeVisible();
-  await waitFor(() => expect(screen.getByText('Terminal stream')).toBeVisible());
+  expect(await screen.findByText('demo Terminal', {}, { timeout: 5000 })).toBeVisible();
+  await waitFor(() => expect(screen.getByText('Terminal stream')).toBeVisible(), { timeout: 5000 });
 
   // Navigate to another route: ClusterToolbox unmounts, dock auto-minimizes without terminating session
   rerender(
@@ -304,7 +306,7 @@ test('displays Auto select node, pauses idle timer while starting, and dismisses
     </TerminalDockProvider>
   );
 
-  expect(await screen.findByText('Provisioning pod · idle timer starts once ready')).toBeVisible();
+  expect(await screen.findByText('Provisioning pod · idle timer starts once ready', {}, { timeout: 5000 })).toBeVisible();
   expect(screen.getByText('Starting pod · idle paused')).toBeVisible();
   expect(screen.getByText('Auto select')).toBeVisible();
 

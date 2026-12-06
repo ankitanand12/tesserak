@@ -19,27 +19,44 @@ class StateManager:
             raise ValueError("Cluster name contains no valid characters")
         return cluster_name
 
-    def save_cluster_state(self, user_email: str, cluster_name: str, state: Dict) -> None:
+    def save_cluster_state(
+        self,
+        user_email: str,
+        cluster_name: str,
+        state: Dict,
+        org_id: Optional[str] = None,
+    ) -> None:
         """Save cluster state to PostgreSQL"""
         self._validate_cluster_name(cluster_name)
         clean_email = normalize_email(user_email)
+        clean_org = org_id.strip() if org_id else None
         now = datetime.utcnow().isoformat()
         serializable_state = json.loads(json.dumps(state, default=str))
         with self.db.session_scope() as session:
-            existing = (
-                session.query(ClusterStateRecord)
-                .filter(
-                    ClusterStateRecord.user_email == clean_email,
-                    ClusterStateRecord.cluster_name == cluster_name,
+            query = session.query(ClusterStateRecord)
+            if clean_org is not None:
+                existing = (
+                    query.filter(
+                        ClusterStateRecord.org_id == clean_org,
+                        ClusterStateRecord.cluster_name == cluster_name,
+                    ).first()
                 )
-                .first()
-            )
+            else:
+                existing = (
+                    query.filter(
+                        ClusterStateRecord.user_email == clean_email,
+                        ClusterStateRecord.cluster_name == cluster_name,
+                    ).first()
+                )
             if existing:
                 existing.last_updated = now
                 existing.state_json = serializable_state
+                if clean_org is not None and not existing.org_id:
+                    existing.org_id = clean_org
             else:
                 session.add(
                     ClusterStateRecord(
+                        org_id=clean_org,
                         user_email=clean_email,
                         cluster_name=cluster_name,
                         last_updated=now,
@@ -47,65 +64,107 @@ class StateManager:
                     )
                 )
 
-    def get_cluster_state(self, user_email: str, cluster_name: str) -> Optional[Dict]:
+    def get_cluster_state(
+        self,
+        user_email: str,
+        cluster_name: str,
+        org_id: Optional[str] = None,
+    ) -> Optional[Dict]:
         """Get cluster state from PostgreSQL"""
         self._validate_cluster_name(cluster_name)
         clean_email = normalize_email(user_email)
+        clean_org = org_id.strip() if org_id else None
         with self.db.session_scope() as session:
-            row = (
-                session.query(ClusterStateRecord)
-                .filter(
-                    ClusterStateRecord.user_email == clean_email,
-                    ClusterStateRecord.cluster_name == cluster_name,
+            query = session.query(ClusterStateRecord)
+            if clean_org is not None:
+                row = (
+                    query.filter(
+                        ClusterStateRecord.org_id == clean_org,
+                        ClusterStateRecord.cluster_name == cluster_name,
+                    ).first()
                 )
-                .first()
-            )
+            else:
+                row = (
+                    query.filter(
+                        ClusterStateRecord.user_email == clean_email,
+                        ClusterStateRecord.cluster_name == cluster_name,
+                    ).first()
+                )
             if not row:
                 return None
             return {
                 "last_updated": row.last_updated,
                 "cluster_name": row.cluster_name,
                 "user_email": row.user_email,
+                "org_id": row.org_id,
                 "state": row.state_json,
             }
 
-    def list_user_clusters(self, user_email: str) -> List[str]:
-        """List all clusters for a user from PostgreSQL"""
+    def list_user_clusters(
+        self,
+        user_email: str,
+        org_id: Optional[str] = None,
+    ) -> List[str]:
+        """List all clusters for a user or organization from PostgreSQL"""
         clean_email = normalize_email(user_email)
+        clean_org = org_id.strip() if org_id else None
         with self.db.session_scope() as session:
-            rows = (
-                session.query(ClusterStateRecord.cluster_name)
-                .filter(ClusterStateRecord.user_email == clean_email)
-                .order_by(ClusterStateRecord.cluster_name.asc())
-                .all()
-            )
+            query = session.query(ClusterStateRecord.cluster_name)
+            if clean_org is not None:
+                query = query.filter(ClusterStateRecord.org_id == clean_org)
+            else:
+                query = query.filter(ClusterStateRecord.user_email == clean_email)
+            rows = query.order_by(ClusterStateRecord.cluster_name.asc()).all()
             return [r[0] for r in rows]
 
-    def delete_cluster_state(self, user_email: str, cluster_name: str) -> bool:
+    def delete_cluster_state(
+        self,
+        user_email: str,
+        cluster_name: str,
+        org_id: Optional[str] = None,
+    ) -> bool:
         """Delete cluster state from PostgreSQL"""
         self._validate_cluster_name(cluster_name)
         clean_email = normalize_email(user_email)
+        clean_org = org_id.strip() if org_id else None
         with self.db.session_scope() as session:
-            row = (
-                session.query(ClusterStateRecord)
-                .filter(
-                    ClusterStateRecord.user_email == clean_email,
-                    ClusterStateRecord.cluster_name == cluster_name,
+            query = session.query(ClusterStateRecord)
+            if clean_org is not None:
+                row = (
+                    query.filter(
+                        ClusterStateRecord.org_id == clean_org,
+                        ClusterStateRecord.cluster_name == cluster_name,
+                    ).first()
                 )
-                .first()
-            )
+            else:
+                row = (
+                    query.filter(
+                        ClusterStateRecord.user_email == clean_email,
+                        ClusterStateRecord.cluster_name == cluster_name,
+                    ).first()
+                )
             if not row:
                 return False
             session.delete(row)
             return True
 
-    def compare_with_aws_state(self, user_email: str, cluster_name: str, aws_state: Dict) -> Dict:
+    def compare_with_aws_state(
+        self,
+        user_email: str,
+        cluster_name: str,
+        aws_state: Dict,
+        org_id: Optional[str] = None,
+    ) -> Dict:
         """Compare local state with AWS state"""
         try:
             if not aws_state:
                 return {"status": "aws_state_missing", "aws_state": None}
 
-            local_state = self.get_cluster_state(user_email, cluster_name)
+            local_state = (
+                self.get_cluster_state(user_email, cluster_name, org_id=org_id)
+                if org_id is not None
+                else self.get_cluster_state(user_email, cluster_name)
+            )
             if not local_state:
                 return {"status": "missing_local", "aws_state": aws_state}
             

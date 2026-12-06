@@ -1,0 +1,1018 @@
+"""Phase 2 multi-tenant organizations, per-org DEK, isolation, and portability tests."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from cryptography.fernet import Fernet
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, inspect, text
+
+import auth
+import cluster_access as ca
+import cluster_explorer as explorer
+import connections
+from db import (
+    ApprovalRecord,
+    AwsConnectionRecord,
+    ClusterStateRecord,
+    DatabaseManager,
+    GuardrailRuleRecord,
+    IntegrationRecord,
+    OrgMembershipRecord,
+    OrganizationRecord,
+    PendingResourceRecord,
+    PipelineRecord,
+)
+import main as backend_main
+import org_context
+import org_portability
+import resources_service
+from state_manager import StateManager
+import tesserak_router
+import toolbox_connector as tc
+
+
+class MultiTenantOrgsTests(unittest.TestCase):
+    def setUp(self):
+        connections._ACCOUNT_CONN_CACHE.clear()
+        resources_service.invalidate_resource_cache()
+        backend_main.invalidate_cluster_list_cache()
+        ca._FLEET_CACHE.clear()
+
+    def tearDown(self):
+        connections._ACCOUNT_CONN_CACHE.clear()
+        resources_service.invalidate_resource_cache()
+        backend_main.invalidate_cluster_list_cache()
+        ca._FLEET_CACHE.clear()
+
+    def test_legacy_sqlite_migration_constraints_backfill_and_idempotency(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = f"{tmp}/legacy_tenant.db"
+            raw_engine = create_engine(f"sqlite:///{db_path}")
+            with raw_engine.begin() as conn:
+                conn.execute(text("""
+                    CREATE TABLE app_settings (
+                        key VARCHAR(128) PRIMARY KEY,
+                        value TEXT NOT NULL,
+                        updated_at DATETIME NOT NULL
+                    )
+                """))
+                conn.execute(text("""
+                    CREATE TABLE users (
+                        email VARCHAR(255) PRIMARY KEY,
+                        password_hash TEXT,
+                        first_name VARCHAR(128) NOT NULL DEFAULT '',
+                        last_name VARCHAR(128) NOT NULL DEFAULT '',
+                        account_type VARCHAR(32) NOT NULL DEFAULT 'individual',
+                        organization VARCHAR(255) NOT NULL DEFAULT 'Individual Workspace',
+                        auth_provider VARCHAR(32) NOT NULL DEFAULT 'email',
+                        mobile_country_code VARCHAR(16) NOT NULL DEFAULT '+1',
+                        mobile_number VARCHAR(64) NOT NULL DEFAULT '',
+                        avatar_url TEXT,
+                        created_at INTEGER NOT NULL,
+                        updated_at DATETIME NOT NULL
+                    )
+                """))
+                conn.execute(text("""
+                    CREATE TABLE aws_connections (
+                        id VARCHAR(128) PRIMARY KEY,
+                        user_email VARCHAR(255) NOT NULL,
+                        account_name VARCHAR(255) NOT NULL,
+                        access_key VARCHAR(128) NOT NULL,
+                        secret_key_enc TEXT NOT NULL,
+                        region VARCHAR(64),
+                        type VARCHAR(32) NOT NULL,
+                        status VARCHAR(32) NOT NULL,
+                        created_at VARCHAR(64) NOT NULL,
+                        last_updated VARCHAR(64) NOT NULL,
+                        CONSTRAINT uq_aws_conn_user_type_key UNIQUE (user_email, type, access_key)
+                    )
+                """))
+                conn.execute(text("""
+                    CREATE TABLE cluster_states (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_email VARCHAR(255) NOT NULL,
+                        cluster_name VARCHAR(255) NOT NULL,
+                        last_updated VARCHAR(64) NOT NULL,
+                        state_json JSON NOT NULL,
+                        CONSTRAINT uq_cluster_state_user_cluster UNIQUE (user_email, cluster_name)
+                    )
+                """))
+                conn.execute(text("""
+                    CREATE TABLE integrations (
+                        id VARCHAR(64) PRIMARY KEY,
+                        user_email VARCHAR(255) NOT NULL,
+                        name VARCHAR(255) NOT NULL,
+                        provider VARCHAR(64) NOT NULL,
+                        category VARCHAR(64) NOT NULL,
+                        scope VARCHAR(255) NOT NULL DEFAULT '',
+                        endpoint VARCHAR(512),
+                        credential_hint VARCHAR(255) NOT NULL DEFAULT '',
+                        status VARCHAR(32) NOT NULL DEFAULT 'connected',
+                        last_checked_at VARCHAR(64) NOT NULL,
+                        latency_ms INTEGER NOT NULL DEFAULT 0,
+                        managed_by VARCHAR(32) NOT NULL DEFAULT 'tesserak',
+                        metadata_json JSON NOT NULL DEFAULT '{}',
+                        secret_payload_enc TEXT NOT NULL DEFAULT '',
+                        created_at DATETIME NOT NULL
+                    )
+                """))
+                conn.execute(text("""
+                    CREATE TABLE guardrail_rules (
+                        user_email VARCHAR(255) NOT NULL,
+                        id VARCHAR(64) NOT NULL,
+                        name VARCHAR(255) NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
+                        category VARCHAR(64) NOT NULL DEFAULT 'Security',
+                        severity VARCHAR(32) NOT NULL DEFAULT 'warn',
+                        enabled BOOLEAN NOT NULL DEFAULT 1,
+                        threshold FLOAT,
+                        violations INTEGER NOT NULL DEFAULT 0,
+                        updated_at VARCHAR(64) NOT NULL,
+                        sort_order INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (user_email, id)
+                    )
+                """))
+                conn.execute(text("""
+                    CREATE TABLE approvals (
+                        id VARCHAR(64) PRIMARY KEY,
+                        user_email VARCHAR(255) NOT NULL,
+                        resource_id VARCHAR(64) NOT NULL,
+                        resource_name VARCHAR(255) NOT NULL,
+                        resource_kind VARCHAR(64) NOT NULL,
+                        environment VARCHAR(32) NOT NULL,
+                        requested_by VARCHAR(255) NOT NULL,
+                        estimated_monthly_cost FLOAT NOT NULL DEFAULT 0.0,
+                        triggered_rule VARCHAR(255) NOT NULL,
+                        reason TEXT NOT NULL,
+                        status VARCHAR(32) NOT NULL DEFAULT 'pending',
+                        created_at VARCHAR(64) NOT NULL,
+                        decided_at VARCHAR(64),
+                        comment TEXT,
+                        provision_spec_json JSON
+                    )
+                """))
+                conn.execute(text("""
+                    CREATE TABLE pending_resources (
+                        id VARCHAR(64) PRIMARY KEY,
+                        user_email VARCHAR(255) NOT NULL,
+                        payload_json JSON NOT NULL,
+                        created_at VARCHAR(64) NOT NULL
+                    )
+                """))
+                conn.execute(text("""
+                    CREATE TABLE pipelines (
+                        id VARCHAR(64) PRIMARY KEY,
+                        user_email VARCHAR(255) NOT NULL,
+                        name VARCHAR(255) NOT NULL,
+                        repository_url VARCHAR(512) NOT NULL,
+                        branch VARCHAR(128) NOT NULL DEFAULT 'main',
+                        target_cluster VARCHAR(255) NOT NULL,
+                        namespace VARCHAR(128) NOT NULL DEFAULT 'default',
+                        manifest_path VARCHAR(512) NOT NULL DEFAULT '.',
+                        dockerfile_path VARCHAR(512),
+                        image_tag VARCHAR(255),
+                        git_integration_id VARCHAR(64),
+                        verified_remote_sha VARCHAR(64),
+                        last_run_number INTEGER NOT NULL DEFAULT 0,
+                        status VARCHAR(32) NOT NULL DEFAULT 'Ready',
+                        duration_sec FLOAT NOT NULL DEFAULT 0.0,
+                        triggered_by VARCHAR(255) NOT NULL,
+                        last_run_at VARCHAR(64) NOT NULL,
+                        stages_json JSON NOT NULL DEFAULT '[]',
+                        recent_runs_json JSON NOT NULL DEFAULT '[]',
+                        created_at DATETIME NOT NULL
+                    )
+                """))
+                conn.execute(text("""
+                    CREATE TABLE connector_terminal_sessions (
+                        id VARCHAR(32) PRIMARY KEY,
+                        user_email VARCHAR(255) NOT NULL,
+                        issuer VARCHAR(255) NOT NULL,
+                        account_id VARCHAR(32) NOT NULL,
+                        region VARCHAR(64) NOT NULL,
+                        cluster_name VARCHAR(128) NOT NULL,
+                        cluster_arn VARCHAR(512) NOT NULL,
+                        namespace VARCHAR(63) NOT NULL DEFAULT 'default',
+                        node VARCHAR(253),
+                        preset_id VARCHAR(64),
+                        image VARCHAR(512) NOT NULL,
+                        shell VARCHAR(16) NOT NULL DEFAULT 'bash',
+                        access_level VARCHAR(16) NOT NULL DEFAULT 'admin',
+                        debug_mode BOOLEAN NOT NULL DEFAULT 0,
+                        pod_name VARCHAR(63) NOT NULL,
+                        sa_name VARCHAR(63) NOT NULL,
+                        crb_name VARCHAR(128) NOT NULL,
+                        pod_uid VARCHAR(64),
+                        status VARCHAR(24) NOT NULL DEFAULT 'starting',
+                        reason VARCHAR(512),
+                        events_json JSON NOT NULL DEFAULT '[]',
+                        manifest_json JSON,
+                        ticket_hash VARCHAR(64),
+                        ticket_exp FLOAT,
+                        created_at FLOAT NOT NULL,
+                        last_activity FLOAT NOT NULL,
+                        hard_deadline FLOAT NOT NULL,
+                        cleanup_done BOOLEAN NOT NULL DEFAULT 0
+                    )
+                """))
+            raw_engine.dispose()
+
+            master_fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(b"legacy-master-secret").digest()))
+            v1_aws = "enc:v1:" + master_fernet.encrypt(b"legacy-aws-secret").decode("ascii")
+            v1_int = "enc:v1:" + master_fernet.encrypt(json.dumps({"token": "ghp_legacy"}).encode("utf-8")).decode("ascii")
+
+            db = DatabaseManager(f"sqlite:///{db_path}")
+            with db.engine.begin() as conn:
+                conn.execute(text("INSERT INTO app_settings VALUES ('session_secret', 'legacy-master-secret', '2026-01-01 00:00:00')"))
+                conn.execute(text("INSERT INTO users (email, account_type, organization, created_at, updated_at) VALUES ('founder@acme.io', 'organization', 'Acme Cloud', 1, '2026-01-01 00:00:00')"))
+                conn.execute(text("INSERT INTO aws_connections VALUES ('aws-1', 'founder@acme.io', 'Acme Prod', 'AKIAACME1', :sec, 'us-east-1', 'aws', 'connected', 't', 't')"), {"sec": v1_aws})
+                conn.execute(text("INSERT INTO cluster_states (user_email, cluster_name, last_updated, state_json) VALUES ('founder@acme.io', 'acme-eks', 't', '{}')"))
+                conn.execute(text("INSERT INTO integrations (id, user_email, name, provider, category, last_checked_at, secret_payload_enc, created_at) VALUES ('int-1', 'founder@acme.io', 'GH', 'github', 'scm', 't', :sec, '2026-01-01 00:00:00')"), {"sec": v1_int})
+                conn.execute(text("INSERT INTO guardrail_rules (user_email, id, name, updated_at) VALUES ('solo@example.com', 'gr-1', 'Solo Rule', 't')"))
+                conn.execute(text("INSERT INTO connector_terminal_sessions (id, user_email, issuer, account_id, region, cluster_name, cluster_arn, image, pod_name, sa_name, crb_name, created_at, last_activity, hard_deadline) VALUES ('sess1', 'founder@acme.io', 'urn:tesserak:connector', '111111111111', 'us-east-1', 'acme-eks', 'arn', 'ubuntu', 'pod1', 'sa1', 'crb1', 1.0, 1.0, 100.0)"))
+
+            with patch.dict(os.environ, {"TESSERAK_SESSION_SECRET": ""}, clear=False):
+                os.environ.pop("TESSERAK_SESSION_SECRET", None)
+                db.init_schema()
+                # Repeat call must be completely idempotent
+                db.migrate_legacy_user_tenants()
+
+                insp = inspect(db.engine)
+                self.assertEqual(insp.get_pk_constraint("guardrail_rules")["constrained_columns"], ["org_id", "id"])
+                aws_uqs = [u["column_names"] for u in insp.get_unique_constraints("aws_connections")]
+                self.assertIn(["org_id", "type", "access_key"], aws_uqs)
+                self.assertNotIn(["user_email", "type", "access_key"], aws_uqs)
+                cs_uqs = [u["column_names"] for u in insp.get_unique_constraints("cluster_states")]
+                self.assertIn(["org_id", "cluster_name"], cs_uqs)
+                self.assertNotIn(["user_email", "cluster_name"], cs_uqs)
+                self.assertIn("org_id", {c["name"] for c in insp.get_columns("connector_terminal_sessions")})
+
+                with db.session_scope() as session:
+                    orgs = session.query(OrganizationRecord).all()
+                    self.assertEqual(len(orgs), 2)
+                    aws_row = session.get(AwsConnectionRecord, "aws-1")
+                    self.assertTrue(aws_row.org_id)
+                    self.assertTrue(aws_row.secret_key_enc.startswith("enc:v2:"))
+                    self.assertEqual(db.decrypt_org_str(aws_row.org_id, aws_row.secret_key_enc), "legacy-aws-secret")
+
+                    int_row = session.get(IntegrationRecord, "int-1")
+                    self.assertEqual(int_row.org_id, aws_row.org_id)
+                    self.assertTrue(int_row.secret_payload_enc.startswith("enc:v2:"))
+                    self.assertEqual(db.decrypt_org_json(int_row.org_id, int_row.secret_payload_enc), {"token": "ghp_legacy"})
+
+                    gr = session.query(GuardrailRuleRecord).filter_by(id="gr-1").one()
+                    self.assertTrue(gr.org_id)
+                    self.assertNotEqual(gr.org_id, aws_row.org_id)
+
+                    # Org-level GuardrailRuleRecord insert omitting user_email succeeds
+                    session.add(GuardrailRuleRecord(org_id=aws_row.org_id, id="gr-org-only", name="Org Rule", updated_at="t"))
+
+                with db.engine.connect() as conn:
+                    cts_org = conn.execute(text("SELECT org_id FROM connector_terminal_sessions WHERE id='sess1'")).scalar()
+                    self.assertEqual(cts_org, aws_row.org_id)
+
+            db.engine.dispose()
+
+    def test_per_org_dek_isolation_and_v1_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(f"sqlite:///{tmp}/dek.db")
+            db.init_schema()
+
+            with db.session_scope() as session:
+                org_a = OrganizationRecord(
+                    id="org-a", slug="org-a", name="Org A", account_type="organization",
+                    dek_enc=db.generate_wrapped_dek(), created_by="a@t.io",
+                )
+                org_b = OrganizationRecord(
+                    id="org-b", slug="org-b", name="Org B", account_type="organization",
+                    dek_enc=db.generate_wrapped_dek(), created_by="b@t.io",
+                )
+                session.add_all([org_a, org_b])
+
+            ct_a = db.encrypt_org_str("org-a", "secret-for-a")
+            self.assertTrue(ct_a.startswith("enc:v2:"))
+            self.assertEqual(db.decrypt_org_str("org-a", ct_a), "secret-for-a")
+            self.assertEqual(db.decrypt_org_str("org-b", ct_a), "")
+            self.assertEqual(db.decrypt_org_str(None, ct_a), "")
+
+            # enc:v1 fallback
+            v1_ct = db.encrypt_str("legacy-v1-value")
+            self.assertEqual(db.decrypt_org_str("org-a", v1_ct), "legacy-v1-value")
+
+            # Cache invalidation still works cleanly
+            db.invalidate_org_dek_cache("org-a")
+            self.assertEqual(db.decrypt_org_str("org-a", ct_a), "secret-for-a")
+            db.engine.dispose()
+
+    def test_cross_org_403_isolation_and_org_crud_across_all_routers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(f"sqlite:///{tmp}/multi_api.db")
+            db.init_schema()
+            mgr = connections.ConnectionManager(db=db)
+            sm = StateManager(db=db)
+
+            app = FastAPI()
+            app.include_router(tesserak_router.public_router)
+            app.include_router(tesserak_router.router)
+            app.include_router(org_context.router)
+            app.include_router(org_portability.router)
+            app.include_router(ca.router)
+            app.include_router(explorer.router)
+            app.include_router(backend_main.app.router)
+            client = TestClient(app)
+
+            with patch.object(org_context, "get_db", return_value=db), \
+                 patch.object(org_portability, "get_db", return_value=db), \
+                 patch.object(tesserak_router, "get_db", return_value=db), \
+                 patch.object(tesserak_router, "connection_manager", mgr), \
+                 patch.object(backend_main, "get_db", return_value=db), \
+                 patch.object(backend_main, "connection_manager", mgr), \
+                 patch.object(backend_main, "state_manager", sm), \
+                 patch.object(ca, "get_db", return_value=db), \
+                 patch.object(ca, "_CONNECTOR_MANAGER", mgr), \
+                 patch.object(ca, "_CONNECTOR_STATE", sm), \
+                 patch.object(explorer, "get_db", return_value=db), \
+                 patch.object(auth, "_require_auth_dependency", None):
+
+                # Signup creates personal/org workspace + owner membership
+                auth.upsert_user_profile(
+                    "alice@acme.io", first_name="Alice", last_name="One",
+                    account_type="organization", organization="Alice Primary", db=db,
+                )
+                auth.upsert_user_profile(
+                    "bob@other.io", first_name="Bob", last_name="Two",
+                    account_type="individual", db=db,
+                )
+
+                # GET /api/orgs with stale/non-member X-Org-Id must NOT 403
+                orgs_a = client.get("/api/orgs", headers={"X-User-Email": "alice@acme.io", "X-Org-Id": "stale-nonexistent"})
+                self.assertEqual(orgs_a.status_code, 200)
+                alice_org_id = orgs_a.json()["activeOrgId"]
+                self.assertTrue(alice_org_id)
+
+                orgs_b = client.get("/api/orgs", headers={"X-User-Email": "bob@other.io"})
+                self.assertEqual(orgs_b.status_code, 200)
+                bob_org_id = orgs_b.json()["activeOrgId"]
+                self.assertNotEqual(alice_org_id, bob_org_id)
+
+                # POST /api/orgs, PATCH, DELETE
+                created_res = client.post(
+                    "/api/orgs",
+                    headers={"X-User-Email": "alice@acme.io"},
+                    json={"name": "Alice Team Two", "slug": "alice-team-two", "accountType": "organization"},
+                )
+                self.assertEqual(created_res.status_code, 201)
+                alice_org2_id = created_res.json()["id"]
+
+                # Duplicate slug -> 409
+                self.assertEqual(
+                    client.post(
+                        "/api/orgs",
+                        headers={"X-User-Email": "alice@acme.io"},
+                        json={"name": "Dup", "slug": "alice-team-two"},
+                    ).status_code,
+                    409,
+                )
+
+                # PATCH by owner succeeds; PATCH by non-member -> 403
+                self.assertEqual(
+                    client.patch(
+                        f"/api/orgs/{alice_org2_id}",
+                        headers={"X-User-Email": "alice@acme.io"},
+                        json={"name": "Alice Team Renamed"},
+                    ).json()["name"],
+                    "Alice Team Renamed",
+                )
+                self.assertEqual(
+                    client.patch(
+                        f"/api/orgs/{alice_org2_id}",
+                        headers={"X-User-Email": "bob@other.io"},
+                        json={"name": "Hack"},
+                    ).status_code,
+                    403,
+                )
+
+                # Non-member X-Org-Id rejected with 403 across /api/..., /clusters, /api/kubernetes/...
+                for method, path in (
+                    ("GET", "/api/overview"),
+                    ("GET", "/api/integrations"),
+                    ("GET", "/api/guardrails"),
+                    ("GET", "/api/resources"),
+                    ("GET", "/api/pipelines"),
+                    ("GET", "/api/connections"),
+                    ("GET", "/clusters"),
+                    ("GET", "/api/kubernetes/clusters"),
+                    ("GET", "/api/kubernetes/fleet-summary"),
+                    ("GET", "/api/kubernetes/111111111111/us-east-1/demo-eks/summary"),
+                ):
+                    r = client.request(method, path, headers={"X-User-Email": "bob@other.io", "X-Org-Id": alice_org_id})
+                    self.assertEqual(r.status_code, 403, msg=f"Expected 403 for {method} {path}, got {r.status_code}: {r.text}")
+
+                # Create AWS connection in alice_org_id -> invisible in alice_org2_id
+                fake_sts = MagicMock()
+                fake_sts.get_caller_identity.return_value = {"Account": "111122223333"}
+                with patch("boto3.client", return_value=fake_sts):
+                    conn_res = client.post(
+                        "/api/connections",
+                        headers={"X-User-Email": "alice@acme.io", "X-Org-Id": alice_org_id},
+                        json={"accessKey": "AKIAORGONE", "secretKey": "SECORGONE", "region": "us-east-1", "accountName": "Org1"},
+                    )
+                    self.assertEqual(conn_res.status_code, 200)
+
+                self.assertEqual(
+                    len(client.get("/api/connections", headers={"X-User-Email": "alice@acme.io", "X-Org-Id": alice_org_id}).json()),
+                    1,
+                )
+                self.assertEqual(
+                    len(client.get("/api/connections", headers={"X-User-Email": "alice@acme.io", "X-Org-Id": alice_org2_id}).json()),
+                    0,
+                )
+
+                # Sole remaining workspace deletion blocked (400); multi-org deletion succeeds (200)
+                self.assertEqual(
+                    client.delete(f"/api/orgs/{bob_org_id}", headers={"X-User-Email": "bob@other.io"}).status_code,
+                    400,
+                )
+                self.assertEqual(
+                    client.delete(f"/api/orgs/{alice_org2_id}", headers={"X-User-Email": "alice@acme.io"}).status_code,
+                    200,
+                )
+
+            db.engine.dispose()
+
+    def test_export_import_portability_across_different_session_secrets_and_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src_db = DatabaseManager(f"sqlite:///{tmp}/src.db")
+            dst_db = DatabaseManager(f"sqlite:///{tmp}/dst.db")
+
+            with patch.dict(os.environ, {"TESSERAK_SESSION_SECRET": "source-platform-master-secret-AAA"}, clear=False):
+                src_db.init_schema()
+                src_app = FastAPI()
+                src_app.include_router(org_context.router)
+                src_app.include_router(org_portability.router)
+                src_client = TestClient(src_app)
+
+                with patch.object(org_context, "get_db", return_value=src_db), \
+                     patch.object(org_portability, "get_db", return_value=src_db), \
+                     patch.object(auth, "_require_auth_dependency", None):
+
+                    c_res = src_client.post(
+                        "/api/orgs",
+                        headers={"X-User-Email": "owner@src.io"},
+                        json={"name": "Source Platform", "slug": "source-platform", "accountType": "organization"},
+                    )
+                    self.assertEqual(c_res.status_code, 201)
+                    src_org_id = c_res.json()["id"]
+
+                    with src_db.session_scope() as session:
+                        session.add(
+                            AwsConnectionRecord(
+                                id="aws-src-1",
+                                org_id=src_org_id,
+                                user_email="owner@src.io",
+                                account_name="Prod AWS",
+                                access_key="AKIAPROD1",
+                                secret_key_enc=src_db.encrypt_org_str(src_org_id, "prod-secret-value-xyz"),
+                                region="us-east-1",
+                                type="aws",
+                                status="connected",
+                                created_at="2026-12-06T00:00:00Z",
+                                last_updated="2026-12-06T00:00:00Z",
+                            )
+                        )
+                        session.add(
+                            IntegrationRecord(
+                                id="int-src-1",
+                                org_id=src_org_id,
+                                user_email="owner@src.io",
+                                name="GitHub Repo",
+                                provider="github",
+                                category="scm",
+                                last_checked_at="2026-12-06T00:00:00Z",
+                                secret_payload_enc=src_db.encrypt_org_json(src_org_id, {"token": "ghp_secret_abc"}),
+                            )
+                        )
+                        session.add(
+                            PendingResourceRecord(
+                                id="pend-src-1",
+                                org_id=src_org_id,
+                                user_email="owner@src.io",
+                                payload_json={"id": "pend-src-1", "name": "rds-prod"},
+                                created_at="2026-12-06T00:00:00Z",
+                            )
+                        )
+                        session.add(
+                            ApprovalRecord(
+                                id="apr-src-1",
+                                org_id=src_org_id,
+                                user_email="owner@src.io",
+                                resource_id="pend-src-1",
+                                resource_name="rds-prod",
+                                resource_kind="RDS PostgreSQL",
+                                environment="prod",
+                                requested_by="owner@src.io",
+                                triggered_rule="gr-cost-ceiling",
+                                reason="high cost",
+                                created_at="2026-12-06T00:00:00Z",
+                            )
+                        )
+                        session.add(
+                            PipelineRecord(
+                                id="pip-src-1",
+                                org_id=src_org_id,
+                                user_email="owner@src.io",
+                                name="API Deploy",
+                                repository_url="https://github.com/acme/api.git",
+                                target_cluster="eks:prod",
+                                git_integration_id="int-src-1",
+                                triggered_by="owner@src.io",
+                                last_run_at="2026-12-06T00:00:00Z",
+                            )
+                        )
+
+                    # Export validation & non-owner check
+                    self.assertEqual(
+                        src_client.post(
+                            f"/api/orgs/{src_org_id}/export",
+                            headers={"X-User-Email": "intruder@src.io"},
+                            json={"includeSecrets": False},
+                        ).status_code,
+                        403,
+                    )
+                    self.assertEqual(
+                        src_client.post(
+                            f"/api/orgs/{src_org_id}/export",
+                            headers={"X-User-Email": "owner@src.io"},
+                            json={"includeSecrets": True, "passphrase": "short"},
+                        ).status_code,
+                        422,
+                    )
+
+                    exp_sec = src_client.post(
+                        f"/api/orgs/{src_org_id}/export",
+                        headers={"X-User-Email": "owner@src.io"},
+                        json={"includeSecrets": True, "passphrase": "export-passphrase-123"},
+                    )
+                    self.assertEqual(exp_sec.status_code, 200)
+                    sec_bundle = exp_sec.json()
+                    self.assertEqual(sec_bundle["schemaVersion"], "tesserak.org.bundle/v1")
+                    self.assertEqual(sec_bundle["crypto"]["iterations"], 600000)
+                    self.assertNotIn("source-platform-master-secret-AAA", json.dumps(sec_bundle))
+                    self.assertNotIn("dek_enc", json.dumps(sec_bundle))
+
+                    exp_red = src_client.post(
+                        f"/api/orgs/{src_org_id}/export",
+                        headers={"X-User-Email": "owner@src.io"},
+                        json={"includeSecrets": False},
+                    )
+                    self.assertEqual(exp_red.status_code, 200)
+                    red_bundle = exp_red.json()
+                    self.assertEqual(red_bundle["data"]["awsConnections"][0]["secretKey"], "[REDACTED]")
+
+            # Import into destination DB with a DIFFERENT TESSERAK_SESSION_SECRET
+            with patch.dict(os.environ, {"TESSERAK_SESSION_SECRET": "target-platform-master-secret-ZZZ"}, clear=False):
+                dst_db.init_schema()
+                dst_app = FastAPI()
+                dst_app.include_router(org_context.router)
+                dst_app.include_router(org_portability.router)
+                dst_client = TestClient(dst_app)
+
+                with patch.object(org_context, "get_db", return_value=dst_db), \
+                     patch.object(org_portability, "get_db", return_value=dst_db), \
+                     patch.object(auth, "_require_auth_dependency", None):
+
+                    # Wrong passphrase -> 400 with zero DB writes
+                    self.assertEqual(
+                        dst_client.post(
+                            "/api/orgs/import",
+                            headers={"X-User-Email": "importer@dst.io"},
+                            json={"bundle": sec_bundle, "passphrase": "wrong-passphrase"},
+                        ).status_code,
+                        400,
+                    )
+                    with dst_db.session_scope() as session:
+                        self.assertEqual(session.query(OrganizationRecord).count(), 0)
+
+                    # First import succeeds with exact slug "source-platform"
+                    imp1 = dst_client.post(
+                        "/api/orgs/import",
+                        headers={"X-User-Email": "importer@dst.io"},
+                        json={"bundle": sec_bundle, "passphrase": "export-passphrase-123"},
+                    )
+                    self.assertEqual(imp1.status_code, 201)
+                    org1 = imp1.json()["organization"]
+                    org1_id = org1["id"]
+                    self.assertEqual(org1["slug"], "source-platform")
+
+                    # Second import without explicit targetSlug auto-suffixes colliding slug
+                    imp2 = dst_client.post(
+                        "/api/orgs/import",
+                        headers={"X-User-Email": "importer@dst.io"},
+                        json={"bundle": sec_bundle, "passphrase": "export-passphrase-123"},
+                    )
+                    self.assertEqual(imp2.status_code, 201)
+                    self.assertTrue(imp2.json()["organization"]["slug"].startswith("source-platform-imported-"))
+
+                    # Explicit targetSlug collision -> 409
+                    self.assertEqual(
+                        dst_client.post(
+                            "/api/orgs/import",
+                            headers={"X-User-Email": "importer@dst.io"},
+                            json={"bundle": sec_bundle, "passphrase": "export-passphrase-123", "targetSlug": "source-platform"},
+                        ).status_code,
+                        409,
+                    )
+
+                    # Verify secrets re-encrypted under new DEK & cross-table IDs remapped
+                    with dst_db.session_scope() as session:
+                        aws_new = session.query(AwsConnectionRecord).filter_by(org_id=org1_id).one()
+                        self.assertTrue(aws_new.secret_key_enc.startswith("enc:v2:"))
+                        self.assertEqual(dst_db.decrypt_org_str(org1_id, aws_new.secret_key_enc), "prod-secret-value-xyz")
+                        int_new = session.query(IntegrationRecord).filter_by(org_id=org1_id).one()
+                        self.assertNotEqual(int_new.id, "int-src-1")
+                        self.assertEqual(dst_db.decrypt_org_json(org1_id, int_new.secret_payload_enc), {"token": "ghp_secret_abc"})
+                        pip_new = session.query(PipelineRecord).filter_by(org_id=org1_id).one()
+                        self.assertEqual(pip_new.git_integration_id, int_new.id)
+                        pend_new = session.query(PendingResourceRecord).filter_by(org_id=org1_id).one()
+                        self.assertNotEqual(pend_new.id, "pend-src-1")
+                        self.assertEqual(pend_new.payload_json["id"], pend_new.id)
+                        apr_new = session.query(ApprovalRecord).filter_by(org_id=org1_id).one()
+                        self.assertEqual(apr_new.resource_id, pend_new.id)
+                        imp_mem = session.query(OrgMembershipRecord).filter_by(org_id=org1_id, user_email="importer@dst.io").one()
+                        self.assertEqual(imp_mem.base_role, "owner")
+
+                    # Redacted import sets "" + status="needs_credentials"
+                    imp_red = dst_client.post(
+                        "/api/orgs/import",
+                        headers={"X-User-Email": "importer@dst.io"},
+                        json={"bundle": red_bundle},
+                    )
+                    self.assertEqual(imp_red.status_code, 201)
+                    red_org_id = imp_red.json()["organization"]["id"]
+                    with dst_db.session_scope() as session:
+                        red_aws = session.query(AwsConnectionRecord).filter_by(org_id=red_org_id).one()
+                        self.assertEqual(red_aws.secret_key_enc, "")
+                        self.assertEqual(red_aws.status, "needs_credentials")
+                        red_int = session.query(IntegrationRecord).filter_by(org_id=red_org_id).one()
+                        self.assertEqual(red_int.secret_payload_enc, "")
+                        self.assertEqual(red_int.status, "needs_credentials")
+
+        # CLI import verification under target secret
+                bundle_file = Path(tmp) / "export.json"
+                bundle_file.write_text(json.dumps(sec_bundle), encoding="utf-8")
+                cli_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "org_portability",
+                        "import",
+                        str(bundle_file),
+                        "--passphrase",
+                        "export-passphrase-123",
+                        "--owner",
+                        "cli@dst.io",
+                        "--name",
+                        "CLI Imported",
+                        "--slug",
+                        "cli-imported-dst",
+                    ],
+                    cwd=str(Path(__file__).resolve().parent),
+                    env={
+                        **os.environ,
+                        "DATABASE_URL": f"sqlite:///{tmp}/dst.db",
+                        "TESSERAK_SESSION_SECRET": "target-platform-master-secret-ZZZ",
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(cli_proc.returncode, 0, msg=cli_proc.stderr)
+                cli_out = json.loads(cli_proc.stdout)
+                cli_org_id = cli_out["organization"]["id"]
+                self.assertEqual(cli_out["organization"]["slug"], "cli-imported-dst")
+                with dst_db.session_scope() as session:
+                    cli_aws = session.query(AwsConnectionRecord).filter_by(org_id=cli_org_id).one()
+                    self.assertEqual(dst_db.decrypt_org_str(cli_org_id, cli_aws.secret_key_enc), "prod-secret-value-xyz")
+
+            src_db.engine.dispose()
+            dst_db.engine.dispose()
+
+    def test_toolbox_connector_and_explorer_org_isolation(self):
+        from types import SimpleNamespace
+        from fastapi import HTTPException
+        import cache_backend
+
+        cache_backend.reset_cache_for_tests()
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(f"sqlite:///{tmp}/tc_org.db")
+            db.init_schema()
+            tc._INITIALIZED_ENGINE_ID = None
+            tc._OPTIONS_CACHE.clear()
+
+            class _FakeAccess:
+                mode = "connector"
+                requires_ssar = False
+
+                def __init__(self, org_id: str):
+                    self.org_id = org_id
+                    self.user_email = "ops@acme.io"
+                    self.issuer = "urn:tesserak:connector"
+                    self.subject = "sub-ops"
+                    self.account_id = "111111111111"
+                    self.region = "us-east-1"
+                    self.cluster_name = "demo-eks"
+                    self.cluster_arn = "arn:aws:eks:us-east-1:111111111111:cluster/demo-eks"
+                    self.connection = SimpleNamespace(accessKey="AKIAOPS1", secretKey="SEC1")
+
+                async def api_request(self, method, path, *, params=None, json=None, **kwargs):
+                    if method == "GET" and path == "/api/v1/namespaces":
+                        return {"items": [{"metadata": {"name": "default"}}]}
+                    if method == "GET" and path == "/api/v1/nodes":
+                        return {"items": [{"metadata": {"name": "node-1"}}]}
+                    if method == "GET" and "/pods/" in path:
+                        return {
+                            "metadata": {"name": json["metadata"]["name"] if json else "pod-1", "uid": "uid-1"},
+                            "status": {"phase": "Running", "containerStatuses": [{"name": tc.CONTAINER_NAME, "ready": True}]},
+                        }
+                    if method == "POST":
+                        return {"metadata": {"name": (json or {}).get("metadata", {}).get("name", "res"), "uid": "uid-1"}}
+                    return {}
+
+            acc1 = _FakeAccess("org-one")
+            acc2 = _FakeAccess("org-two")
+            self.assertTrue(explorer._caller_scope(acc1).startswith("org-one:"))
+            self.assertTrue(explorer._caller_scope(acc2).startswith("org-two:"))
+            self.assertNotEqual(explorer._caller_scope(acc1), explorer._caller_scope(acc2))
+
+            async def _run():
+                with patch.object(tc, "get_db", return_value=db), \
+                     patch.object(explorer, "get_db", return_value=db):
+                    launch_payload = SimpleNamespace(
+                        preset="ubuntu", image=None, namespace="default", node=None,
+                        shell="bash", accessLevel="admin", debugMode=False, forceNew=False,
+                    )
+                    sess = await tc.connector_launch(acc1, "111111111111", "us-east-1", "demo-eks", launch_payload)
+                    sid = sess["id"]
+
+                    # Same user in org-two must not see org-one's activeSession or access sid
+                    opts1 = await tc.connector_options(acc1)
+                    opts2 = await tc.connector_options(acc2)
+                    self.assertIsNotNone(opts1["activeSession"])
+                    self.assertIsNone(opts2["activeSession"])
+
+                    with self.assertRaises(HTTPException) as err_st:
+                        await tc.connector_status(acc2, sid)
+                    self.assertEqual(err_st.exception.status_code, 404)
+
+                    with self.assertRaises(HTTPException) as err_tkt:
+                        await tc.connector_issue_ticket(acc2, sid)
+                    self.assertEqual(err_tkt.exception.status_code, 404)
+
+                    with self.assertRaises(HTTPException) as err_end:
+                        await tc.connector_end(acc2, sid)
+                    self.assertEqual(err_end.exception.status_code, 404)
+
+                    # exec_ticket stores org_id
+                    tkt_res = await explorer.create_pod_exec_ticket("default", "api-0", access=acc1)
+                    meta = await cache_backend.get_cache().pop_once(f"exec_ticket:{tkt_res['ticket']}")
+                    self.assertEqual(meta["org_id"], "org-one")
+
+            asyncio.run(_run())
+            tc._INITIALIZED_ENGINE_ID = None
+            tc._OPTIONS_CACHE.clear()
+            db.engine.dispose()
+
+    def test_aws_metadata_and_cluster_endpoint_caches_do_not_leak_cross_org(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(f"sqlite:///{tmp}/meta_leak.db")
+            db.init_schema()
+            mgr = connections.ConnectionManager(db=db)
+            sm = StateManager(db=db)
+
+            app = FastAPI()
+            app.include_router(org_context.router)
+            app.include_router(backend_main.app.router)
+            client = TestClient(app)
+            backend_main._EKS_META_CACHE.clear()
+
+            with patch.object(org_context, "get_db", return_value=db), \
+                 patch.object(backend_main, "get_db", return_value=db), \
+                 patch.object(backend_main, "connection_manager", mgr), \
+                 patch.object(backend_main, "state_manager", sm), \
+                 patch.object(auth, "_require_auth_dependency", None):
+                from db import ensure_user_workspace
+                with db.session_scope() as session:
+                    org_a = ensure_user_workspace("alice@acme.io", account_type="organization", org_name="Org A", db=db, session=session)
+                    org_b = ensure_user_workspace("bob@other.io", account_type="organization", org_name="Org B", db=db, session=session)
+                    org_a_id, org_b_id = org_a.id, org_b.id
+
+                fake_sts = MagicMock()
+                fake_sts.get_caller_identity.return_value = {"Account": "111122223333"}
+                fake_ec2 = MagicMock()
+                fake_ec2.describe_regions.return_value = {"Regions": [{"RegionName": "us-east-1"}]}
+                fake_ec2.describe_vpcs.return_value = {
+                    "Vpcs": [{"VpcId": "vpc-alice-priv", "CidrBlock": "10.99.0.0/16", "Tags": [{"Key": "Name", "Value": "alice-vpc"}], "IsDefault": False}]
+                }
+                fake_ec2.describe_availability_zones.return_value = {
+                    "AvailabilityZones": [{"ZoneId": "use1-az1", "ZoneName": "us-east-1a", "State": "available", "RegionName": "us-east-1"}]
+                }
+                fake_ec2.describe_subnets.return_value = {
+                    "Subnets": [{"SubnetId": "subnet-alice-1", "CidrBlock": "10.99.1.0/24", "AvailabilityZone": "us-east-1a", "MapPublicIpOnLaunch": False, "AvailableIpAddressCount": 250, "Tags": [{"Key": "Name", "Value": "alice-sub"}]}]
+                }
+
+                def _boto(service, **kwargs):
+                    return fake_sts if service == "sts" else fake_ec2
+
+                with patch("connections.boto3.client", side_effect=_boto):
+                    r_conn = client.post(
+                        "/api/connections",
+                        headers={"X-User-Email": "alice@acme.io", "X-Org-Id": org_a_id},
+                        json={"accessKey": "AKIAALICE1", "secretKey": "SECALICE1", "region": "us-east-1", "accountName": "Alice"},
+                    )
+                    self.assertEqual(r_conn.status_code, 200)
+
+                    for path in (
+                        "/api/aws/regions/111122223333",
+                        "/api/aws/vpcs/111122223333/us-east-1",
+                        "/api/aws/zones/111122223333/us-east-1",
+                        "/api/aws/subnets/111122223333/us-east-1/vpc-alice-priv",
+                    ):
+                        ra = client.get(path, headers={"X-User-Email": "alice@acme.io", "X-Org-Id": org_a_id})
+                        self.assertEqual(ra.status_code, 200)
+                        rb = client.get(path, headers={"X-User-Email": "bob@other.io", "X-Org-Id": org_b_id})
+                        self.assertEqual(rb.status_code, 400, msg=f"Cross-org cache leak on {path}: {rb.status_code} {rb.text}")
+
+                # _get_cluster_endpoint_info must not collide on shared cluster names across connections/orgs
+                conn_a = connections.Connection(
+                    id="c1", accessKey="AKIA_A", secretKey="SEC_A", region="us-east-1",
+                    accountName="A", type="aws", status="connected", createdAt="x", createdBy="alice@acme.io", lastUpdated="x",
+                )
+                conn_b = connections.Connection(
+                    id="c2", accessKey="AKIA_B", secretKey="SEC_B", region="us-east-1",
+                    accountName="B", type="aws", status="connected", createdAt="x", createdBy="bob@other.io", lastUpdated="x",
+                )
+                eks_a = MagicMock()
+                eks_a.describe_cluster.return_value = {"cluster": {"endpoint": "https://org-a.eks.local", "certificateAuthority": {"data": "Q0FB"}, "status": "ACTIVE"}}
+                eks_b = MagicMock()
+                eks_b.describe_cluster.return_value = {"cluster": {"endpoint": "https://org-b.eks.local", "certificateAuthority": {"data": "Q0FC"}, "status": "ACTIVE"}}
+                with patch.object(backend_main, "_pooled_boto_client", side_effect=lambda svc, c, **kw: eks_a if c.accessKey == "AKIA_A" else eks_b):
+                    ep_a = backend_main._get_cluster_endpoint_info(conn_a, "us-east-1", "shared-eks")
+                    ep_b = backend_main._get_cluster_endpoint_info(conn_b, "us-east-1", "shared-eks")
+                    self.assertEqual(ep_a["endpoint"], "https://org-a.eks.local")
+                    self.assertEqual(ep_b["endpoint"], "https://org-b.eks.local")
+
+            backend_main._EKS_META_CACHE.clear()
+            db.engine.dispose()
+
+    def test_integration_aws_iam_inheritance_scoped_to_active_org(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(f"sqlite:///{tmp}/integ_scope.db")
+            db.init_schema()
+            mgr = connections.ConnectionManager(db=db)
+            sm = StateManager(db=db)
+
+            app = FastAPI()
+            app.include_router(org_context.router)
+            app.include_router(tesserak_router.router)
+            client = TestClient(app)
+
+            with patch.object(org_context, "get_db", return_value=db), \
+                 patch.object(tesserak_router, "get_db", return_value=db), \
+                 patch.object(tesserak_router, "connection_manager", mgr), \
+                 patch.object(auth, "_require_auth_dependency", None):
+                org_a = client.post("/api/orgs", headers={"X-User-Email": "alice@acme.io"}, json={"name": "Org A"}).json()
+                org_b = client.post("/api/orgs", headers={"X-User-Email": "alice@acme.io"}, json={"name": "Org B"}).json()
+
+                fake_sts = MagicMock()
+                fake_sts.get_caller_identity.return_value = {"Account": "111122223333"}
+                with patch("connections.boto3.client", return_value=fake_sts):
+                    asyncio.run(mgr.create_connection(
+                        connections.ConnectionBase(accessKey="AKIAORG1", secretKey="SECORG1", region="us-east-1", accountName="Org1"),
+                        "alice@acme.io",
+                        org_id=org_a["id"],
+                    ))
+
+                with patch("integrations_service.boto3.Session") as mock_sess:
+                    mock_sess.return_value.client.return_value.get_caller_identity.return_value = {"Account": "111122223333"}
+                    mock_sess.return_value.client.return_value.list_secrets.return_value = {"SecretList": [{"Name": "prod-secret"}]}
+                    res_b = client.post(
+                        "/api/integrations",
+                        headers={"X-User-Email": "alice@acme.io", "X-Org-Id": org_b["id"]},
+                        json={"name": "Inherited Secrets", "provider": "aws-secrets", "category": "secrets", "region": "us-east-1"},
+                    )
+                    self.assertEqual(
+                        res_b.status_code,
+                        400,
+                        msg=f"Org B without AWS connector inherited Org A credentials: {res_b.status_code} {res_b.text}",
+                    )
+
+            db.engine.dispose()
+
+    def test_connector_identity_ignores_spoofed_header_on_verified_jwt(self):
+        from starlette.requests import Request
+
+        async def fake_auth0(_req):
+            return {"email": "real-auth0@acme.io", "sub": "auth0|123", "exp": 9999999999, "iss": "https://acme.auth0.com/"}
+
+        req = Request({
+            "type": "http",
+            "method": "GET",
+            "path": "/api/kubernetes/clusters",
+            "headers": [
+                (b"authorization", b"Bearer header.payload.sig"),
+                (b"x-user-email", b"victim@other.io"),
+            ],
+        })
+        with patch.object(auth, "_require_auth_dependency", fake_auth0):
+            ca_email, _, _ = asyncio.run(ca._connector_identity(req))
+            oc_email = asyncio.run(org_context.resolve_caller_email(req))
+        self.assertEqual(oc_email, "real-auth0@acme.io")
+        self.assertEqual(ca_email, "real-auth0@acme.io")
+
+    def test_cluster_summary_records_org_id_in_active_fleet_users(self):
+        from types import SimpleNamespace
+        import cluster_explorer as explorer
+
+        explorer._ACTIVE_FLEET_USERS.clear()
+        access = SimpleNamespace(
+            mode="connector",
+            user_email="alice@acme.io",
+            issuer="urn:tesserak:connector",
+            org_id="org_fleet_b",
+            namespace=None,
+            cluster_arn="arn:aws:eks:us-east-1:111122223333:cluster/demo",
+            subject="alice@acme.io",
+            iam_digest="abc123",
+        )
+
+        async def fake_compute(_access, _ns, refresh=False):
+            return {"version": "1.29", "nodes": {"total": 1}, "pods": {"total": 1}}, True
+
+        with patch.object(explorer, "_compute_cluster_summary", side_effect=fake_compute), patch.object(
+            explorer, "_db_cache_set", return_value=None
+        ):
+            asyncio.run(explorer.cluster_summary(refresh=True, access=access))
+
+        recorded = [(entry[1], entry[2], entry[3]) for entry in explorer._ACTIVE_FLEET_USERS.values()]
+        self.assertIn(("alice@acme.io", "urn:tesserak:connector", "org_fleet_b"), recorded)
+        self.assertTrue(all(org_id is not None for _, _, org_id in recorded))
+        explorer._ACTIVE_FLEET_USERS.clear()
+
+    def test_sts_cache_isolates_distinct_secret_keys_for_same_access_key(self):
+        from types import SimpleNamespace
+        from connections import ConnectionBase, ConnectionManager
+
+        cm = ConnectionManager(db=SimpleNamespace(engine=object()))
+
+        def fake_sts(ak: str, sk: str, region=None) -> str:
+            if sk == "VALID-SECRET":
+                return "111122223333"
+            raise Exception("SignatureDoesNotMatch: bad secret")
+
+        valid_conn = ConnectionBase(
+            accessKey="AKIA_SHARED_STS",
+            secretKey="VALID-SECRET",
+            region="us-east-1",
+            accountName="valid",
+            type="aws",
+        )
+        bad_conn = ConnectionBase(
+            accessKey="AKIA_SHARED_STS",
+            secretKey="BAD-SECRET",
+            region="us-east-1",
+            accountName="bad",
+            type="aws",
+        )
+
+        with patch.object(ConnectionManager, "_test_sts_sync", side_effect=fake_sts):
+            ok_good, msg_good, acct_good = asyncio.run(cm.test_connection(valid_conn, use_cache=True))
+            ok_bad, msg_bad, acct_bad = asyncio.run(cm.test_connection(bad_conn, use_cache=True))
+
+        self.assertTrue(ok_good)
+        self.assertEqual(msg_good, "Connection successful")
+        self.assertEqual(acct_good, "111122223333")
+        self.assertFalse(ok_bad)
+        self.assertEqual(msg_bad, "Invalid AWS Secret Access Key")
+        self.assertIsNone(acct_bad)
+
+        cm.invalidate_cache("AKIA_SHARED_STS")
+        self.assertFalse(any(k[0] == "AKIA_SHARED_STS" for k in cm._sts_cache))
+
+
+if __name__ == "__main__":
+    unittest.main()

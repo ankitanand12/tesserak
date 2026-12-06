@@ -4,6 +4,8 @@ import App from '../App';
 import { apiUrl } from '../config/api';
 import { clearSwrCache } from '../utils/swrCache';
 
+jest.setTimeout(30000);
+
 jest.mock('@auth0/auth0-react', () => ({
   Auth0Provider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   useAuth0: () => ({

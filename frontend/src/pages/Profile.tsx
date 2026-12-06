@@ -69,19 +69,29 @@ const writeUserCache = (email: string, profile: Partial<User>) => {
 const Profile: React.FC<ProfileProps> = ({ email }) => {
   const { sessionUser } = useTesserakAuth();
   const effectiveEmail = (sessionUser?.email || email || '').toLowerCase();
+  const sessionAvatarUrl = sessionUser?.avatarUrl || '';
+  const sessionAvatarRef = useRef(sessionAvatarUrl);
+  sessionAvatarRef.current = sessionAvatarUrl;
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [formData, setFormData] = useState<Partial<User>>({
     email: effectiveEmail,
     firstName: sessionUser?.firstName || '',
     lastName: sessionUser?.lastName || '',
     organization: sessionUser?.organization || '',
-    avatarUrl: sessionUser?.avatarUrl || '',
+    avatarUrl: sessionAvatarUrl,
     mobile: {
       countryCode: '+1',
       number: '',
     },
   });
   const [isEditing, setIsEditing] = useState(false);
+
+  useEffect(() => {
+    if (!sessionAvatarUrl) return;
+    setFormData((prev) =>
+      prev.avatarUrl ? prev : { ...prev, avatarUrl: sessionAvatarUrl }
+    );
+  }, [sessionAvatarUrl]);
 
   useEffect(() => {
     let active = true;
@@ -100,7 +110,7 @@ const Profile: React.FC<ProfileProps> = ({ email }) => {
         if (!active || !data || !data.email) return;
         const merged = {
           ...data,
-          avatarUrl: (data.avatarUrl || '').trim() || sessionUser?.avatarUrl || '',
+          avatarUrl: (data.avatarUrl || '').trim() || sessionAvatarRef.current || '',
         };
         setFormData((prev) => ({
           ...prev,

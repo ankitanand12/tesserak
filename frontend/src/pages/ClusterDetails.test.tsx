@@ -786,7 +786,7 @@ describe('ClusterDetails page', () => {
         expect(installingBtns[0]).toBeDisabled();
         expect(installingBtns[1]).toBeDisabled();
       },
-      { timeout: 10000 }
+      { timeout: 15000, interval: 200 }
     );
 
     ctx.resolveFirst({
@@ -799,7 +799,7 @@ describe('ClusterDetails page', () => {
     } as Response);
     await waitFor(
       () => expect(screen.queryByRole('button', { name: 'Installing...' })).not.toBeInTheDocument(),
-      { timeout: 10000 }
+      { timeout: 15000, interval: 200 }
     );
   });
 

@@ -2,6 +2,7 @@ import {
   apiUrl,
   getApiBaseUrl,
   getApiDisplayOrigin,
+  getRuntimeAuth0Config,
   isBackendApiRequest,
 } from './api';
 
@@ -74,5 +75,71 @@ describe('API base URL and proxy resolution', () => {
     window.__TESSERAK_CONFIG__ = { API_URL: 'https://api.tesserak.internal/' };
     expect(getApiBaseUrl()).toBe('https://api.tesserak.internal');
     expect(apiUrl('/clusters')).toBe('https://api.tesserak.internal/clusters');
+  });
+
+  test('prefers empty string window.__TESSERAK_CONFIG__.API_URL over REACT_APP_API_URL for same-origin proxy', () => {
+    process.env.REACT_APP_API_URL = 'http://localhost:8000';
+    setMockLocation('localhost', 'http://localhost:3000');
+    window.__TESSERAK_CONFIG__ = { API_URL: '' };
+
+    expect(getApiBaseUrl()).toBe('');
+    expect(apiUrl('/api/auth/status')).toBe('/api/auth/status');
+    expect(isBackendApiRequest('/api/clusters')).toBe(true);
+    expect(isBackendApiRequest('http://localhost:8000/api/clusters')).toBe(false);
+  });
+
+  test('resolves Auth0 config from window.__TESSERAK_CONFIG__ first and falls back to REACT_APP_AUTH0_*', () => {
+    delete process.env.REACT_APP_AUTH0_DOMAIN;
+    delete process.env.REACT_APP_AUTH0_CLIENT_ID;
+    delete process.env.REACT_APP_AUTH0_AUDIENCE;
+    delete window.__TESSERAK_CONFIG__;
+
+    expect(getRuntimeAuth0Config()).toEqual({
+      domain: '',
+      clientId: '',
+      audience: '',
+      isConfigured: false,
+    });
+
+    process.env.REACT_APP_AUTH0_DOMAIN = ' build-time.us.auth0.com ';
+    process.env.REACT_APP_AUTH0_CLIENT_ID = ' build-client-123 ';
+    process.env.REACT_APP_AUTH0_AUDIENCE = ' https://build.api.tesserak.dev ';
+    window.__TESSERAK_CONFIG__ = {
+      API_URL: '',
+      AUTH0_DOMAIN: '',
+      AUTH0_CLIENT_ID: '',
+      AUTH0_AUDIENCE: '',
+    };
+
+    expect(getRuntimeAuth0Config()).toEqual({
+      domain: 'build-time.us.auth0.com',
+      clientId: 'build-client-123',
+      audience: 'https://build.api.tesserak.dev',
+      isConfigured: true,
+    });
+
+    window.__TESSERAK_CONFIG__ = {
+      AUTH0_DOMAIN: ' runtime.us.auth0.com ',
+      AUTH0_CLIENT_ID: ' runtime-client-456 ',
+      AUTH0_AUDIENCE: ' https://runtime.api.tesserak.dev ',
+    };
+
+    expect(getRuntimeAuth0Config()).toEqual({
+      domain: 'runtime.us.auth0.com',
+      clientId: 'runtime-client-456',
+      audience: 'https://runtime.api.tesserak.dev',
+      isConfigured: true,
+    });
+  });
+
+  test('marks placeholder Auth0 values as unconfigured', () => {
+    delete process.env.REACT_APP_AUTH0_DOMAIN;
+    delete process.env.REACT_APP_AUTH0_CLIENT_ID;
+    window.__TESSERAK_CONFIG__ = {
+      AUTH0_DOMAIN: 'your-tenant.us.auth0.com',
+      AUTH0_CLIENT_ID: 'your-auth0-client-id',
+    };
+
+    expect(getRuntimeAuth0Config().isConfigured).toBe(false);
   });
 });

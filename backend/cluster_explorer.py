@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import hashlib
+import inspect
 import json as jsonlib
 import logging
 import os
@@ -28,6 +29,14 @@ from cluster_access import (
 )
 from db import MetadataCacheRecord, get_db
 from k8s_ws import relay_k8s_exec
+from rbac_policy import (
+    can_k8s_permission,
+    filter_allowed_namespaces,
+    filter_allowed_resources,
+    is_namespace_restricted,
+    require_k8s_permission,
+    resolve_effective_permissions,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -118,7 +127,120 @@ def _caller_scope(access: Any) -> str:
     else:
         iam_digest = "none"
     subject = getattr(access, "subject", None) or "anon"
+    org_id = getattr(access, "org_id", None)
+    eff = getattr(access, "effective_permissions", None)
+    fp = getattr(eff, "policy_fingerprint", None) if eff is not None else None
+    if org_id and fp:
+        return f"{org_id}:{subject}:{iam_digest}:{fp}"
+    if org_id:
+        return f"{org_id}:{subject}:{iam_digest}"
+    if fp:
+        return f"{subject}:{iam_digest}:{fp}"
     return f"{subject}:{iam_digest}"
+
+
+def _access_eff(access: Any) -> Any:
+    return getattr(access, "effective_permissions", None)
+
+
+def _access_cluster_name(access: Any) -> str:
+    cname = getattr(access, "cluster_name", None)
+    if isinstance(cname, str) and cname.strip():
+        return cname.strip()
+    arn = getattr(access, "cluster_arn", None)
+    if isinstance(arn, str) and ":cluster/" in arn:
+        return arn.rsplit("/", 1)[-1]
+    return ""
+
+
+def _rule_matches_cluster_local(clusters: list[str], cluster_name: str) -> bool:
+    if not clusters:
+        return False
+    if "*" in clusters:
+        return True
+    short = cluster_name.rsplit("/", 1)[-1] if ":cluster/" in cluster_name else cluster_name
+    for rc in clusters:
+        if rc == cluster_name or rc == short:
+            return True
+        if ":cluster/" in rc and rc.rsplit("/", 1)[-1] == short:
+            return True
+    return False
+
+
+def _has_cluster_k8s_view(eff: Any, cluster_name: str) -> bool:
+    if eff is None:
+        return True
+    for rule in getattr(eff, "allow_rules", []) or []:
+        if not _rule_matches_cluster_local(list(rule.get("clusters") or []), cluster_name):
+            continue
+        actions = rule.get("actions") or []
+        resources = rule.get("k8sResources") or []
+        namespaces = rule.get("namespaces") or []
+        if not resources or not namespaces:
+            continue
+        if not ("view" in actions or "*" in actions or "admin" in actions):
+            continue
+        ns_candidates = (
+            ["default", "staging", "app", "__tesserak_wildcard_ns_probe__"]
+            if "*" in namespaces
+            else list(namespaces)
+        )
+        res_candidates = (
+            ["pods", "deployments", "services", "__tesserak_wildcard_res_probe__"]
+            if "*" in resources
+            else list(resources)
+        )
+        for tns in ns_candidates:
+            for tres in res_candidates:
+                if can_k8s_permission(eff, cluster_name, tns, tres, "view"):
+                    return True
+    return False
+
+
+def _has_any_ns_view(eff: Any, cluster_name: str, namespace: Optional[str], resource: str) -> bool:
+    if eff is None:
+        return True
+    if namespace is not None:
+        return can_k8s_permission(eff, cluster_name, namespace, resource, "view")
+    for rule in getattr(eff, "allow_rules", []) or []:
+        if not _rule_matches_cluster_local(list(rule.get("clusters") or []), cluster_name):
+            continue
+        actions = rule.get("actions") or []
+        if not ("view" in actions or "*" in actions or "admin" in actions):
+            continue
+        namespaces = rule.get("namespaces") or []
+        ns_candidates = (
+            ["default", "staging", "app", "__tesserak_wildcard_ns_probe__"]
+            if "*" in namespaces
+            else list(namespaces)
+        )
+        for tns in ns_candidates:
+            if can_k8s_permission(eff, cluster_name, tns, resource, "view"):
+                return True
+    return False
+
+
+def _has_any_resource_view_in_ns(eff: Any, cluster_name: str, namespace: str) -> bool:
+    if eff is None:
+        return True
+    if can_k8s_permission(eff, cluster_name, namespace, "*", "view"):
+        return True
+    clean_ns = (namespace or "").strip().lower()
+    for rule in getattr(eff, "allow_rules", []) or []:
+        if not _rule_matches_cluster_local(list(rule.get("clusters") or []), cluster_name):
+            continue
+        namespaces = rule.get("namespaces") or []
+        norm_namespaces = [ns.strip().lower() for ns in namespaces if isinstance(ns, str)]
+        if "*" not in norm_namespaces and clean_ns not in norm_namespaces:
+            continue
+        actions = rule.get("actions") or []
+        if not ("view" in actions or "*" in actions or "admin" in actions):
+            continue
+        for res in rule.get("k8sResources") or []:
+            test_res = "pods" if res == "*" else res
+            if can_k8s_permission(eff, cluster_name, namespace, test_res, "view"):
+                return True
+    return False
 
 
 def _short_hash(value: str) -> str:
@@ -372,6 +494,15 @@ async def _fanout(values, operation, *, deadline, concurrency=8):
 @cluster_router.get("/kinds")
 async def list_kinds(namespace: Optional[str] = None, refresh: bool = False, access=Depends(get_cluster_access)):
     namespace = _namespace(access, namespace)
+    eff = _access_eff(access)
+    cname = _access_cluster_name(access)
+    if eff is not None:
+        if namespace is not None:
+            if not _has_any_resource_view_in_ns(eff, cname, namespace):
+                raise HTTPException(403, f"Permission denied for namespace '{namespace}' on cluster '{cname}'.")
+        else:
+            if not _has_cluster_k8s_view(eff, cname):
+                raise HTTPException(403, f"Permission denied for cluster '{cname}'.")
     is_connector = getattr(access, "mode", "enrolled") == "connector"
     if is_connector:
         scope = _caller_scope(access)
@@ -417,6 +548,22 @@ async def list_kinds(namespace: Optional[str] = None, refresh: bool = False, acc
 
     batches, failed = await _fanout(versions[:128 if is_connector else 64], discover, deadline=deadline, concurrency=16 if is_connector else 8)
     candidates = [r for batch in batches for r in batch if not (access.namespace and not r["namespaced"])]
+    if eff is not None:
+        ns_restricted = is_namespace_restricted(eff, cname)
+        filtered_candidates = []
+        for r in candidates:
+            if not r["namespaced"] and ns_restricted:
+                continue
+            if namespace is not None:
+                if can_k8s_permission(eff, cname, namespace, r["resource"], "view"):
+                    filtered_candidates.append(r)
+            elif not r["namespaced"]:
+                if can_k8s_permission(eff, cname, None, r["resource"], "view"):
+                    filtered_candidates.append(r)
+            else:
+                if _has_any_ns_view(eff, cname, None, r["resource"]):
+                    filtered_candidates.append(r)
+        candidates = filtered_candidates
     candidates.sort(key=lambda r: (not _known(r), r["group"] != "core", r["kind"]))
     if is_connector:
         if (not apis and errors) or (not batches and failed):
@@ -854,10 +1001,30 @@ async def list_resources(
     access=Depends(get_cluster_access),
 ):
     namespace = _namespace(access, namespace)
+    eff = _access_eff(access)
+    cname = _access_cluster_name(access)
+    if eff is not None:
+        if namespace is not None:
+            require_k8s_permission(eff, cname, namespace, resource, "view")
+        elif not _has_any_ns_view(eff, cname, None, resource) and not can_k8s_permission(eff, cname, None, resource, "view"):
+            raise HTTPException(403, f"Permission denied for 'view' on '{resource}' in {cname}.")
     is_connector = getattr(access, "mode", "enrolled") == "connector"
     if not is_connector and limit > 200:
         raise HTTPException(422, "Page limit cannot exceed 200 in enrolled mode.")
     base, record = await _definition(access, group, version, resource, "list", refresh=refresh)
+    ns_restricted = False
+    if eff is not None and namespace is None:
+        if not record["namespaced"]:
+            if is_namespace_restricted(eff, cname):
+                raise HTTPException(403, f"Cluster-scoped resource '{resource}' is not permitted under namespace-restricted access.")
+            require_k8s_permission(eff, cname, None, resource, "view")
+        else:
+            ns_restricted = is_namespace_restricted(eff, cname, resource=resource, action="view")
+            if ns_restricted:
+                if not _has_any_ns_view(eff, cname, None, resource):
+                    raise HTTPException(403, f"Permission denied for 'view' on '{resource}' in {cname}.")
+            else:
+                require_k8s_permission(eff, cname, "default", resource, "view")
     path = _collection(base, resource, record["namespaced"], namespace, access)
     if is_connector:
         scope = _caller_scope(access)
@@ -886,6 +1053,8 @@ async def list_resources(
             payload = await cache.singleflight(list_key, _CONNECTOR_LIST_TTL, _load_connector_page)
 
         rows = copy.deepcopy(payload.get("items") or [])
+        if eff is not None and namespace is None and record["namespaced"] and ns_restricted:
+            rows = filter_allowed_resources(eff, cname, rows, resource, "view")
         if q and q.strip():
             rows = _filter_rows_by_q(rows, q)
         return {
@@ -900,6 +1069,8 @@ async def list_resources(
         metadata_only=not _known(record),
     )
     result = _page(page, record, namespace, limit)
+    if eff is not None and namespace is None and record["namespaced"] and ns_restricted:
+        result["items"] = filter_allowed_resources(eff, cname, result["items"], resource, "view")
     if q and q.strip():
         result["items"] = _filter_rows_by_q(result["items"], q)
     return result
@@ -909,11 +1080,22 @@ async def list_resources(
 async def resource_detail(group: str, version: str, resource: str, name: str, namespace: Optional[str] = None,
                           uid: Optional[str] = None, access=Depends(get_cluster_access)):
     namespace = _namespace(access, namespace)
+    eff = _access_eff(access)
+    cname = _access_cluster_name(access)
+    if eff is not None:
+        require_k8s_permission(eff, cname, namespace, resource, "view")
     _validated(name, _dns(name) or _string(name, re.compile(r"[a-z0-9][a-z0-9:.-]{0,251}[a-z0-9]")), "resource name")
     if uid:
         _validated(uid, _string(uid, _UID), "UID")
     is_connector = getattr(access, "mode", "enrolled") == "connector"
     base, record = await _definition(access, group, version, resource, "get")
+    if eff is not None and not record["namespaced"]:
+        if is_namespace_restricted(eff, cname):
+            raise HTTPException(
+                403,
+                f"Cluster-scoped resource '{resource}' is not permitted under namespace-restricted access.",
+            )
+        require_k8s_permission(eff, cname, None, resource, "view")
     path = _collection(base, resource, record["namespaced"], namespace, access, detail=True)
     item = await access.api_request(
         "GET", f"{path}/{name}",
@@ -950,6 +1132,18 @@ async def resource_detail(group: str, version: str, resource: str, name: str, na
 async def object_events(uid: Optional[str] = None, namespace: Optional[str] = None, limit: int = Query(50, ge=1, le=200),
                         continue_token: Optional[str] = Query(None, max_length=8192), access=Depends(get_cluster_access)):
     namespace = _namespace(access, namespace)
+    eff = _access_eff(access)
+    cname = _access_cluster_name(access)
+    ev_ns_restricted = False
+    if eff is not None:
+        if namespace is not None:
+            require_k8s_permission(eff, cname, namespace, "events", "view")
+        elif is_namespace_restricted(eff, cname, resource="events", action="view"):
+            ev_ns_restricted = True
+            if not _has_any_ns_view(eff, cname, None, "events"):
+                raise HTTPException(403, f"Permission denied for 'view' on 'events' in {cname}.")
+        else:
+            require_k8s_permission(eff, cname, "default", "events", "view")
     is_connector = getattr(access, "mode", "enrolled") == "connector"
     if not is_connector and not uid:
         raise HTTPException(422, "Object UID is required.")
@@ -964,10 +1158,14 @@ async def object_events(uid: Optional[str] = None, namespace: Optional[str] = No
     if is_connector:
         items = _items(raw_page)
         rows = [_connector_row(item, record) for item in items if isinstance(item, dict)]
+        if eff is not None and namespace is None and ev_ns_restricted:
+            rows = filter_allowed_resources(eff, cname, rows, "events", "view")
         if uid and any(r.get("involved_object", {}).get("uid") != uid for r in rows):
             raise HTTPException(502, "Kubernetes event scope mismatch.")
         return {"items": rows, "continue_token": _token(raw_page), "observed_at": _now()}
     result = _page(raw_page, record, namespace, limit)
+    if eff is not None and namespace is None and ev_ns_restricted:
+        result["items"] = filter_allowed_resources(eff, cname, result["items"], "events", "view")
     if any(row["involved_object"]["uid"] != uid for row in result["items"]):
         raise HTTPException(502, "Kubernetes event scope mismatch.")
     return result
@@ -977,6 +1175,9 @@ async def object_events(uid: Optional[str] = None, namespace: Optional[str] = No
 async def pod_logs(namespace: str, pod: str, container: str, previous: bool = False,
                    tail: int = Query(100, ge=1, le=1000), access=Depends(get_cluster_access)):
     namespace = _namespace(access, namespace)
+    eff = _access_eff(access)
+    if eff is not None:
+        require_k8s_permission(eff, _access_cluster_name(access), namespace, "pods/log", "logs")
     _validated(pod, _dns(pod), "pod name")
     _validated(container, _string(container, _LABEL), "container name")
     text = await access.api_request("GET", f"/api/v1/namespaces/{namespace}/pods/{pod}/log", params={
@@ -1004,6 +1205,9 @@ async def pod_logs_stream(
     access=Depends(get_cluster_access),
 ):
     namespace = _namespace(access, namespace)
+    eff = _access_eff(access)
+    if eff is not None:
+        require_k8s_permission(eff, _access_cluster_name(access), namespace, "pods/log", "logs")
     _validated(pod, _dns(pod), "pod name")
     _validated(container, _string(container, _LABEL), "container name")
     is_connector = getattr(access, "mode", "enrolled") == "connector"
@@ -1289,16 +1493,70 @@ async def _cache_permitted(access, cached):
     return bool(checks) and all(allowed is True and not error for allowed, error in await asyncio.gather(*checks))
 
 
-async def _compute_cluster_summary(access, namespace: Optional[str], *, refresh: bool = False) -> tuple[dict[str, Any], bool]:
+async def _resolve_summary_allowed_namespaces(access, eff: Any, cname: str) -> list[str]:
+    candidate_ns: set[str] = set()
+    needs_cluster_ns_list = False
+    for rule in getattr(eff, "allow_rules", []) or []:
+        if not _rule_matches_cluster_local(list(rule.get("clusters") or []), cname):
+            continue
+        actions = rule.get("actions") or []
+        if not ("view" in actions or "*" in actions or "admin" in actions):
+            continue
+        for ns in rule.get("namespaces") or []:
+            if ns == "*":
+                needs_cluster_ns_list = True
+            elif isinstance(ns, str) and ns.strip():
+                candidate_ns.add(ns.strip().lower())
+    if needs_cluster_ns_list:
+        try:
+            ns_page = await access.api_request("GET", "/api/v1/namespaces", params={"limit": 200})
+            for item in _array(_object(ns_page).get("items")):
+                ns_name = _object(_object(item).get("metadata")).get("name")
+                if isinstance(ns_name, str) and ns_name:
+                    candidate_ns.add(ns_name)
+        except HTTPException:
+            pass
+        except Exception:
+            pass
+    return filter_allowed_namespaces(eff, cname, sorted(candidate_ns), resource="pods", action="view")
+
+
+async def _pods_multi_ns(access, namespaces: list[str]):
+    total_tally = {"total": 0, "pending": 0, "failed": 0}
+    total_quantities = {r: {"requests": Decimal(0), "limits": Decimal(0)} for r in _RESOURCES}
+    results = await asyncio.gather(*(_pods(access, ns) for ns in namespaces))
+    for tally, quantities in results:
+        total_tally["total"] += tally["total"]
+        total_tally["pending"] += tally["pending"]
+        total_tally["failed"] += tally["failed"]
+        for resource in _RESOURCES:
+            for field in ("requests", "limits"):
+                total_quantities[resource][field] += quantities[resource][field]
+    return total_tally, total_quantities
+
+
+async def _compute_cluster_summary(
+    access,
+    namespace: Optional[str],
+    *,
+    refresh: bool = False,
+    allowed_namespaces: Optional[list[str]] = None,
+    allow_nodes: bool = True,
+) -> tuple[dict[str, Any], bool]:
     is_connector = getattr(access, "mode", "enrolled") == "connector"
     connector_node_items: Optional[list[dict]] = [] if is_connector else None
-    operations = {"pods": _pods(access, namespace), "version": _version(access)}
-    if not namespace:
-        operations.update(nodes=_nodes(access, connector_node_items), metrics=_metrics(access, refresh=refresh))
+    if allowed_namespaces is not None:
+        pods_coro = _pods(access, allowed_namespaces[0]) if len(allowed_namespaces) == 1 else _pods_multi_ns(access, allowed_namespaces)
+        operations = {"pods": pods_coro, "version": _version(access)}
+    else:
+        operations = {"pods": _pods(access, namespace), "version": _version(access)}
+        if not namespace and allow_nodes:
+            operations.update(nodes=_nodes(access, connector_node_items), metrics=_metrics(access, refresh=refresh))
     collected = dict(zip(operations, await asyncio.gather(*(_part(w) for w in operations.values()))))
-    nodes, node_error = collected.get("nodes", (None, "namespace_scope"))
+    default_scope_reason = "restricted" if (allowed_namespaces is not None or not allow_nodes) else "namespace_scope"
+    nodes, node_error = collected.get("nodes", (None, default_scope_reason))
     pods, pod_error = collected["pods"]
-    samples, metrics_error = collected.get("metrics", (None, "namespace_scope"))
+    samples, metrics_error = collected.get("metrics", (None, default_scope_reason))
     version, version_error = collected["version"]
     availability = {"nodes": node_error or "available", "pods": pod_error or "available",
                     "metrics": metrics_error or "available", "version": version_error or "available"}
@@ -1326,7 +1584,7 @@ async def _compute_cluster_summary(access, namespace: Optional[str], *, refresh:
     if ((node_counts and (node_counts["not_ready"] or node_counts["unschedulable"])) or
             (pod_counts and (pod_counts["pending"] or pod_counts["failed"]))):
         health = "warning"
-    elif node_counts and node_counts["total"] and pod_counts is not None:
+    elif (node_counts and node_counts["total"] and pod_counts is not None) or (allowed_namespaces is not None and pod_counts is not None):
         health = "healthy"
     missing = [k for k, v in availability.items() if v != "available"]
     result = {"observed_at": _now(), "partial": bool(missing), "unavailable": missing,
@@ -1334,7 +1592,7 @@ async def _compute_cluster_summary(access, namespace: Optional[str], *, refresh:
               "nodes": node_counts, "pods": pod_counts, "metrics_coverage": coverage, **amounts}
     if is_connector:
         node_items = connector_node_items or []
-        if not node_items and not namespace:
+        if not node_items and not namespace and allowed_namespaces is None and allow_nodes:
             try:
                 node_items = (await access.api_request("GET", "/api/v1/nodes", params={"limit": 200})).get("items", [])
             except Exception:
@@ -1381,12 +1639,26 @@ async def _compute_cluster_summary(access, namespace: Optional[str], *, refresh:
 @cluster_router.get("/summary")
 async def cluster_summary(refresh: bool = False, access=Depends(get_cluster_access)):
     namespace = _namespace(access, None)
+    eff = _access_eff(access)
+    cname = _access_cluster_name(access)
+    allowed_namespaces: Optional[list[str]] = None
+    allow_nodes = True
+    if eff is not None:
+        if is_namespace_restricted(eff, cname, resource="pods", action="view"):
+            allowed_namespaces = await _resolve_summary_allowed_namespaces(access, eff, cname)
+            if not allowed_namespaces:
+                raise HTTPException(403, f"Permission denied: no namespaces permitted for summary on '{cname}'.")
+            allow_nodes = False
+        else:
+            require_k8s_permission(eff, cname, "default", "pods", "view")
+            allow_nodes = can_k8s_permission(eff, cname, None, "nodes", "view") and not is_namespace_restricted(eff, cname)
+
     is_connector = getattr(access, "mode", "enrolled") == "connector"
     if is_connector:
         user_email = getattr(access, "user_email", None)
         issuer = getattr(access, "issuer", None) or "urn:tesserak:connector"
         if user_email:
-            _record_active_fleet_user(user_email, issuer)
+            _record_active_fleet_user(user_email, issuer, org_id=getattr(access, "org_id", None))
         scope = _caller_scope(access)
         summary_key = f"ce:summary:{access.cluster_arn}:{scope}:{namespace or '*'}"
         db_summary_key = f"k8s_summary::{_short_hash(access.cluster_arn)}::{_short_hash(scope)}::{namespace or '*'}"
@@ -1413,7 +1685,16 @@ async def cluster_summary(refresh: bool = False, access=Depends(get_cluster_acce
 
         async def _load_summary():
             nonlocal has_data
-            res, ok = await _compute_cluster_summary(access, namespace, refresh=refresh)
+            if allowed_namespaces is not None or not allow_nodes:
+                res, ok = await _compute_cluster_summary(
+                    access,
+                    namespace,
+                    refresh=refresh,
+                    allowed_namespaces=allowed_namespaces,
+                    allow_nodes=allow_nodes,
+                )
+            else:
+                res, ok = await _compute_cluster_summary(access, namespace, refresh=refresh)
             has_data = ok
             if ok:
                 await asyncio.to_thread(_db_cache_set, db_summary_key, res)
@@ -1440,7 +1721,16 @@ async def cluster_summary(refresh: bool = False, access=Depends(get_cluster_acce
         data["partial"] = bool(data["unavailable"])
         return data
 
-    result, has_data = await _compute_cluster_summary(access, namespace, refresh=refresh)
+    if allowed_namespaces is not None or not allow_nodes:
+        result, has_data = await _compute_cluster_summary(
+            access,
+            namespace,
+            refresh=refresh,
+            allowed_namespaces=allowed_namespaces,
+            allow_nodes=allow_nodes,
+        )
+    else:
+        result, has_data = await _compute_cluster_summary(access, namespace, refresh=refresh)
     if has_data:
         _SUMMARY_CACHE[key] = (time.monotonic(), copy.deepcopy(result))
         _SUMMARY_CACHE.move_to_end(key)
@@ -1478,6 +1768,15 @@ def _fmt_mem_gib(bytes_val: Decimal) -> str:
 async def node_detail(node_name: str, refresh: bool = False, access=Depends(get_cluster_access)):
     _require_connector(access)
     _validated(node_name, _dns(node_name), "node name")
+    eff = _access_eff(access)
+    cname = _access_cluster_name(access)
+    if eff is not None:
+        if is_namespace_restricted(eff, cname):
+            raise HTTPException(
+                403,
+                "Cluster-scoped resource 'nodes' is not permitted under namespace-restricted access.",
+            )
+        require_k8s_permission(eff, cname, None, "nodes", "view")
     scope = _caller_scope(access)
     node_cache_key = f"ce:node:{access.cluster_arn}:{scope}:{node_name}"
     cache = get_cache()
@@ -1535,8 +1834,11 @@ async def node_detail(node_name: str, refresh: bool = False, access=Depends(get_
     alloc_pods = _quantity(alloc.get("pods", 0))
 
     req_cpu_total = lim_cpu_total = req_mem_total = lim_mem_total = Decimal(0)
+    pod_items = _array(pods_page.get("items"))
+    if eff is not None:
+        pod_items = filter_allowed_resources(eff, cname, pod_items, "pods", "view")
     pod_rows = []
-    for p in _array(pods_page.get("items")):
+    for p in pod_items:
         pmeta = _object(p.get("metadata"))
         pspec = _object(p.get("spec"))
         pstatus = _object(p.get("status"))
@@ -1646,6 +1948,15 @@ async def node_detail(node_name: str, refresh: bool = False, access=Depends(get_
 async def cordon_node(node_name: str, body: CordonRequest, access=Depends(get_cluster_access)):
     _require_connector(access)
     _validated(node_name, _dns(node_name), "node name")
+    eff = _access_eff(access)
+    cname = _access_cluster_name(access)
+    if eff is not None:
+        if is_namespace_restricted(eff, cname):
+            raise HTTPException(
+                403,
+                "Cluster-scoped resource 'nodes' is not permitted under namespace-restricted access.",
+            )
+        require_k8s_permission(eff, cname, None, "nodes", "edit")
     updated = await access.api_request(
         "PATCH",
         f"/api/v1/nodes/{node_name}",
@@ -1668,17 +1979,29 @@ async def delete_resource(
     _require_connector(access)
     namespace = _namespace(access, namespace)
     _validated(name, _dns(name) or _string(name, re.compile(r"[a-z0-9][a-z0-9:.-]{0,251}[a-z0-9]")), "resource name")
+    eff = _access_eff(access)
+    cname = _access_cluster_name(access)
+    if eff is not None:
+        require_k8s_permission(eff, cname, namespace, resource, "delete")
     base, record = await _definition(access, group, version, resource, "get")
+    if eff is not None and not record["namespaced"]:
+        if is_namespace_restricted(eff, cname):
+            raise HTTPException(
+                403,
+                f"Cluster-scoped resource '{resource}' is not permitted under namespace-restricted access.",
+            )
+        require_k8s_permission(eff, cname, None, resource, "delete")
     path = _collection(base, resource, record["namespaced"], namespace, access, detail=True)
     res = await access.api_request("DELETE", f"{path}/{name}")
     await _invalidate_cluster_caches(access)
     return res
 
 
-async def _resolve_apply_target(access, doc: dict, default_ns: str) -> tuple[str, dict]:
+async def _resolve_apply_target(access, doc: dict, default_ns: str) -> tuple[str, dict, bool]:
+    doc = copy.deepcopy(doc)
     api_version = str(doc.get("apiVersion") or "").strip()
     kind = str(doc.get("kind") or "").strip()
-    meta = _object(doc.get("metadata"))
+    meta = dict(_object(doc.get("metadata")))
     name = str(meta.get("name") or "").strip()
     if not api_version or not kind or not name:
         raise HTTPException(422, "Each manifest document must specify apiVersion, kind, and metadata.name.")
@@ -1690,14 +2013,17 @@ async def _resolve_apply_target(access, doc: dict, default_ns: str) -> tuple[str
     match = next((r for r in disc if r["kind"] == kind), None)
     if not match:
         raise HTTPException(404, f"Kubernetes resource {api_version} {kind} was not found on this cluster.")
+    is_namespaced = bool(match["namespaced"])
     ns = str(meta.get("namespace") or default_ns or "default").strip()
-    if match["namespaced"]:
+    if is_namespaced:
         meta["namespace"] = ns
         doc["metadata"] = meta
         base = _group_path(group, version) + f"/namespaces/{ns}/{match['resource']}"
     else:
+        meta.pop("namespace", None)
+        doc["metadata"] = meta
         base = _group_path(group, version) + f"/{match['resource']}"
-    return base, doc
+    return base, doc, is_namespaced
 
 
 @cluster_router.post("/resources/apply")
@@ -1711,23 +2037,55 @@ async def apply_resources(body: ApplyYamlRequest, access=Depends(get_cluster_acc
         raise HTTPException(422, "Provide at least one valid Kubernetes YAML manifest.")
     if len(docs) > 20:
         raise HTTPException(422, "A maximum of 20 documents can be applied in one request.")
-    applied = []
+    eff = _access_eff(access)
+    cname = _access_cluster_name(access)
+    resolved_targets = []
     for doc in docs:
-        col_path, norm = await _resolve_apply_target(access, dict(doc), body.default_namespace)
+        col_path, norm, is_namespaced = await _resolve_apply_target(access, dict(doc), body.default_namespace)
+        res_name = col_path.rsplit("/", 1)[-1]
+        res_ns = _object(norm.get("metadata")).get("namespace") if is_namespaced else None
+        can_create = True
+        can_edit = True
+        if eff is not None:
+            if not is_namespaced and is_namespace_restricted(eff, cname):
+                raise HTTPException(
+                    403,
+                    f"Cluster-scoped resource '{res_name}' is not permitted under namespace-restricted access.",
+                )
+            can_create = can_k8s_permission(eff, cname, res_ns, res_name, "create")
+            can_edit = can_k8s_permission(eff, cname, res_ns, res_name, "edit")
+            if not (can_create or can_edit):
+                require_k8s_permission(eff, cname, res_ns, res_name, "create")
+        resolved_targets.append((col_path, norm, res_name, res_ns, can_create, can_edit))
+
+    applied = []
+    for col_path, norm, res_name, res_ns, can_create, can_edit in resolved_targets:
         name = norm["metadata"]["name"]
-        try:
-            res = await access.api_request("POST", col_path, json=norm)
-            action = "created"
-        except HTTPException as exc:
-            if exc.status_code == 409:
-                existing = await access.api_request("GET", f"{col_path}/{name}")
-                rv = _object(existing.get("metadata")).get("resourceVersion")
-                if rv:
-                    norm["metadata"]["resourceVersion"] = rv
-                res = await access.api_request("PUT", f"{col_path}/{name}", json=norm)
-                action = "updated"
-            else:
-                raise
+        if not can_create:
+            # Caller may edit existing resources, but cannot create new ones
+            require_k8s_permission(eff, cname, res_ns, res_name, "edit")
+            existing = await access.api_request("GET", f"{col_path}/{name}")
+            rv = _object(existing.get("metadata")).get("resourceVersion")
+            if rv:
+                norm["metadata"]["resourceVersion"] = rv
+            res = await access.api_request("PUT", f"{col_path}/{name}", json=norm)
+            action = "updated"
+        else:
+            try:
+                res = await access.api_request("POST", col_path, json=norm)
+                action = "created"
+            except HTTPException as exc:
+                if exc.status_code == 409:
+                    if eff is not None and not can_edit:
+                        require_k8s_permission(eff, cname, res_ns, res_name, "edit")
+                    existing = await access.api_request("GET", f"{col_path}/{name}")
+                    rv = _object(existing.get("metadata")).get("resourceVersion")
+                    if rv:
+                        norm["metadata"]["resourceVersion"] = rv
+                    res = await access.api_request("PUT", f"{col_path}/{name}", json=norm)
+                    action = "updated"
+                else:
+                    raise
         rmeta = _object(res.get("metadata"))
         applied.append({
             "kind": res.get("kind"),
@@ -1756,6 +2114,9 @@ async def create_ephemeral_container(
     _require_connector(access)
     namespace = _namespace(access, namespace)
     _validated(pod, _dns(pod), "pod name")
+    eff = _access_eff(access)
+    if eff is not None:
+        require_k8s_permission(eff, _access_cluster_name(access), namespace, "pods/ephemeralcontainers", "edit")
     image = (body.image or "").strip()
     if not image or len(image) > 512 or not IMAGE_REF_RE.fullmatch(image):
         raise HTTPException(422, "Invalid container image reference.")
@@ -1828,9 +2189,13 @@ async def create_pod_exec_ticket(
     _require_connector(access)
     _validated(namespace, _string(namespace, _LABEL), "namespace")
     _validated(pod, _dns(pod), "pod name")
+    eff = _access_eff(access)
+    if eff is not None:
+        require_k8s_permission(eff, _access_cluster_name(access), namespace, "pods/exec", "exec")
     ticket = secrets.token_urlsafe(32)
     payload = {
         "user_email": access.user_email,
+        "org_id": getattr(access, "org_id", None),
         "issuer": access.issuer,
         "account_id": access.account_id,
         "region": access.region,
@@ -1843,6 +2208,46 @@ async def create_pod_exec_ticket(
     }
     await get_cache().set(f"exec_ticket:{ticket}", payload, 25.0)
     return {"ticket": ticket, "expiresIn": 25}
+
+
+def _fn_accepts_org_id(fn: Any) -> bool:
+    target = getattr(fn, "side_effect", None) or fn
+    try:
+        sig = inspect.signature(target)
+        return "org_id" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+async def _build_access_for_org(
+    user_email: str,
+    issuer: str,
+    account_id: str,
+    region: str,
+    cluster_name: str,
+    expires_at: Optional[int] = None,
+    org_id: Optional[str] = None,
+):
+    if org_id is not None and _fn_accepts_org_id(build_connector_cluster_access):
+        return await build_connector_cluster_access(
+            user_email, issuer, account_id, region, cluster_name, expires_at, org_id=org_id
+        )
+    return await build_connector_cluster_access(
+        user_email, issuer, account_id, region, cluster_name, expires_at
+    )
+
+
+async def _list_clusters_for_org(
+    user_email: str,
+    *,
+    refresh: bool = False,
+    org_id: Optional[str] = None,
+) -> list[dict]:
+    if org_id is not None and _fn_accepts_org_id(ca._list_connector_clusters):
+        return await ca._list_connector_clusters(user_email, refresh=refresh, org_id=org_id)
+    return await ca._list_connector_clusters(user_email, refresh=refresh)
 
 
 @cluster_router.websocket("/pods/{namespace}/{pod}/exec")
@@ -1862,9 +2267,18 @@ async def pod_exec_ws(account_id: str, region: str, cluster_name: str, namespace
         await ws.close(code=1008)
         return
 
-    access = await build_connector_cluster_access(
-        meta["user_email"], meta["issuer"], account_id, region, cluster_name
+    access = await _build_access_for_org(
+        meta["user_email"],
+        meta["issuer"],
+        account_id,
+        region,
+        cluster_name,
+        org_id=meta.get("org_id"),
     )
+    eff = _access_eff(access)
+    if eff is not None and not can_k8s_permission(eff, cluster_name, namespace, "pods/exec", "exec"):
+        await ws.close(code=1008)
+        return
     conn_ctx = await access.eks_connection()
     await relay_k8s_exec(
         ws,
@@ -1882,19 +2296,21 @@ async def pod_exec_ws(account_id: str, region: str, cluster_name: str, namespace
 
 _ACTIVE_FLEET_MAX_USERS = 64
 _ACTIVE_FLEET_WINDOW_SECONDS = 900.0
-_ACTIVE_FLEET_USERS: "OrderedDict[str, tuple[float, str, str]]" = OrderedDict()
+_ACTIVE_FLEET_USERS: "OrderedDict[str, tuple[float, str, str, Optional[str]]]" = OrderedDict()
 _OVERVIEW_REFRESH_INTERVAL_SECONDS = 60.0
 _OVERVIEW_REFRESHER_TASK: Optional[asyncio.Task] = None
 _OVERVIEW_REFRESHER_STOP: Optional[asyncio.Event] = None
 
 
-def _record_active_fleet_user(user_email: str, issuer: str) -> None:
+def _record_active_fleet_user(user_email: str, issuer: str, org_id: Optional[str] = None) -> None:
     clean = (user_email or "").strip().lower()
     if not clean:
         return
+    clean_org = org_id.strip() if org_id else None
+    key = f"{clean_org}:{clean}" if clean_org else clean
     now_mono = time.monotonic()
-    _ACTIVE_FLEET_USERS[clean] = (now_mono, clean, issuer or "urn:tesserak:connector")
-    _ACTIVE_FLEET_USERS.move_to_end(clean)
+    _ACTIVE_FLEET_USERS[key] = (now_mono, clean, issuer or "urn:tesserak:connector", clean_org)
+    _ACTIVE_FLEET_USERS.move_to_end(key)
     while len(_ACTIVE_FLEET_USERS) > _ACTIVE_FLEET_MAX_USERS:
         _ACTIVE_FLEET_USERS.popitem(last=False)
 
@@ -1941,8 +2357,15 @@ async def fleet_summary(request: Request, response: Response, refresh: bool = Fa
         return {"clusters": list(items), "observed_at": _now()}
 
     user_email, exp, issuer = await ca._connector_identity(request)
-    _record_active_fleet_user(user_email, issuer)
-    clusters = await ca._list_connector_clusters(user_email, refresh=refresh)
+    org_id = await ca._resolve_connector_org_id(request, user_email)
+    _record_active_fleet_user(user_email, issuer, org_id=org_id)
+    clusters = await _list_clusters_for_org(user_email, refresh=refresh, org_id=org_id)
+    if org_id is not None and user_email:
+        try:
+            eff = await asyncio.to_thread(resolve_effective_permissions, org_id, user_email, db=get_db())
+        except Exception as exc:
+            raise HTTPException(503, "RBAC policy resolution unavailable.") from exc
+        clusters = [c for c in clusters if _has_cluster_k8s_view(eff, str(c.get("name") or ""))]
     cache = get_cache()
 
     async def _connector_entry(c: dict[str, Any]) -> dict[str, Any]:
@@ -1952,7 +2375,9 @@ async def fleet_summary(request: Request, response: Response, refresh: bool = Fa
             cname = c["name"]
             was_cached = False
             try:
-                access = await build_connector_cluster_access(user_email, issuer, acct, reg, cname, exp)
+                access = await _build_access_for_org(
+                    user_email, issuer, acct, reg, cname, exp, org_id=org_id
+                )
                 if not refresh:
                     scope = _caller_scope(access)
                     s_key = f"ce:summary:{access.cluster_arn}:{scope}:{access.namespace or '*'}"
@@ -1993,26 +2418,31 @@ class ClusterOverviewRefresher:
             return
         now_mono = time.monotonic()
         stale_keys = [
-            k for k, (seen_at, _, _) in list(_ACTIVE_FLEET_USERS.items())
-            if (now_mono - seen_at) > _ACTIVE_FLEET_WINDOW_SECONDS
+            k for k, entry in list(_ACTIVE_FLEET_USERS.items())
+            if (now_mono - entry[0]) > _ACTIVE_FLEET_WINDOW_SECONDS
         ]
         for k in stale_keys:
             _ACTIVE_FLEET_USERS.pop(k, None)
-        active = [(em, iss) for _, em, iss in list(_ACTIVE_FLEET_USERS.values())]
+        active = [(entry[1], entry[2], entry[3]) for entry in list(_ACTIVE_FLEET_USERS.values())]
         if not active:
             return
         sem = asyncio.Semaphore(4)
-        for user_email, issuer in active:
+        for user_email, issuer, org_id in active:
             try:
-                clusters = await ca._list_connector_clusters(user_email, refresh=False)
+                clusters = await _list_clusters_for_org(user_email, refresh=False, org_id=org_id)
             except Exception:
                 continue
 
-            async def _warm_one(c: dict[str, Any], em: str = user_email, iss: str = issuer) -> None:
+            async def _warm_one(
+                c: dict[str, Any],
+                em: str = user_email,
+                iss: str = issuer,
+                oid: Optional[str] = org_id,
+            ) -> None:
                 async with sem:
                     try:
-                        acc = await build_connector_cluster_access(
-                            em, iss, c["accountId"], c["region"], c["name"]
+                        acc = await _build_access_for_org(
+                            em, iss, c["accountId"], c["region"], c["name"], org_id=oid
                         )
                         await cluster_summary(refresh=True, access=acc)
                     except Exception:

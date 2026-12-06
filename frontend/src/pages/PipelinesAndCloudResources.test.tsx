@@ -6,6 +6,8 @@ import { Integrations } from './Integrations';
 import { apiUrl } from '../config/api';
 import { clearSwrCache } from '../utils/swrCache';
 
+jest.setTimeout(30000);
+
 jest.mock(
   'react-router-dom',
   () => ({

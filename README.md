@@ -48,12 +48,30 @@ Open **Resource Browser** in the left navigation bar (`/clusters/workspaces/flee
   - **Cluster Terminal & Persistent Bottom Dock**: Renders an isolated pod from [`backend/toolbox/pod_manifest.yaml`](backend/toolbox/pod_manifest.yaml) with 5 built-in presets (`Ubuntu/Alpine/CentOS Kubernetes utilities`, `Alpine Netshoot`, `K9s`), custom public image entry, optional `TESSERAK_TERMINAL_CUSTOM_IMAGE` env preset, **on-the-go switching** for Node/Namespace/Image/`bash|sh`/Pod RBAC/Debug Mode while starting or running, a fixed VS Code-style minimizable/closeable bottom drawer accessible from any Tesserak page, up to 15 minutes for image pulls/node scaling while starting, and automatic pod + RBAC cleanup after **5 minutes (`300s`)** of inactivity once ready (clicking Terminal again launches a fresh pod).
 - **Enterprise Enrollment Mode (Optional):** When `TESSERAK_CLUSTER_ACCESS_FILE` and `TESSERAK_TOOLBOX_ENROLLMENT_FILE` are set, access enforces signed per-operator IAM bindings, read-only metadata projection, digest-pinned toolbox images, and external runtime auditor attestation (see [the enterprise toolbox guide](backend/toolbox/README.md)).
 
+### 6. Multi-Tenant Workspaces, Per-Org DEK Encryption & Backup Portability
+- **Workspaces & `X-Org-Id` Scoping (`backend/org_context.py`, `frontend/src/auth/AuthContext.tsx`, `frontend/src/App.tsx`)**: Every signup receives a `personal` or `organization` workspace (`organizations`, `org_memberships`), and operators can create or switch workspaces from the top-bar Workspace Switcher (`X-Org-Id` header + `${userEmail}::${orgId}::${key}` SWR cache isolation in `swrCache.ts`).
+- **Per-Org Envelope Encryption (`backend/db.py`)**: Each workspace stores a dedicated Fernet Data Encryption Key (`OrganizationRecord.dek_enc`) wrapped by the platform master key (`TESSERAK_SESSION_SECRET`), protecting AWS connector and integration secrets with `enc:v2:` encryption (`enc:v1:` legacy fallback + automatic startup migration via `migrate_legacy_user_tenants()`).
+- **Workspace Export/Import (`backend/org_portability.py`, `Settings -> Workspace & Backup`)**: Export (`POST /api/orgs/{org_id}/export`) and import (`POST /api/orgs/import`) `tesserak.org.bundle/v1` JSON bundles with optional passphrase-encrypted secrets (`PBKDF2-HMAC-SHA256`, `600,000` iterations) or redacted credentials, plus CLI import:
+
+```bash
+python -m org_portability import <bundle.json> [--passphrase ...] [--owner ...] [--name ...] [--slug ...]
+```
+
+### 7. Team Invites, 4 Base Roles, Custom Policies & Dynamic Terminal Pod RBAC
+- **4 Base Roles + Custom (`backend/rbac_policy.py`)**: Organization memberships assign `owner`, `admin`, `operator`, `viewer`, or `custom` (zero-preset policy-only access), combined with reusable user groups (`org_groups`, `org_group_members`) and fine-grained allow/deny policies (`org_access_policies`, `org_policy_bindings`).
+- **Explicit-Deny Policy Engine**: `resolve_effective_permissions` evaluates `explicit deny > allow > default deny` across platform scopes (`connectors:*`, `clusters:*`, `resources:*`, `guardrails:*`, `approvals:*`, `pipelines:*`, `integrations:*`, `org:*`, `members:*`, `groups:*`, `policies:*`) and Kubernetes rules (`clusters`, `namespaces`, `k8sResources`, `VALID_K8S_ACTIONS` = `view`/`logs`/`exec`/`create`/`edit`/`delete`/`admin`), computing a deterministic `sha256` `policy_fingerprint` included in explorer cache keys (`_caller_scope`).
+- **Team Invites & 6-Tab Settings UI (`frontend/src/pages/Settings.tsx`)**: Manage organization access under `General & Auth0`, `Members & Invites` (outgoing invites + pending invite acceptance via `/api/orgs/invites/pending` and `/api/orgs/invites/accept`), `Groups`, `Custom Policies`, `Effective Access Preview`, and `Workspace & Backup`.
+- **Dynamic Least-Privilege Terminal Pod RBAC (`backend/toolbox_connector.py`)**: Terminal pods enforce `pods/exec` and `isClusterAdmin` checks, dynamically synthesize namespaced `Role`/`RoleBinding` or scoped `ClusterRole`/`ClusterRoleBinding` objects via `compile_k8s_rbac_rules` (`cluster-admin` only for `owner`/`admin` in `admin` mode), track generated names in `rbac_resources_json`, and delete them automatically on failure, disconnect/end, or 300s idle timeout.
+
 ---
 
 ## Architecture & Repository Layout
 
 ```text
 tesserak/
+├── .dockerignore
+├── .env.docker.example          # Docker Compose env template (local & EC2)
+├── docker-compose.yml           # postgres, optional redis (--profile scale), backend, frontend
 ├── README.md
 ├── PROJECT_CONTEXT.md
 ├── GEMINI.md
@@ -61,11 +79,15 @@ tesserak/
 ├── docs/
 │   └── FEATURES.md              # Living feature catalog across backend & frontend
 ├── backend/
+│   ├── Dockerfile               # Multi-arch python:3.12-slim + git/kubectl/helm/aws + non-root user
 │   ├── main.py                  # FastAPI entry point, EKS/VPC/Catalog APIs
 │   ├── tesserak_router.py       # Overview, Resources, Guardrails, Approvals, Pipelines APIs
 │   ├── db.py                    # SQLAlchemy models & PostgreSQL DatabaseManager
 │   ├── connections.py           # AWS IAM connector storage, STS validation, catalog lookup
 │   ├── auth.py                  # Auth0 / user session identity resolution
+│   ├── org_context.py           # TenantContext, X-Org-Id resolution & /api/orgs CRUD
+│   ├── org_portability.py       # tesserak.org.bundle/v1 workspace export/import API & CLI
+│   ├── rbac_policy.py           # Base roles, invites, groups, custom policies & K8s RBAC compiler
 │   ├── state_manager.py         # Local DB cluster state persistence
 │   ├── state_management.py      # Live AWS EKS state inspection
 │   ├── resources_service.py     # AWS S3/SQS/RDS/Redis discovery & drift checks
@@ -73,15 +95,23 @@ tesserak/
 │   ├── integrations_service.py  # Platform integrations service
 │   ├── migrate_json_to_pg.py    # Legacy JSON-to-PostgreSQL migration utility
 │   ├── test_fixes.py            # Backend unit & regression tests
+│   ├── test_multitenant_orgs.py # Multi-tenant orgs, DEK & portability tests
+│   ├── test_rbac_policies.py    # RBAC policy engine, route enforcement & Terminal Pod RBAC tests
 │   ├── requirements.txt
 │   └── .env.example
 └── frontend/
+    ├── Dockerfile               # Multi-stage node:20-alpine build -> nginx:1.27-alpine runtime
+    ├── nginx.conf               # Reverse proxy (/api/, /clusters SPA vs API, SSE/WS, /runtime-config.js)
+    ├── docker-entrypoint.sh     # Runtime config generator for window.__TESSERAK_CONFIG__
     ├── package.json
     ├── tsconfig.json
     ├── public/
+    │   ├── index.html
+    │   └── runtime-config.js    # Default runtime config stub for local CRA dev
     └── src/
         ├── App.tsx              # obsidianBlueTheme, Layout shell, BrowserRouter routes
         ├── auth/AuthContext.tsx # Auth0 + local session provider
+        ├── config/api.ts        # Runtime & build-time API / Auth0 config resolution
         ├── pages/               # Dashboard, Clusters, ClusterDetails, CreateCluster,
         │                        # CloudResources, Pipelines, Guardrails, Integrations,
         │                        # Settings, Profile (+ legacy route alias pages)
@@ -107,7 +137,34 @@ tesserak/
 
 ---
 
-## Getting Started
+## Docker Compose Quickstart (Local & EC2)
+
+Run the full stack (`postgres`, `backend`, `frontend`) with one command:
+
+```bash
+cp .env.docker.example .env
+docker compose up -d --build
+```
+
+- **Frontend (Nginx SPA + Reverse Proxy)**: `http://localhost:3000` (configurable via `FRONTEND_PORT`, proxies `/api/` and non-HTML `/clusters*` requests, including SSE and WebSockets, to `backend:8000`)
+- **Backend API**: `http://localhost:8000` (configurable via `BACKEND_PORT`, healthcheck `GET /api/auth/status`)
+- **Optional Redis Cache (`--profile scale`)**: Set `REDIS_URL=redis://redis:6379/0` in `.env` and start with:
+
+```bash
+docker compose --profile scale up -d --build
+```
+
+### Runtime Config Injection (`/runtime-config.js`)
+The frontend container injects `window.__TESSERAK_CONFIG__` into `/usr/share/nginx/html/runtime-config.js` at startup via `frontend/docker-entrypoint.sh` (served with `Cache-Control: no-store, no-cache, must-revalidate` and loaded before the React bundle in `frontend/public/index.html`). `frontend/src/config/api.ts` (`getApiBaseUrl`, `getRuntimeAuth0Config`) and `frontend/src/auth/AuthContext.tsx` read `TESSERAK_API_URL`, `TESSERAK_AUTH0_DOMAIN`, `TESSERAK_AUTH0_CLIENT_ID`, and `TESSERAK_AUTH0_AUDIENCE` dynamically at boot (falling back to `REACT_APP_*` when unset), so a single image works across localhost and EC2 without rebuilding.
+
+### Amazon EC2 Deployment Notes
+1. Generate a strong `TESSERAK_SESSION_SECRET` (`openssl rand -hex 32`) and `POSTGRES_PASSWORD` in `.env`.
+2. Set `FRONTEND_URL` and `CORS_ALLOWED_ORIGINS` to your EC2 public DNS/domain (e.g. `https://tesserak.example.com` or `http://<EC2_PUBLIC_IP>:3000`), and leave `TESSERAK_API_URL` empty to route API, SSE, and WebSocket traffic through Nginx on the same origin.
+3. If using Auth0, configure `TESSERAK_AUTH0_DOMAIN`, `TESSERAK_AUTH0_CLIENT_ID`, `TESSERAK_AUTH0_AUDIENCE`, `AUTH0_DOMAIN`, and `AUTH0_AUDIENCE` in `.env` and add your EC2 origin to Auth0 Allowed Callback/Logout/Web Origins.
+
+---
+
+## Getting Started (Local Dev Without Docker)
 
 ### 1. Environment Configuration
 
@@ -159,7 +216,7 @@ Open `http://localhost:3000` in your browser.
 ### Backend Unit & Regression Tests
 
 ```bash
-python3 -m unittest backend.test_fixes -v
+python3 -m unittest discover -s backend -p "test_*.py" -v
 ```
 
 ### Frontend TypeScript Check & Jest Suite
@@ -177,6 +234,13 @@ CI=true npm test -- --watchAll=false
 | Method & Path | Purpose |
 | :--- | :--- |
 | `GET /` / `GET /api/auth/status` | Service health & Auth0 status |
+| `GET /api/orgs` / `POST /api/orgs` / `PATCH /api/orgs/{org_id}` / `DELETE /api/orgs/{org_id}` | Multi-tenant workspace list, create, update, and atomic deletion |
+| `POST /api/orgs/{org_id}/export` / `POST /api/orgs/import` | Export/import `tesserak.org.bundle/v1` workspace backups (passphrase-encrypted or redacted) |
+| `GET/PATCH/DELETE /api/orgs/{org_id}/members*` | List members, update base roles, and remove organization members |
+| `GET/POST/DELETE /api/orgs/{org_id}/invites*` / `GET /api/orgs/invites/pending` / `POST /api/orgs/invites/accept` | Manage organization team invites and accept pending invitations |
+| `GET/POST/PATCH/DELETE /api/orgs/{org_id}/groups*` | Manage RBAC groups and group member assignments |
+| `GET/POST/PATCH/DELETE /api/orgs/{org_id}/policies*` & `.../policy-bindings*` | Manage custom allow/deny RBAC policies and user/group bindings |
+| `GET /api/orgs/{org_id}/access/me` / `GET /api/orgs/{org_id}/access/preview` | Inspect caller effective permissions or preview effective permissions for any member |
 | `GET /api/overview` | Platform overview counters and recent activity |
 | `GET /api/aws/eks-versions` | Supported EKS Kubernetes versions (hybrid cached) |
 | `GET /api/aws/addon-versions/{eks_version}` | Default add-on versions for a Kubernetes release |

@@ -52,14 +52,24 @@ def _thread_client(conn: Any, service: str, region: Optional[str] = None):
     return client
 
 
-def invalidate_resource_cache(user_email: Optional[str] = None) -> None:
-    if not user_email:
+def invalidate_resource_cache(
+    user_email: Optional[str] = None,
+    org_id: Optional[str] = None,
+) -> None:
+    if not user_email and not org_id:
         _DISCOVERY_CACHE.clear()
         _GUARDRAIL_AUDIT_CACHE.clear()
         return
-    clean = user_email.strip().lower()
-    _DISCOVERY_CACHE.pop(clean, None)
-    _GUARDRAIL_AUDIT_CACHE.pop(clean, None)
+    if org_id:
+        clean_org = org_id.strip()
+        for cache in (_DISCOVERY_CACHE, _GUARDRAIL_AUDIT_CACHE):
+            cache.pop(clean_org, None)
+            for k in [key for key in cache if key.startswith(f"{clean_org}::")]:
+                cache.pop(k, None)
+    if user_email:
+        clean = user_email.strip().lower()
+        _DISCOVERY_CACHE.pop(clean, None)
+        _GUARDRAIL_AUDIT_CACHE.pop(clean, None)
 
 
 def _scan_rds_sync(conn: Any, region: str, now: str) -> Tuple[List[Dict[str, Any]], List[str]]:
@@ -314,9 +324,14 @@ async def discover_live_aws_resources(
     connection_manager: Any,
     pending_resources: List[Dict[str, Any]],
     force_refresh: bool = False,
+    org_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Discover real RDS, ElastiCache, S3, and SQS resources from the user's connected AWS IAM account."""
-    conn = await connection_manager.get_valid_connection(user_email)
+    """Discover real RDS, ElastiCache, S3, and SQS resources from the user/org's connected AWS IAM account."""
+    conn = (
+        await connection_manager.get_valid_connection(user_email, org_id=org_id)
+        if org_id is not None
+        else await connection_manager.get_valid_connection(user_email)
+    )
     if not conn:
         return {
             "awsConnected": False,
@@ -326,7 +341,7 @@ async def discover_live_aws_resources(
             "error": "No valid AWS IAM connection found. Add an AWS IAM connector in Integrations to discover & provision real resources.",
         }
 
-    cache_key = (user_email or "").strip().lower()
+    cache_key = org_id.strip() if org_id else (user_email or "").strip().lower()
     now_mono = time.monotonic()
     cached_payload: Optional[Dict[str, Any]] = None
     if not force_refresh:
@@ -582,9 +597,14 @@ async def run_live_guardrail_audit(
     connection_manager: Any,
     rules: List[Dict[str, Any]],
     force_refresh: bool = False,
+    org_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Audit real AWS EKS clusters, RDS instances, and S3 buckets against active Guardrail rules."""
-    conn = await connection_manager.get_valid_connection(user_email)
+    conn = (
+        await connection_manager.get_valid_connection(user_email, org_id=org_id)
+        if org_id is not None
+        else await connection_manager.get_valid_connection(user_email)
+    )
     if not conn:
         return {
             "awsConnected": False,
@@ -595,7 +615,7 @@ async def run_live_guardrail_audit(
             "message": "Connect an AWS IAM account in Integrations to run live compliance scans across EKS, RDS, and S3.",
         }
 
-    cache_key = (user_email or "").strip().lower()
+    cache_key = org_id.strip() if org_id else (user_email or "").strip().lower()
     enabled_ids = {r["id"] for r in rules if r.get("enabled")}
     rule_sig = ",".join(sorted(enabled_ids))
     now_mono = time.monotonic()
@@ -606,9 +626,14 @@ async def run_live_guardrail_audit(
             out.pop("_ruleSig", None)
             return out
 
+    discover_coro = (
+        discover_live_aws_resources(user_email, connection_manager, [], force_refresh=force_refresh, org_id=org_id)
+        if org_id is not None
+        else discover_live_aws_resources(user_email, connection_manager, [], force_refresh=force_refresh)
+    )
     eks_findings, discovered = await asyncio.gather(
         asyncio.to_thread(_scan_eks_guardrails_sync, conn, enabled_ids),
-        discover_live_aws_resources(user_email, connection_manager, [], force_refresh=force_refresh),
+        discover_coro,
     )
     findings: List[Dict[str, Any]] = list(eks_findings)
 

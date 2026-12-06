@@ -4,8 +4,14 @@ import {
   AppBar,
   Avatar,
   Box,
+  Button,
   Chip,
+  CircularProgress,
   CssBaseline,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
   Divider,
   Drawer,
   IconButton,
@@ -17,6 +23,7 @@ import {
   Menu,
   MenuItem,
   Snackbar,
+  TextField,
   Toolbar,
   Tooltip,
   Typography,
@@ -25,11 +32,15 @@ import {
 } from '@mui/material';
 import {
   AccountTree as PipelineIcon,
+  Add as AddIcon,
+  Business as BusinessIcon,
   Cable as CableIcon,
+  Check as CheckIcon,
   CloudQueue as CloudQueueIcon,
   Dashboard as DashboardIcon,
   Dns as ResourceBrowserIcon,
   GppGood as GuardrailIcon,
+  KeyboardArrowDown as ArrowDownIcon,
   Logout as LogoutIcon,
   Menu as MenuIcon,
   Person as PersonIcon,
@@ -200,6 +211,12 @@ const Layout: React.FC<LayoutProps> = ({
     }
   });
   const [anchorEl, setAnchorEl] = useState<null | HTMLElement>(null);
+  const [workspaceAnchorEl, setWorkspaceAnchorEl] = useState<null | HTMLElement>(null);
+  const [createOrgOpen, setCreateOrgOpen] = useState(false);
+  const [newOrgName, setNewOrgName] = useState('');
+  const [newOrgSlug, setNewOrgSlug] = useState('');
+  const [creatingOrg, setCreatingOrg] = useState(false);
+  const [createOrgError, setCreateOrgError] = useState<string | null>(null);
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -211,7 +228,32 @@ const Layout: React.FC<LayoutProps> = ({
     document.title = title;
   }, [location.pathname]);
 
-  const { sessionUser } = useTesserakAuth();
+  const { sessionUser, orgs, activeOrg, activeOrgId, switchOrg, createOrg } = useTesserakAuth();
+  const workspaceLabel = activeOrg?.name || sessionUser?.organization || 'Personal Workspace';
+
+  const handleCreateOrgSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newOrgName.trim()) {
+      setCreateOrgError('Organization name is required.');
+      return;
+    }
+    setCreatingOrg(true);
+    setCreateOrgError(null);
+    try {
+      await createOrg({
+        name: newOrgName.trim(),
+        slug: newOrgSlug.trim() || undefined,
+        accountType: 'organization',
+      });
+      setCreateOrgOpen(false);
+      setNewOrgName('');
+      setNewOrgSlug('');
+    } catch (err) {
+      setCreateOrgError(err instanceof Error ? err.message : 'Failed to create organization');
+    } finally {
+      setCreatingOrg(false);
+    }
+  };
   const users = JSON.parse(localStorage.getItem('users') || '{}');
   const userProfile = users[currentUser] || { firstName: currentUser.split('@')[0], lastName: '' };
   const avatarSrc = sessionUser?.avatarUrl || userProfile.avatarUrl || undefined;
@@ -506,10 +548,153 @@ const Layout: React.FC<LayoutProps> = ({
           </Box>
 
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
+            <Button
+              size="small"
+              variant="outlined"
+              data-testid="workspace-switcher"
+              aria-label="Switch workspace"
+              onClick={(e) => setWorkspaceAnchorEl(e.currentTarget)}
+              startIcon={
+                activeOrg?.isPersonal ? (
+                  <PersonIcon sx={{ fontSize: 16, color: '#60a5fa' }} />
+                ) : (
+                  <BusinessIcon sx={{ fontSize: 16, color: '#60a5fa' }} />
+                )
+              }
+              endIcon={<ArrowDownIcon sx={{ fontSize: 16, color: '#93c5fd' }} />}
+              sx={{
+                color: '#ffffff',
+                borderColor: 'rgba(59, 130, 246, 0.45)',
+                bgcolor: 'rgba(37, 99, 235, 0.14)',
+                borderRadius: 2,
+                px: 1.25,
+                py: 0.45,
+                maxWidth: { xs: 170, sm: 260 },
+                '&:hover': {
+                  borderColor: '#60a5fa',
+                  bgcolor: 'rgba(37, 99, 235, 0.24)',
+                },
+              }}
+            >
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, minWidth: 0 }}>
+                <Typography
+                  variant="caption"
+                  noWrap
+                  sx={{ fontWeight: 700, color: '#ffffff', fontSize: '0.78rem' }}
+                >
+                  {workspaceLabel}
+                </Typography>
+                {activeOrg?.baseRole && (
+                  <Chip
+                    size="small"
+                    label={activeOrg.baseRole}
+                    sx={{
+                      height: 18,
+                      fontSize: '0.65rem',
+                      fontWeight: 700,
+                      textTransform: 'capitalize',
+                      bgcolor: 'rgba(96, 165, 250, 0.22)',
+                      color: '#bfdbfe',
+                      display: { xs: 'none', md: 'inline-flex' },
+                      '& .MuiChip-label': { px: 0.75 },
+                    }}
+                  />
+                )}
+              </Box>
+            </Button>
+            <Menu
+              anchorEl={workspaceAnchorEl}
+              open={Boolean(workspaceAnchorEl)}
+              onClose={() => setWorkspaceAnchorEl(null)}
+              PaperProps={{
+                sx: {
+                  minWidth: 270,
+                  borderRadius: 2.5,
+                  border: '1px solid rgba(15, 23, 42, 0.12)',
+                },
+              }}
+            >
+              <Box sx={{ px: 2, py: 1 }}>
+                <Typography
+                  variant="overline"
+                  sx={{ fontWeight: 800, color: '#64748b', letterSpacing: '0.08em' }}
+                >
+                  Workspaces
+                </Typography>
+              </Box>
+              {orgs.length === 0 ? (
+                <MenuItem disabled>
+                  <ListItemIcon>
+                    <PersonIcon fontSize="small" />
+                  </ListItemIcon>
+                  <ListItemText primary={workspaceLabel} secondary="Default workspace" />
+                </MenuItem>
+              ) : (
+                orgs.map((org) => {
+                  const selected = org.id === (activeOrg?.id || activeOrgId);
+                  return (
+                    <MenuItem
+                      key={org.id}
+                      selected={selected}
+                      onClick={() => {
+                        setWorkspaceAnchorEl(null);
+                        switchOrg(org.id);
+                      }}
+                      sx={{ py: 1, gap: 1 }}
+                    >
+                      <ListItemIcon sx={{ minWidth: 30 }}>
+                        {org.isPersonal ? (
+                          <PersonIcon fontSize="small" color={selected ? 'primary' : 'inherit'} />
+                        ) : (
+                          <BusinessIcon fontSize="small" color={selected ? 'primary' : 'inherit'} />
+                        )}
+                      </ListItemIcon>
+                      <ListItemText
+                        primary={org.name}
+                        secondary={org.isPersonal ? 'Personal' : org.slug}
+                        primaryTypographyProps={{ fontWeight: selected ? 700 : 600, fontSize: '0.88rem' }}
+                        secondaryTypographyProps={{ fontSize: '0.72rem' }}
+                      />
+                      <Chip
+                        size="small"
+                        label={org.baseRole}
+                        sx={{
+                          height: 20,
+                          fontSize: '0.68rem',
+                          fontWeight: 700,
+                          textTransform: 'capitalize',
+                          bgcolor: selected ? '#dbeafe' : '#f1f5f9',
+                          color: selected ? '#1d4ed8' : '#475569',
+                        }}
+                      />
+                      {selected && <CheckIcon fontSize="small" color="primary" />}
+                    </MenuItem>
+                  );
+                })
+              )}
+              <Divider sx={{ my: 0.5 }} />
+              <MenuItem
+                onClick={() => {
+                  setWorkspaceAnchorEl(null);
+                  setCreateOrgError(null);
+                  setCreateOrgOpen(true);
+                }}
+                sx={{ color: '#2563eb', fontWeight: 700 }}
+              >
+                <ListItemIcon>
+                  <AddIcon fontSize="small" sx={{ color: '#2563eb' }} />
+                </ListItemIcon>
+                + Create Organization
+              </MenuItem>
+            </Menu>
             <Typography variant="caption" sx={{ color: '#cbd5e1', display: { xs: 'none', sm: 'block' } }}>
               {currentUser}
             </Typography>
-            <IconButton onClick={(e) => setAnchorEl(e.currentTarget)} sx={{ p: 0.4 }}>
+            <IconButton
+              aria-label="Open user menu"
+              onClick={(e) => setAnchorEl(e.currentTarget)}
+              sx={{ p: 0.4 }}
+            >
               <Avatar
                 src={avatarSrc}
                 imgProps={{ referrerPolicy: 'no-referrer' }}
@@ -644,6 +829,56 @@ const Layout: React.FC<LayoutProps> = ({
           miniWidthPx={miniDrawerWidth}
         />
       </Box>
+
+      <Dialog
+        open={createOrgOpen}
+        onClose={() => !creatingOrg && setCreateOrgOpen(false)}
+        maxWidth="xs"
+        fullWidth
+      >
+        <form onSubmit={handleCreateOrgSubmit}>
+          <DialogTitle sx={{ bgcolor: '#09090b', color: '#ffffff', fontWeight: 700 }}>
+            Create Organization Workspace
+          </DialogTitle>
+          <DialogContent sx={{ pt: '20px !important', display: 'flex', flexDirection: 'column', gap: 2 }}>
+            {createOrgError && <Alert severity="error">{createOrgError}</Alert>}
+            <TextField
+              label="Organization Name"
+              placeholder="e.g. Acme Platform Team"
+              value={newOrgName}
+              onChange={(e) => setNewOrgName(e.target.value)}
+              required
+              autoFocus
+              fullWidth
+            />
+            <TextField
+              label="Workspace Slug (optional)"
+              placeholder="e.g. acme-platform"
+              value={newOrgSlug}
+              onChange={(e) => setNewOrgSlug(e.target.value)}
+              helperText="Lowercase letters, numbers, and hyphens. Auto-generated if omitted."
+              fullWidth
+            />
+          </DialogContent>
+          <DialogActions sx={{ px: 3, pb: 2.5, bgcolor: '#f8fafc' }}>
+            <Button
+              onClick={() => setCreateOrgOpen(false)}
+              disabled={creatingOrg}
+              sx={{ color: '#475569' }}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              variant="contained"
+              disabled={creatingOrg || !newOrgName.trim()}
+              startIcon={creatingOrg ? <CircularProgress size={14} color="inherit" /> : undefined}
+            >
+              {creatingOrg ? 'Creating...' : 'Create Workspace'}
+            </Button>
+          </DialogActions>
+        </form>
+      </Dialog>
     </Box>
   );
 };
@@ -751,12 +986,14 @@ const AppShell: React.FC = () => {
         : 'Individual Email Account'
       : 'Local Workspace Session';
 
+  const workspaceKey = sessionKey || userEmail;
+
   return (
     <ThemeProvider theme={obsidianBlueTheme}>
       <CssBaseline />
-      <TerminalDockProvider userEmail={userEmail} currentPathname={location.pathname}>
+      <TerminalDockProvider key={workspaceKey} userEmail={userEmail} currentPathname={location.pathname}>
         <Layout onLogout={logout} currentUser={userEmail} authProviderLabel={providerBadge}>
-          <Routes>
+          <Routes key={workspaceKey}>
             <Route path="/overview" element={<Dashboard />} />
             <Route path="/dashboard" element={<RouteRedirect to="/overview" />} />
             <Route path="/" element={<PostLoginRedirect />} />
@@ -764,11 +1001,11 @@ const AppShell: React.FC = () => {
             <Route path="/register" element={<PostLoginRedirect />} />
             <Route path="/signup" element={<PostLoginRedirect />} />
             <Route path="/clusters" element={<Clusters />} />
-            <Route path="/clusters/workspaces/fleet" element={<KubernetesFleet key={sessionKey || userEmail} />} />
+            <Route path="/clusters/workspaces/fleet" element={<KubernetesFleet key={workspaceKey} />} />
             <Route path="/clusters/:accountId/:region/:clusterName/overview" element={<ClusterWorkspace page="overview" />} />
             <Route path="/clusters/:accountId/:region/:clusterName/browse" element={<ClusterWorkspace page="browse" />} />
             <Route path="/clusters/:accountId/:region/:clusterName/terminal" element={<ClusterWorkspace page="terminal" />} />
-            <Route path="/clusters/:clusterName" element={<LegacyClusterRoute key={sessionKey || userEmail} />} />
+            <Route path="/clusters/:clusterName" element={<LegacyClusterRoute key={workspaceKey} />} />
             <Route path="/create-cluster" element={<CreateCluster />} />
             <Route path="/resources" element={<CloudResources />} />
             <Route path="/infrastructure" element={<CloudResources />} />

@@ -6,7 +6,7 @@ import asyncio
 import os
 import uuid
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from auth import (
@@ -29,6 +29,13 @@ from db import (
     normalize_email,
 )
 from integrations_service import utc_now_iso, verify_integration_credentials
+from org_context import TenantContext, resolve_caller_email, resolve_tenant_context, seed_default_guardrails
+from rbac_policy import (
+    EffectivePermissions,
+    can_platform_permission,
+    require_platform_permission,
+    resolve_effective_permissions,
+)
 from pipelines_service import (
     cleanup_pipeline_deployments_sync,
     list_deployable_clusters,
@@ -114,7 +121,13 @@ def _default_guardrail_rules() -> List[Dict[str, Any]]:
     ]
 
 
-def _ensure_user_guardrails(session: Any, clean_email: str) -> List[GuardrailRuleRecord]:
+def _ensure_user_guardrails(
+    session: Any,
+    clean_email: str,
+    org_id: Optional[str] = None,
+) -> List[GuardrailRuleRecord]:
+    if org_id:
+        return seed_default_guardrails(session, org_id, user_email=clean_email)
     rows = (
         session.query(GuardrailRuleRecord)
         .filter(GuardrailRuleRecord.user_email == clean_email)
@@ -126,6 +139,7 @@ def _ensure_user_guardrails(session: Any, clean_email: str) -> List[GuardrailRul
     created: List[GuardrailRuleRecord] = []
     for idx, rule in enumerate(_default_guardrail_rules()):
         rec = GuardrailRuleRecord(
+            org_id="",
             user_email=clean_email,
             id=rule["id"],
             name=rule["name"],
@@ -144,7 +158,11 @@ def _ensure_user_guardrails(session: Any, clean_email: str) -> List[GuardrailRul
     return created
 
 
-def _integration_to_dict(row: IntegrationRecord, include_secret: bool = False) -> Dict[str, Any]:
+def _integration_to_dict(
+    row: IntegrationRecord,
+    include_secret: bool = False,
+    org_id: Optional[str] = None,
+) -> Dict[str, Any]:
     db = get_db()
     out: Dict[str, Any] = {
         "id": row.id,
@@ -161,7 +179,8 @@ def _integration_to_dict(row: IntegrationRecord, include_secret: bool = False) -
         "metadata": row.metadata_json or {},
     }
     if include_secret:
-        out["secretPayload"] = db.decrypt_json(row.secret_payload_enc)
+        effective_org = org_id or getattr(row, "org_id", None)
+        out["secretPayload"] = db.decrypt_org_json(effective_org, row.secret_payload_enc)
     return out
 
 
@@ -224,37 +243,63 @@ def _pipeline_to_dict(row: PipelineRecord) -> Dict[str, Any]:
     }
 
 
-def _load_state(user_email: str) -> Dict[str, Any]:
+def _load_state(user_email: str, org_id: Optional[str] = None) -> Dict[str, Any]:
     clean_email = normalize_email(user_email)
     db = get_db()
     with db.session_scope() as session:
-        rule_rows = _ensure_user_guardrails(session, clean_email)
-        int_rows = (
-            session.query(IntegrationRecord)
-            .filter(IntegrationRecord.user_email == clean_email)
-            .order_by(IntegrationRecord.created_at.desc())
-            .all()
-        )
-        apr_rows = (
-            session.query(ApprovalRecord)
-            .filter(ApprovalRecord.user_email == clean_email)
-            .order_by(ApprovalRecord.created_at.desc())
-            .all()
-        )
-        pend_rows = (
-            session.query(PendingResourceRecord)
-            .filter(PendingResourceRecord.user_email == clean_email)
-            .order_by(PendingResourceRecord.created_at.desc())
-            .all()
-        )
-        pip_rows = (
-            session.query(PipelineRecord)
-            .filter(PipelineRecord.user_email == clean_email)
-            .order_by(PipelineRecord.created_at.desc())
-            .all()
-        )
+        rule_rows = _ensure_user_guardrails(session, clean_email, org_id=org_id)
+        if org_id:
+            int_rows = (
+                session.query(IntegrationRecord)
+                .filter(IntegrationRecord.org_id == org_id)
+                .order_by(IntegrationRecord.created_at.desc())
+                .all()
+            )
+            apr_rows = (
+                session.query(ApprovalRecord)
+                .filter(ApprovalRecord.org_id == org_id)
+                .order_by(ApprovalRecord.created_at.desc())
+                .all()
+            )
+            pend_rows = (
+                session.query(PendingResourceRecord)
+                .filter(PendingResourceRecord.org_id == org_id)
+                .order_by(PendingResourceRecord.created_at.desc())
+                .all()
+            )
+            pip_rows = (
+                session.query(PipelineRecord)
+                .filter(PipelineRecord.org_id == org_id)
+                .order_by(PipelineRecord.created_at.desc())
+                .all()
+            )
+        else:
+            int_rows = (
+                session.query(IntegrationRecord)
+                .filter(IntegrationRecord.user_email == clean_email)
+                .order_by(IntegrationRecord.created_at.desc())
+                .all()
+            )
+            apr_rows = (
+                session.query(ApprovalRecord)
+                .filter(ApprovalRecord.user_email == clean_email)
+                .order_by(ApprovalRecord.created_at.desc())
+                .all()
+            )
+            pend_rows = (
+                session.query(PendingResourceRecord)
+                .filter(PendingResourceRecord.user_email == clean_email)
+                .order_by(PendingResourceRecord.created_at.desc())
+                .all()
+            )
+            pip_rows = (
+                session.query(PipelineRecord)
+                .filter(PipelineRecord.user_email == clean_email)
+                .order_by(PipelineRecord.created_at.desc())
+                .all()
+            )
         return {
-            "integrations": [_integration_to_dict(r, include_secret=True) for r in int_rows],
+            "integrations": [_integration_to_dict(r, include_secret=True, org_id=org_id) for r in int_rows],
             "guardrailRules": [_rule_to_dict(r) for r in rule_rows],
             "approvals": [_approval_to_dict(r) for r in apr_rows],
             "pendingResources": [dict(r.payload_json) for r in pend_rows],
@@ -262,20 +307,18 @@ def _load_state(user_email: str) -> Dict[str, Any]:
         }
 
 
-def _save_pipeline_state(user_email: str, state: Dict[str, Any]) -> None:
+def _save_pipeline_state(user_email: str, state: Dict[str, Any], org_id: Optional[str] = None) -> None:
     """Persist pipeline execution updates atomically back to PostgreSQL."""
     clean_email = normalize_email(user_email)
     db = get_db()
     with db.session_scope() as session:
         for p in state.get("pipelines", []):
-            row = (
-                session.query(PipelineRecord)
-                .filter(
-                    PipelineRecord.id == p["id"],
-                    PipelineRecord.user_email == clean_email,
-                )
-                .first()
-            )
+            query = session.query(PipelineRecord).filter(PipelineRecord.id == p["id"])
+            if org_id:
+                query = query.filter(PipelineRecord.org_id == org_id)
+            else:
+                query = query.filter(PipelineRecord.user_email == clean_email)
+            row = query.first()
             if row:
                 row.last_run_number = int(p.get("lastRunNumber", 0))
                 row.status = p.get("status", row.status)
@@ -290,8 +333,15 @@ def _sanitize_integration(item: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in item.items() if k != "secretPayload"}
 
 
-async def _load_aws_connectors_as_integrations(user_email: str) -> List[Dict[str, Any]]:
-    conns = await connection_manager.list_connections(user_email)
+async def _load_aws_connectors_as_integrations(
+    user_email: str,
+    org_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    conns = (
+        await connection_manager.list_connections(user_email, org_id=org_id)
+        if org_id is not None
+        else await connection_manager.list_connections(user_email)
+    )
     out: List[Dict[str, Any]] = []
     for c in conns:
         ak = c.accessKey or ""
@@ -424,11 +474,12 @@ async def get_auth_config_status():
 
 
 @router.get("/api/profile")
-async def read_user_profile(x_user_email: str = Header(default="demo@tesserak.dev")):
-    profile = await asyncio.to_thread(get_user_profile, x_user_email)
+async def read_user_profile(request: Request):
+    caller_email = await resolve_caller_email(request, allow_default_email=True)
+    profile = await asyncio.to_thread(get_user_profile, caller_email)
     if not profile:
         return {
-            "email": normalize_email(x_user_email),
+            "email": caller_email,
             "firstName": "",
             "lastName": "",
             "accountType": "individual",
@@ -443,11 +494,12 @@ async def read_user_profile(x_user_email: str = Header(default="demo@tesserak.de
 @router.put("/api/profile")
 async def save_user_profile(
     payload: ProfileUpdateRequest,
-    x_user_email: str = Header(default="demo@tesserak.dev"),
+    request: Request,
 ):
+    caller_email = await resolve_caller_email(request, allow_default_email=True)
     return await asyncio.to_thread(
         upsert_user_profile,
-        email=x_user_email,
+        email=caller_email,
         first_name=payload.firstName,
         last_name=payload.lastName,
         account_type=payload.accountType,
@@ -732,17 +784,19 @@ def _build_recent_deployments(pipelines: List[Dict[str, Any]], fallback_user: st
 
 @router.get("/api/overview")
 async def get_platform_overview(
+    request: Request,
     refresh: bool = False,
-    x_user_email: str = Header(default="demo@tesserak.dev"),
 ):
-    state = await asyncio.to_thread(_load_state, x_user_email)
-    aws_conns = await _load_aws_connectors_as_integrations(x_user_email)
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    state = await asyncio.to_thread(_load_state, tenant.user_email, tenant.org_id)
+    aws_conns = await _load_aws_connectors_as_integrations(tenant.user_email, org_id=tenant.org_id)
     integrations = aws_conns + [_sanitize_integration(i) for i in state["integrations"]]
     res_data = await discover_live_aws_resources(
-        x_user_email,
+        tenant.user_email,
         connection_manager,
         state["pendingResources"],
         force_refresh=refresh,
+        org_id=tenant.org_id,
     )
     rules = state["guardrailRules"]
     approvals = state["approvals"]
@@ -754,7 +808,7 @@ async def get_platform_overview(
     drifted = sum(1 for r in resources if r.get("driftStatus") == "Drifted")
 
     alerts = _build_overview_alerts(integrations, res_data, rules, approvals, pipelines)
-    recent_deployments, recent_pipelines = _build_recent_deployments(pipelines, x_user_email)
+    recent_deployments, recent_pipelines = _build_recent_deployments(pipelines, tenant.user_email)
 
     return {
         "integrationsCount": len(integrations),
@@ -775,15 +829,25 @@ async def get_platform_overview(
     }
 
 
+async def _require_scope(tenant: TenantContext, scope: str) -> EffectivePermissions:
+    eff = await asyncio.to_thread(resolve_effective_permissions, tenant.org_id, tenant.user_email, db=get_db())
+    require_platform_permission(eff, scope)
+    return eff
+
+
 @router.get("/api/integrations")
-async def list_integrations(x_user_email: str = Header(default="demo@tesserak.dev")):
-    state = await asyncio.to_thread(_load_state, x_user_email)
-    aws_conns = await _load_aws_connectors_as_integrations(x_user_email)
+async def list_integrations(request: Request):
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    await _require_scope(tenant, "integrations:read")
+    state = await asyncio.to_thread(_load_state, tenant.user_email, tenant.org_id)
+    aws_conns = await _load_aws_connectors_as_integrations(tenant.user_email, org_id=tenant.org_id)
     return aws_conns + [_sanitize_integration(i) for i in state["integrations"]]
 
 
 @router.post("/api/integrations")
-async def create_integration(payload: IntegrationCreate, x_user_email: str = Header(default="demo@tesserak.dev")):
+async def create_integration(payload: IntegrationCreate, request: Request):
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    await _require_scope(tenant, "integrations:write")
     try:
         verified = await verify_integration_credentials(
             provider=payload.provider,
@@ -796,22 +860,23 @@ async def create_integration(payload: IntegrationCreate, x_user_email: str = Hea
             secret_key=payload.secretKey,
             region=payload.region,
             connection_manager=connection_manager,
-            user_email=x_user_email,
+            user_email=tenant.user_email,
+            org_id=tenant.org_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
     db = get_db()
-    clean_email = normalize_email(x_user_email)
     new_id = f"int-{uuid.uuid4().hex[:8]}"
     now = utc_now_iso()
-    secret_enc = db.encrypt_json(verified.get("secretPayload", {}))
+    secret_enc = db.encrypt_org_json(tenant.org_id, verified.get("secretPayload", {}))
 
     def _insert():
         with db.session_scope() as session:
             rec = IntegrationRecord(
                 id=new_id,
-                user_email=clean_email,
+                org_id=tenant.org_id,
+                user_email=tenant.user_email,
                 name=payload.name.strip(),
                 provider=payload.provider,
                 category=payload.category,
@@ -827,15 +892,16 @@ async def create_integration(payload: IntegrationCreate, x_user_email: str = Hea
             )
             session.add(rec)
             session.flush()
-            return _integration_to_dict(rec, include_secret=False)
+            return _integration_to_dict(rec, include_secret=False, org_id=tenant.org_id)
 
     return await asyncio.to_thread(_insert)
 
 
 @router.post("/api/integrations/{integration_id}/test")
-async def test_integration(integration_id: str, x_user_email: str = Header(default="demo@tesserak.dev")):
+async def test_integration(integration_id: str, request: Request):
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    await _require_scope(tenant, "integrations:write")
     db = get_db()
-    clean_email = normalize_email(x_user_email)
 
     def _get_item():
         with db.session_scope() as session:
@@ -843,11 +909,11 @@ async def test_integration(integration_id: str, x_user_email: str = Header(defau
                 session.query(IntegrationRecord)
                 .filter(
                     IntegrationRecord.id == integration_id,
-                    IntegrationRecord.user_email == clean_email,
+                    IntegrationRecord.org_id == tenant.org_id,
                 )
                 .first()
             )
-            return _integration_to_dict(row, include_secret=True) if row else None
+            return _integration_to_dict(row, include_secret=True, org_id=tenant.org_id) if row else None
 
     item = await asyncio.to_thread(_get_item)
     if not item:
@@ -866,7 +932,8 @@ async def test_integration(integration_id: str, x_user_email: str = Header(defau
             secret_key=sp.get("secretKey"),
             region=sp.get("region"),
             connection_manager=connection_manager,
-            user_email=x_user_email,
+            user_email=tenant.user_email,
+            org_id=tenant.org_id,
         )
 
         def _mark_ok():
@@ -875,7 +942,7 @@ async def test_integration(integration_id: str, x_user_email: str = Header(defau
                     session.query(IntegrationRecord)
                     .filter(
                         IntegrationRecord.id == integration_id,
-                        IntegrationRecord.user_email == clean_email,
+                        IntegrationRecord.org_id == tenant.org_id,
                     )
                     .first()
                 )
@@ -886,7 +953,7 @@ async def test_integration(integration_id: str, x_user_email: str = Header(defau
                 row.latency_ms = int(verified["latencyMs"])
                 row.metadata_json = verified.get("metadata", {})
                 session.flush()
-                return _integration_to_dict(row, include_secret=False)
+                return _integration_to_dict(row, include_secret=False, org_id=tenant.org_id)
 
         return await asyncio.to_thread(_mark_ok)
     except ValueError as exc:
@@ -896,7 +963,7 @@ async def test_integration(integration_id: str, x_user_email: str = Header(defau
                     session.query(IntegrationRecord)
                     .filter(
                         IntegrationRecord.id == integration_id,
-                        IntegrationRecord.user_email == clean_email,
+                        IntegrationRecord.org_id == tenant.org_id,
                     )
                     .first()
                 )
@@ -909,9 +976,10 @@ async def test_integration(integration_id: str, x_user_email: str = Header(defau
 
 
 @router.delete("/api/integrations/{integration_id}")
-async def delete_integration(integration_id: str, x_user_email: str = Header(default="demo@tesserak.dev")):
+async def delete_integration(integration_id: str, request: Request):
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    await _require_scope(tenant, "integrations:write")
     db = get_db()
-    clean_email = normalize_email(x_user_email)
 
     def _delete():
         with db.session_scope() as session:
@@ -919,7 +987,7 @@ async def delete_integration(integration_id: str, x_user_email: str = Header(def
                 session.query(IntegrationRecord)
                 .filter(
                     IntegrationRecord.id == integration_id,
-                    IntegrationRecord.user_email == clean_email,
+                    IntegrationRecord.org_id == tenant.org_id,
                 )
                 .first()
             )
@@ -936,15 +1004,18 @@ async def delete_integration(integration_id: str, x_user_email: str = Header(def
 
 @router.get("/api/guardrails")
 async def get_guardrails(
+    request: Request,
     refresh: bool = False,
-    x_user_email: str = Header(default="demo@tesserak.dev"),
 ):
-    state = await asyncio.to_thread(_load_state, x_user_email)
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    await _require_scope(tenant, "guardrails:read")
+    state = await asyncio.to_thread(_load_state, tenant.user_email, tenant.org_id)
     audit = await run_live_guardrail_audit(
-        x_user_email,
+        tenant.user_email,
         connection_manager,
         state["guardrailRules"],
         force_refresh=refresh,
+        org_id=tenant.org_id,
     )
     rules = state["guardrailRules"]
     approvals = state["approvals"]
@@ -964,18 +1035,20 @@ async def get_guardrails(
 
 
 @router.post("/api/guardrails/rules")
-async def create_guardrail_rule(payload: GuardrailRuleCreate, x_user_email: str = Header(default="demo@tesserak.dev")):
+async def create_guardrail_rule(payload: GuardrailRuleCreate, request: Request):
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    await _require_scope(tenant, "guardrails:write")
     db = get_db()
-    clean_email = normalize_email(x_user_email)
     new_id = f"gr-{uuid.uuid4().hex[:6]}"
     now = utc_now_iso()
 
     def _create_rule():
         with db.session_scope() as session:
-            existing = _ensure_user_guardrails(session, clean_email)
+            existing = _ensure_user_guardrails(session, tenant.user_email, org_id=tenant.org_id)
             next_order = max((r.sort_order for r in existing), default=-1) + 1
             rec = GuardrailRuleRecord(
-                user_email=clean_email,
+                org_id=tenant.org_id,
+                user_email=tenant.user_email,
                 id=new_id,
                 name=payload.name.strip(),
                 description=payload.description.strip(),
@@ -995,17 +1068,18 @@ async def create_guardrail_rule(payload: GuardrailRuleCreate, x_user_email: str 
 
 
 @router.patch("/api/guardrails/rules/{rule_id}")
-async def update_guardrail_rule(rule_id: str, patch: GuardrailRulePatch, x_user_email: str = Header(default="demo@tesserak.dev")):
+async def update_guardrail_rule(rule_id: str, patch: GuardrailRulePatch, request: Request):
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    await _require_scope(tenant, "guardrails:write")
     db = get_db()
-    clean_email = normalize_email(x_user_email)
 
     def _patch_rule():
         with db.session_scope() as session:
-            _ensure_user_guardrails(session, clean_email)
+            _ensure_user_guardrails(session, tenant.user_email, org_id=tenant.org_id)
             rule = (
                 session.query(GuardrailRuleRecord)
                 .filter(
-                    GuardrailRuleRecord.user_email == clean_email,
+                    GuardrailRuleRecord.org_id == tenant.org_id,
                     GuardrailRuleRecord.id == rule_id,
                 )
                 .first()
@@ -1029,9 +1103,10 @@ async def update_guardrail_rule(rule_id: str, patch: GuardrailRulePatch, x_user_
 
 
 @router.post("/api/approvals/{approval_id}/decision")
-async def decide_approval(approval_id: str, body: ApprovalDecisionRequest, x_user_email: str = Header(default="demo@tesserak.dev")):
+async def decide_approval(approval_id: str, body: ApprovalDecisionRequest, request: Request):
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    await _require_scope(tenant, "approvals:decide")
     db = get_db()
-    clean_email = normalize_email(x_user_email)
 
     def _get_approval():
         with db.session_scope() as session:
@@ -1039,7 +1114,7 @@ async def decide_approval(approval_id: str, body: ApprovalDecisionRequest, x_use
                 session.query(ApprovalRecord)
                 .filter(
                     ApprovalRecord.id == approval_id,
-                    ApprovalRecord.user_email == clean_email,
+                    ApprovalRecord.org_id == tenant.org_id,
                 )
                 .first()
             )
@@ -1052,7 +1127,14 @@ async def decide_approval(approval_id: str, body: ApprovalDecisionRequest, x_use
     if body.decision == "reject":
         def _reject():
             with db.session_scope() as session:
-                row = session.get(ApprovalRecord, approval_id)
+                row = (
+                    session.query(ApprovalRecord)
+                    .filter(
+                        ApprovalRecord.id == approval_id,
+                        ApprovalRecord.org_id == tenant.org_id,
+                    )
+                    .first()
+                )
                 if not row:
                     return None
                 row.status = "rejected"
@@ -1060,14 +1142,14 @@ async def decide_approval(approval_id: str, body: ApprovalDecisionRequest, x_use
                 row.comment = body.comment or "Rejected by guardrail reviewer"
                 session.query(PendingResourceRecord).filter(
                     PendingResourceRecord.id == row.resource_id,
-                    PendingResourceRecord.user_email == clean_email,
+                    PendingResourceRecord.org_id == tenant.org_id,
                 ).delete()
                 session.flush()
                 return _approval_to_dict(row)
 
         return await asyncio.to_thread(_reject)
 
-    conn = await connection_manager.get_valid_connection(x_user_email)
+    conn = await connection_manager.get_valid_connection(tenant.user_email, org_id=tenant.org_id)
     if not conn:
         raise HTTPException(status_code=400, detail="No valid AWS IAM connection found to provision approved resource.")
 
@@ -1077,19 +1159,26 @@ async def decide_approval(approval_id: str, body: ApprovalDecisionRequest, x_use
 
     try:
         created = await asyncio.to_thread(execute_aws_provision, conn, spec)
-        invalidate_resource_cache(x_user_email)
+        invalidate_resource_cache(tenant.user_email, org_id=tenant.org_id)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"AWS provisioning failed after approval: {exc}")
 
     def _approve():
         with db.session_scope() as session:
-            row = session.get(ApprovalRecord, approval_id)
+            row = (
+                session.query(ApprovalRecord)
+                .filter(
+                    ApprovalRecord.id == approval_id,
+                    ApprovalRecord.org_id == tenant.org_id,
+                )
+                .first()
+            )
             row.status = "approved"
             row.decided_at = utc_now_iso()
             row.comment = body.comment or "Approved and created in AWS"
             session.query(PendingResourceRecord).filter(
                 PendingResourceRecord.id == row.resource_id,
-                PendingResourceRecord.user_email == clean_email,
+                PendingResourceRecord.org_id == tenant.org_id,
             ).delete()
             session.flush()
             return _approval_to_dict(row)
@@ -1100,24 +1189,28 @@ async def decide_approval(approval_id: str, body: ApprovalDecisionRequest, x_use
 
 @router.get("/api/resources")
 async def list_cloud_resources(
+    request: Request,
     refresh: bool = False,
-    x_user_email: str = Header(default="demo@tesserak.dev"),
 ):
-    state = await asyncio.to_thread(_load_state, x_user_email)
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    await _require_scope(tenant, "resources:read")
+    state = await asyncio.to_thread(_load_state, tenant.user_email, tenant.org_id)
     return await discover_live_aws_resources(
-        x_user_email,
+        tenant.user_email,
         connection_manager,
         state["pendingResources"],
         force_refresh=refresh,
+        org_id=tenant.org_id,
     )
 
 
 @router.post("/api/resources")
-async def create_cloud_resource(payload: CloudResourceCreate, x_user_email: str = Header(default="demo@tesserak.dev")):
+async def create_cloud_resource(payload: CloudResourceCreate, request: Request):
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    await _require_scope(tenant, "resources:write")
     db = get_db()
-    clean_email = normalize_email(x_user_email)
-    state = await asyncio.to_thread(_load_state, x_user_email)
-    conn = await connection_manager.get_valid_connection(x_user_email)
+    state = await asyncio.to_thread(_load_state, tenant.user_email, tenant.org_id)
+    conn = await connection_manager.get_valid_connection(tenant.user_email, org_id=tenant.org_id)
     if not conn:
         raise HTTPException(
             status_code=400,
@@ -1131,7 +1224,7 @@ async def create_cloud_resource(payload: CloudResourceCreate, x_user_email: str 
             rec = (
                 session.query(GuardrailRuleRecord)
                 .filter(
-                    GuardrailRuleRecord.user_email == clean_email,
+                    GuardrailRuleRecord.org_id == tenant.org_id,
                     GuardrailRuleRecord.id == rule_id,
                 )
                 .first()
@@ -1184,7 +1277,8 @@ async def create_cloud_resource(payload: CloudResourceCreate, x_user_email: str 
                 session.add(
                     PendingResourceRecord(
                         id=res_id,
-                        user_email=clean_email,
+                        org_id=tenant.org_id,
+                        user_email=tenant.user_email,
                         payload_json=pending_res,
                         created_at=now,
                     )
@@ -1192,12 +1286,13 @@ async def create_cloud_resource(payload: CloudResourceCreate, x_user_email: str 
                 session.add(
                     ApprovalRecord(
                         id=apr_id,
-                        user_email=clean_email,
+                        org_id=tenant.org_id,
+                        user_email=tenant.user_email,
                         resource_id=res_id,
                         resource_name=payload.name.strip(),
                         resource_kind=payload.serviceType,
                         environment=payload.environment,
-                        requested_by=x_user_email,
+                        requested_by=tenant.user_email,
                         estimated_monthly_cost=float(payload.estimatedMonthlyCost),
                         triggered_rule=cost_rule["name"],
                         reason=f"Estimated spend (${payload.estimatedMonthlyCost:.0f}/mo) exceeds guardrail ceiling (${threshold:.0f}/mo).",
@@ -1212,20 +1307,22 @@ async def create_cloud_resource(payload: CloudResourceCreate, x_user_email: str 
 
     try:
         created = await asyncio.to_thread(execute_aws_provision, conn, payload.dict())
-        invalidate_resource_cache(x_user_email)
+        invalidate_resource_cache(tenant.user_email, org_id=tenant.org_id)
         return created
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"AWS provisioning failed: {exc}")
 
 
 @router.post("/api/resources/{resource_id}/drift-check")
-async def reconcile_resource_drift(resource_id: str, x_user_email: str = Header(default="demo@tesserak.dev")):
-    conn = await connection_manager.get_valid_connection(x_user_email)
+async def reconcile_resource_drift(resource_id: str, request: Request):
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    await _require_scope(tenant, "resources:write")
+    conn = await connection_manager.get_valid_connection(tenant.user_email, org_id=tenant.org_id)
     if not conn:
         raise HTTPException(status_code=400, detail="No valid AWS IAM connection found.")
     try:
         message = await asyncio.to_thread(execute_aws_reconcile, conn, resource_id)
-        invalidate_resource_cache(x_user_email)
+        invalidate_resource_cache(tenant.user_email, org_id=tenant.org_id)
         return {"status": "reconciled", "message": message}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1236,10 +1333,12 @@ async def reconcile_resource_drift(resource_id: str, x_user_email: str = Header(
 @router.delete("/api/resources/{resource_id}")
 async def delete_cloud_resource(
     resource_id: str,
+    request: Request,
     environment: str = "staging",
-    x_user_email: str = Header(default="demo@tesserak.dev"),
 ):
-    state = await asyncio.to_thread(_load_state, x_user_email)
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    await _require_scope(tenant, "resources:write")
+    state = await asyncio.to_thread(_load_state, tenant.user_email, tenant.org_id)
     delete_rule = next((r for r in state["guardrailRules"] if r["id"] == "gr-prod-delete-lock"), None)
     if delete_rule and delete_rule["enabled"] and environment == "prod":
         raise HTTPException(
@@ -1250,48 +1349,54 @@ async def delete_cloud_resource(
     pending_match = next((r for r in state["pendingResources"] if r["id"] == resource_id), None)
     if pending_match:
         db = get_db()
-        clean_email = normalize_email(x_user_email)
 
         def _delete_pending():
             with db.session_scope() as session:
                 session.query(PendingResourceRecord).filter(
                     PendingResourceRecord.id == resource_id,
-                    PendingResourceRecord.user_email == clean_email,
+                    PendingResourceRecord.org_id == tenant.org_id,
                 ).delete()
                 session.query(ApprovalRecord).filter(
                     ApprovalRecord.resource_id == resource_id,
-                    ApprovalRecord.user_email == clean_email,
+                    ApprovalRecord.org_id == tenant.org_id,
                 ).delete()
 
         await asyncio.to_thread(_delete_pending)
         return {"status": "deleted", "message": "Removed pending request."}
 
-    conn = await connection_manager.get_valid_connection(x_user_email)
+    conn = await connection_manager.get_valid_connection(tenant.user_email, org_id=tenant.org_id)
     if not conn:
         raise HTTPException(status_code=400, detail="No valid AWS IAM connection found.")
     try:
         msg = await asyncio.to_thread(execute_aws_delete, conn, resource_id)
-        invalidate_resource_cache(x_user_email)
+        invalidate_resource_cache(tenant.user_email, org_id=tenant.org_id)
         return {"status": "deleted", "message": msg}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"AWS deletion failed: {exc}")
 
 
 @router.get("/api/cluster-targets")
-async def get_pipeline_cluster_targets(x_user_email: str = Header(default="demo@tesserak.dev")):
-    return await list_deployable_clusters(x_user_email, connection_manager)
+async def get_pipeline_cluster_targets(request: Request):
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    eff = await asyncio.to_thread(resolve_effective_permissions, tenant.org_id, tenant.user_email, db=get_db())
+    if not (can_platform_permission(eff, "clusters:read") or can_platform_permission(eff, "pipelines:read")):
+        require_platform_permission(eff, "clusters:read")
+    return await list_deployable_clusters(tenant.user_email, connection_manager, org_id=tenant.org_id)
 
 
 @router.get("/api/pipelines")
-async def list_pipelines(x_user_email: str = Header(default="demo@tesserak.dev")):
-    state = await asyncio.to_thread(_load_state, x_user_email)
+async def list_pipelines(request: Request):
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    await _require_scope(tenant, "pipelines:read")
+    state = await asyncio.to_thread(_load_state, tenant.user_email, tenant.org_id)
     return state["pipelines"]
 
 
 @router.post("/api/pipelines")
-async def create_pipeline(payload: PipelineCreate, x_user_email: str = Header(default="demo@tesserak.dev")):
+async def create_pipeline(payload: PipelineCreate, request: Request):
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    await _require_scope(tenant, "pipelines:write")
     db = get_db()
-    clean_email = normalize_email(x_user_email)
     git_token: Optional[str] = None
     if payload.gitIntegrationId:
         def _get_git_token():
@@ -1300,11 +1405,11 @@ async def create_pipeline(payload: PipelineCreate, x_user_email: str = Header(de
                     session.query(IntegrationRecord)
                     .filter(
                         IntegrationRecord.id == payload.gitIntegrationId,
-                        IntegrationRecord.user_email == clean_email,
+                        IntegrationRecord.org_id == tenant.org_id,
                     )
                     .first()
                 )
-                return db.decrypt_json(row.secret_payload_enc).get("token") if row else None
+                return db.decrypt_org_json(tenant.org_id, row.secret_payload_enc).get("token") if row else None
 
         git_token = await asyncio.to_thread(_get_git_token)
 
@@ -1321,7 +1426,8 @@ async def create_pipeline(payload: PipelineCreate, x_user_email: str = Header(de
         with db.session_scope() as session:
             rec = PipelineRecord(
                 id=pip_id,
-                user_email=clean_email,
+                org_id=tenant.org_id,
+                user_email=tenant.user_email,
                 name=payload.name.strip(),
                 repository_url=payload.repositoryUrl.strip(),
                 branch=branch,
@@ -1335,7 +1441,7 @@ async def create_pipeline(payload: PipelineCreate, x_user_email: str = Header(de
                 last_run_number=0,
                 status="Ready",
                 duration_sec=0.0,
-                triggered_by=x_user_email,
+                triggered_by=tenant.user_email,
                 last_run_at=now,
                 stages_json=[],
                 recent_runs_json=[],
@@ -1348,9 +1454,10 @@ async def create_pipeline(payload: PipelineCreate, x_user_email: str = Header(de
 
 
 @router.post("/api/pipelines/{pipeline_id}/trigger")
-async def trigger_pipeline(pipeline_id: str, payload: PipelineTriggerRequest, x_user_email: str = Header(default="demo@tesserak.dev")):
+async def trigger_pipeline(pipeline_id: str, payload: PipelineTriggerRequest, request: Request):
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    await _require_scope(tenant, "pipelines:trigger")
     db = get_db()
-    clean_email = normalize_email(x_user_email)
 
     def _prep_trigger():
         with db.session_scope() as session:
@@ -1358,7 +1465,7 @@ async def trigger_pipeline(pipeline_id: str, payload: PipelineTriggerRequest, x_
                 session.query(PipelineRecord)
                 .filter(
                     PipelineRecord.id == pipeline_id,
-                    PipelineRecord.user_email == clean_email,
+                    PipelineRecord.org_id == tenant.org_id,
                 )
                 .first()
             )
@@ -1370,12 +1477,12 @@ async def trigger_pipeline(pipeline_id: str, payload: PipelineTriggerRequest, x_
                     session.query(IntegrationRecord)
                     .filter(
                         IntegrationRecord.id == row.git_integration_id,
-                        IntegrationRecord.user_email == clean_email,
+                        IntegrationRecord.org_id == tenant.org_id,
                     )
                     .first()
                 )
                 if integ:
-                    git_token = db.decrypt_json(integ.secret_payload_enc).get("token")
+                    git_token = db.decrypt_org_json(tenant.org_id, integ.secret_payload_enc).get("token")
             branch = (payload.branch or row.branch).strip()
             row.status = "Running"
             row.last_run_at = utc_now_iso()
@@ -1392,12 +1499,13 @@ async def trigger_pipeline(pipeline_id: str, payload: PipelineTriggerRequest, x_
     asyncio.create_task(
         run_pipeline_async(
             pipeline_id=pipeline_id,
-            user_email=x_user_email,
+            user_email=tenant.user_email,
             branch=branch,
             git_token=git_token,
             connection_manager=connection_manager,
             load_state_fn=_load_state,
             save_state_fn=_save_pipeline_state,
+            org_id=tenant.org_id,
         )
     )
     return target
@@ -1406,11 +1514,12 @@ async def trigger_pipeline(pipeline_id: str, payload: PipelineTriggerRequest, x_
 @router.delete("/api/pipelines/{pipeline_id}")
 async def delete_pipeline(
     pipeline_id: str,
+    request: Request,
     cleanup_cluster: bool = True,
-    x_user_email: str = Header(default="demo@tesserak.dev"),
 ):
+    tenant = await resolve_tenant_context(request, allow_default_email=True)
+    await _require_scope(tenant, "pipelines:write")
     db = get_db()
-    clean_email = normalize_email(x_user_email)
 
     def _get_pipeline_for_delete():
         with db.session_scope() as session:
@@ -1418,7 +1527,7 @@ async def delete_pipeline(
                 session.query(PipelineRecord)
                 .filter(
                     PipelineRecord.id == pipeline_id,
-                    PipelineRecord.user_email == clean_email,
+                    PipelineRecord.org_id == tenant.org_id,
                 )
                 .first()
             )
@@ -1430,12 +1539,12 @@ async def delete_pipeline(
                     session.query(IntegrationRecord)
                     .filter(
                         IntegrationRecord.id == row.git_integration_id,
-                        IntegrationRecord.user_email == clean_email,
+                        IntegrationRecord.org_id == tenant.org_id,
                     )
                     .first()
                 )
                 if integ:
-                    git_token = db.decrypt_json(integ.secret_payload_enc).get("token")
+                    git_token = db.decrypt_org_json(tenant.org_id, integ.secret_payload_enc).get("token")
             return _pipeline_to_dict(row), git_token
 
     pipeline_data, git_token = await asyncio.to_thread(_get_pipeline_for_delete)
@@ -1448,7 +1557,7 @@ async def delete_pipeline(
         "deletedResources": [],
     }
     if cleanup_cluster:
-        aws_conn = await connection_manager.get_valid_connection(x_user_email)
+        aws_conn = await connection_manager.get_valid_connection(tenant.user_email, org_id=tenant.org_id)
         cleanup_result = await asyncio.to_thread(
             cleanup_pipeline_deployments_sync,
             pipeline_data,
@@ -1462,7 +1571,7 @@ async def delete_pipeline(
                 session.query(PipelineRecord)
                 .filter(
                     PipelineRecord.id == pipeline_id,
-                    PipelineRecord.user_email == clean_email,
+                    PipelineRecord.org_id == tenant.org_id,
                 )
                 .first()
             )

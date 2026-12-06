@@ -58,15 +58,18 @@ def _invalidate_account_conn_cache(
     engine_id: int,
     *,
     user_email: Optional[str] = None,
+    org_id: Optional[str] = None,
     access_key: Optional[str] = None,
 ) -> None:
     norm_email = normalize_email(user_email) if user_email else None
+    clean_org = org_id.strip() if org_id else None
+    targets = {t for t in (norm_email, clean_org) if t is not None}
     with _POOL_LOCK:
         keys_to_drop = []
         for k, (_, conn) in _ACCOUNT_CONN_CACHE.items():
             if k[0] != engine_id:
                 continue
-            if norm_email is not None and k[1] != norm_email:
+            if targets and k[1] not in targets:
                 continue
             if access_key is not None and conn.accessKey != access_key:
                 continue
@@ -137,14 +140,15 @@ class ConnectionManager:
     def __init__(self, storage_path: str = "connections", db: Optional[DatabaseManager] = None):
         self.storage_path = storage_path
         self.db = db or get_db()
-        self._sts_cache: Dict[Tuple[str, str], Tuple[float, bool, str, Optional[str]]] = {}
+        self._sts_cache: Dict[Tuple[str, str, str], Tuple[float, bool, str, Optional[str]]] = {}
         self._create_lock = asyncio.Lock()
 
-    def _row_to_connection(self, row: AwsConnectionRecord) -> Connection:
+    def _row_to_connection(self, row: AwsConnectionRecord, org_id: Optional[str] = None) -> Connection:
+        effective_org_id = org_id or getattr(row, "org_id", None)
         return Connection(
             id=row.id,
             accessKey=row.access_key,
-            secretKey=self.db.decrypt_str(row.secret_key_enc),
+            secretKey=self.db.decrypt_org_str(effective_org_id, row.secret_key_enc),
             region=row.region,
             accountName=row.account_name,
             type=row.type,
@@ -181,7 +185,11 @@ class ConnectionManager:
         connection: ConnectionBase,
         use_cache: bool = False,
     ) -> tuple[bool, str, Optional[str]]:
-        cache_key = (connection.accessKey, connection.region or 'us-east-1')
+        cache_key = (
+            connection.accessKey,
+            _secret_digest(connection.secretKey),
+            connection.region or 'us-east-1',
+        )
         now_mono = time.monotonic()
         if use_cache:
             cached = self._sts_cache.get(cache_key)
@@ -222,32 +230,49 @@ class ConnectionManager:
         connection: ConnectionBase,
         user_email: str,
         now: str,
+        org_id: Optional[str] = None,
     ) -> Connection:
         normalized_email = normalize_email(user_email)
         normalized_key = connection.accessKey.strip()
-        secret_enc = self.db.encrypt_str(connection.secretKey)
+        clean_org = org_id.strip() if org_id else None
+        secret_enc = (
+            self.db.encrypt_org_str(clean_org, connection.secretKey)
+            if clean_org
+            else self.db.encrypt_str(connection.secretKey)
+        )
 
         with self.db.session_scope() as session:
-            existing = (
-                session.query(AwsConnectionRecord)
-                .filter(
-                    AwsConnectionRecord.user_email == normalized_email,
-                    AwsConnectionRecord.type == connection.type,
-                    AwsConnectionRecord.access_key == normalized_key,
+            query = session.query(AwsConnectionRecord)
+            if clean_org is not None:
+                existing = (
+                    query.filter(
+                        AwsConnectionRecord.org_id == clean_org,
+                        AwsConnectionRecord.type == connection.type,
+                        AwsConnectionRecord.access_key == normalized_key,
+                    ).first()
                 )
-                .first()
-            )
+            else:
+                existing = (
+                    query.filter(
+                        AwsConnectionRecord.user_email == normalized_email,
+                        AwsConnectionRecord.type == connection.type,
+                        AwsConnectionRecord.access_key == normalized_key,
+                    ).first()
+                )
             if existing:
                 existing.account_name = connection.accountName
                 existing.secret_key_enc = secret_enc
                 existing.region = connection.region
                 existing.status = "connected"
                 existing.last_updated = now
+                if clean_org is not None and not existing.org_id:
+                    existing.org_id = clean_org
                 row = existing
             else:
                 connection_id = f"{connection.type}_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}"
                 row = AwsConnectionRecord(
                     id=connection_id,
+                    org_id=clean_org,
                     user_email=normalized_email,
                     account_name=connection.accountName,
                     access_key=normalized_key,
@@ -260,39 +285,79 @@ class ConnectionManager:
                 )
                 session.add(row)
             session.flush()
-            result = self._row_to_connection(row)
+            result = self._row_to_connection(row, org_id=clean_org)
         self.invalidate_cache(normalized_key)
-        _invalidate_account_conn_cache(id(self.db.engine), user_email=normalized_email)
+        _invalidate_account_conn_cache(id(self.db.engine), user_email=normalized_email, org_id=clean_org)
         return result
 
-    def _list_connections_sync(self, user_email: Optional[str] = None) -> List[Connection]:
+    def _list_connections_sync(
+        self,
+        user_email: Optional[str] = None,
+        org_id: Optional[str] = None,
+    ) -> List[Connection]:
+        clean_org = org_id.strip() if org_id else None
         with self.db.session_scope() as session:
             query = session.query(AwsConnectionRecord)
-            if user_email is not None:
+            if clean_org is not None:
+                query = query.filter(AwsConnectionRecord.org_id == clean_org)
+            elif user_email is not None:
                 query = query.filter(AwsConnectionRecord.user_email == normalize_email(user_email))
             rows = query.order_by(AwsConnectionRecord.created_at.desc()).all()
-            return [self._row_to_connection(r) for r in rows]
+            return [self._row_to_connection(r, org_id=clean_org) for r in rows]
 
-    def _delete_connection_sync(self, connection_id: str) -> bool:
+    def _delete_connection_sync(self, connection_id: str, org_id: Optional[str] = None) -> bool:
         row_key: Optional[str] = None
         row_email: Optional[str] = None
+        row_org_id: Optional[str] = None
+        clean_org = org_id.strip() if org_id else None
         with self.db.session_scope() as session:
-            row = session.get(AwsConnectionRecord, connection_id)
+            if clean_org is not None:
+                row = (
+                    session.query(AwsConnectionRecord)
+                    .filter(
+                        AwsConnectionRecord.id == connection_id,
+                        AwsConnectionRecord.org_id == clean_org,
+                    )
+                    .first()
+                )
+            else:
+                row = session.get(AwsConnectionRecord, connection_id)
             if not row:
                 return False
             row_key = row.access_key
             row_email = row.user_email
+            row_org_id = row.org_id
             session.delete(row)
         self.invalidate_cache(row_key)
-        _invalidate_account_conn_cache(id(self.db.engine), user_email=row_email)
+        _invalidate_account_conn_cache(id(self.db.engine), user_email=row_email, org_id=row_org_id)
         return True
 
-    def _get_connection_sync(self, connection_id: str) -> Optional[Connection]:
+    def _get_connection_sync(
+        self,
+        connection_id: str,
+        org_id: Optional[str] = None,
+    ) -> Optional[Connection]:
+        clean_org = org_id.strip() if org_id else None
         with self.db.session_scope() as session:
-            row = session.get(AwsConnectionRecord, connection_id)
-            return self._row_to_connection(row) if row else None
+            if clean_org is not None:
+                row = (
+                    session.query(AwsConnectionRecord)
+                    .filter(
+                        AwsConnectionRecord.id == connection_id,
+                        AwsConnectionRecord.org_id == clean_org,
+                    )
+                    .first()
+                )
+            else:
+                row = session.get(AwsConnectionRecord, connection_id)
+            return self._row_to_connection(row, org_id=clean_org) if row else None
 
-    async def create_connection(self, connection: ConnectionBase, user_email: str) -> Connection:
+    async def create_connection(
+        self,
+        connection: ConnectionBase,
+        user_email: str,
+        org_id: Optional[str] = None,
+    ) -> Connection:
         # Test the connection first without blocking the event loop
         is_valid, message, _ = await self.test_connection(connection, use_cache=False)
         if not is_valid:
@@ -300,20 +365,40 @@ class ConnectionManager:
 
         now = datetime.utcnow().isoformat()
         async with self._create_lock:
-            return await asyncio.to_thread(self._upsert_connection_sync, connection, user_email, now)
+            return await asyncio.to_thread(self._upsert_connection_sync, connection, user_email, now, org_id)
 
-    async def list_connections(self, user_email: Optional[str] = None) -> List[Connection]:
-        return await asyncio.to_thread(self._list_connections_sync, user_email)
+    async def list_connections(
+        self,
+        user_email: Optional[str] = None,
+        org_id: Optional[str] = None,
+    ) -> List[Connection]:
+        return await asyncio.to_thread(self._list_connections_sync, user_email, org_id)
 
-    async def delete_connection(self, connection_id: str) -> bool:
-        return await asyncio.to_thread(self._delete_connection_sync, connection_id)
+    async def delete_connection(
+        self,
+        connection_id: str,
+        org_id: Optional[str] = None,
+    ) -> bool:
+        return await asyncio.to_thread(self._delete_connection_sync, connection_id, org_id)
 
-    async def get_connection(self, connection_id: str) -> Optional[Connection]:
-        return await asyncio.to_thread(self._get_connection_sync, connection_id)
+    async def get_connection(
+        self,
+        connection_id: str,
+        org_id: Optional[str] = None,
+    ) -> Optional[Connection]:
+        return await asyncio.to_thread(self._get_connection_sync, connection_id, org_id)
 
-    async def get_valid_connection(self, user_email: str) -> Optional[Connection]:
-        """Get the newest valid AWS connection for the user."""
-        connections = await self.list_connections(user_email)
+    async def get_valid_connection(
+        self,
+        user_email: str,
+        org_id: Optional[str] = None,
+    ) -> Optional[Connection]:
+        """Get the newest valid AWS connection for the user or organization."""
+        connections = (
+            await self.list_connections(user_email, org_id=org_id)
+            if org_id is not None
+            else await self.list_connections(user_email)
+        )
         sorted_conns = sorted(
             connections,
             key=lambda x: x.lastUpdated or x.createdAt or "",
@@ -329,15 +414,21 @@ class ConnectionManager:
         self,
         user_email: str,
         account_id: Optional[str] = None,
+        org_id: Optional[str] = None,
     ) -> Optional[Connection]:
-        """Strictly resolve the user's valid AWS connector matching `account_id` when supplied."""
+        """Strictly resolve the valid AWS connector matching `account_id` when supplied."""
         clean_acct = (account_id or "").strip()
         if not clean_acct:
-            return await self.get_valid_connection(user_email)
+            return (
+                await self.get_valid_connection(user_email, org_id=org_id)
+                if org_id is not None
+                else await self.get_valid_connection(user_email)
+            )
 
         engine_id = id(self.db.engine)
         norm_email = normalize_email(user_email)
-        cache_key = (engine_id, norm_email, clean_acct)
+        scope_key = (org_id or "").strip() or norm_email
+        cache_key = (engine_id, scope_key, clean_acct)
         now_mono = time.monotonic()
         with _POOL_LOCK:
             cached = _ACCOUNT_CONN_CACHE.get(cache_key)
@@ -347,7 +438,11 @@ class ConnectionManager:
                     return cached[1]
                 _ACCOUNT_CONN_CACHE.pop(cache_key, None)
 
-        connections = await self.list_connections(user_email)
+        connections = (
+            await self.list_connections(user_email, org_id=org_id)
+            if org_id is not None
+            else await self.list_connections(user_email)
+        )
         sorted_conns = sorted(
             connections,
             key=lambda x: x.lastUpdated or x.createdAt or "",
@@ -392,16 +487,25 @@ class ConnectionManager:
         self,
         user_email: str,
         account_id: Optional[str] = None,
+        org_id: Optional[str] = None,
     ) -> Optional[Connection]:
-        """Resolve optional platform catalog IAM key first, else user's valid connector."""
+        """Resolve optional platform catalog IAM key first, else user/org's valid connector."""
         platform_conn = self.get_platform_catalog_connection()
         if platform_conn:
             return platform_conn
         if account_id:
-            matched = await self.get_connection_for_account(user_email, account_id)
+            matched = (
+                await self.get_connection_for_account(user_email, account_id, org_id=org_id)
+                if org_id is not None
+                else await self.get_connection_for_account(user_email, account_id)
+            )
             if matched:
                 return matched
-        return await self.get_valid_connection(user_email)
+        return (
+            await self.get_valid_connection(user_email, org_id=org_id)
+            if org_id is not None
+            else await self.get_valid_connection(user_email)
+        )
 
     async def get_aws_client(
         self,
@@ -409,9 +513,14 @@ class ConnectionManager:
         service: str = 'eks',
         region: Optional[str] = None,
         account_id: Optional[str] = None,
+        org_id: Optional[str] = None,
     ) -> Optional[Any]:
         """Get a pooled boto3 client using valid credentials strictly scoped when `account_id` is given."""
-        conn = await self.get_connection_for_account(user_email, account_id)
+        conn = (
+            await self.get_connection_for_account(user_email, account_id, org_id=org_id)
+            if org_id is not None
+            else await self.get_connection_for_account(user_email, account_id)
+        )
         if not conn:
             return None
 
@@ -423,10 +532,18 @@ class ConnectionManager:
             config=AWS_CLIENT_CONFIG,
         )
 
-    async def get_active_connection(self, user_email: str) -> Optional[Connection]:
+    async def get_active_connection(
+        self,
+        user_email: str,
+        org_id: Optional[str] = None,
+    ) -> Optional[Connection]:
         try:
             print(f"Debug: Getting active connection for user {user_email}")
-            connections = await self.list_connections(user_email)
+            connections = (
+                await self.list_connections(user_email, org_id=org_id)
+                if org_id is not None
+                else await self.list_connections(user_email)
+            )
             if not connections:
                 print("Debug: No connections found")
                 return None

@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react';
 import { apiUrl } from '../../config/api';
-import { invalidateSwrCache, readSwrCache, writeSwrCache } from '../../utils/swrCache';
+import {
+  getActiveSwrOrgId,
+  invalidateSwrCache,
+  readSwrCache,
+  writeSwrCache,
+} from '../../utils/swrCache';
 
 export interface ClusterTarget {
   accountId: string;
@@ -67,6 +72,10 @@ export function currentSwrUser(): string {
   }
 }
 
+export function currentSwrOrg(): string {
+  return getActiveSwrOrgId();
+}
+
 function isSwrCacheableUrl(url: string | null): url is string {
   if (!url) return false;
   if (url.includes('/terminal/')) return false;
@@ -93,11 +102,13 @@ export function withBackendRefreshParam(url: string): string {
 // Scope the result to the complete URL even during the render before effect cleanup,
 // serving instant browser SWR cache while silently revalidating from the backend.
 export function useClusterRead<T>(url: string | null, revision = 0): ReadResult<T> {
-  const key = `${revision}:${url}`;
+  const swrOrg = currentSwrOrg();
+  const key = `${swrOrg}:${revision}:${url}`;
   const swrEligible = isSwrCacheableUrl(url);
   const swrUser = currentSwrUser();
   const swrKey = url ? `k8s::${url}` : '';
-  const initialCached = swrEligible && revision === 0 ? readSwrCache<T>(swrUser, swrKey, 30 * 60 * 1000) : undefined;
+  const initialCached =
+    swrEligible && revision === 0 ? readSwrCache<T>(swrUser, swrKey, 30 * 60 * 1000, swrOrg) : undefined;
 
   const [result, setResult] = useState<{ key: string; url: string | null; data?: T; error?: string } | undefined>(() =>
     initialCached !== undefined ? { key, url, data: initialCached } : undefined
@@ -107,12 +118,13 @@ export function useClusterRead<T>(url: string | null, revision = 0): ReadResult<
     if (url === null) return;
     const controller = new AbortController();
     const user = currentSwrUser();
+    const org = currentSwrOrg();
     const cacheKey = `k8s::${url}`;
 
     if (revision > 0 && swrEligible) {
-      invalidateSwrCache(user, cacheKey);
+      invalidateSwrCache(user, cacheKey, org);
     } else if (swrEligible) {
-      const cached = readSwrCache<T>(user, cacheKey, 30 * 60 * 1000);
+      const cached = readSwrCache<T>(user, cacheKey, 30 * 60 * 1000, org);
       if (cached !== undefined) {
         setResult((prev) => (prev?.key === key && prev.data !== undefined ? prev : { key, url, data: cached }));
       }
@@ -123,7 +135,7 @@ export function useClusterRead<T>(url: string | null, revision = 0): ReadResult<
       (data) => {
         if (controller.signal.aborted) return;
         if (swrEligible) {
-          writeSwrCache(user, cacheKey, data);
+          writeSwrCache(user, cacheKey, data, org);
         }
         setResult({ key, url, data });
       },
@@ -135,7 +147,7 @@ export function useClusterRead<T>(url: string | null, revision = 0): ReadResult<
       }
     );
     return () => controller.abort();
-  }, [key, url, revision, swrEligible]);
+  }, [key, url, revision, swrEligible, swrOrg]);
 
   if (url === null) return { loading: false };
   if (result?.key === key) {

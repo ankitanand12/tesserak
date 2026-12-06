@@ -2,8 +2,18 @@ declare global {
   interface Window {
     __TESSERAK_CONFIG__?: {
       API_URL?: string;
+      AUTH0_DOMAIN?: string;
+      AUTH0_CLIENT_ID?: string;
+      AUTH0_AUDIENCE?: string;
     };
   }
+}
+
+export interface RuntimeAuth0Config {
+  domain: string;
+  clientId: string;
+  audience: string;
+  isConfigured: boolean;
 }
 
 const LOCAL_DEV_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
@@ -86,4 +96,30 @@ export const isBackendApiRequest = (url: string): boolean => {
     }
   }
   return false;
+};
+
+const readRuntimeOrEnv = (runtimeValue?: string, envValue?: string): string => {
+  const runtimeTrimmed = (runtimeValue || '').trim();
+  if (runtimeTrimmed) {
+    return runtimeTrimmed;
+  }
+  return (envValue || '').trim();
+};
+
+export const getRuntimeAuth0Config = (): RuntimeAuth0Config => {
+  const runtimeConfig = typeof window !== 'undefined' ? window.__TESSERAK_CONFIG__ : undefined;
+  const domain = readRuntimeOrEnv(runtimeConfig?.AUTH0_DOMAIN, process.env.REACT_APP_AUTH0_DOMAIN);
+  const clientId = readRuntimeOrEnv(runtimeConfig?.AUTH0_CLIENT_ID, process.env.REACT_APP_AUTH0_CLIENT_ID);
+  const audience = readRuntimeOrEnv(runtimeConfig?.AUTH0_AUDIENCE, process.env.REACT_APP_AUTH0_AUDIENCE);
+  const isConfigured =
+    Boolean(domain && clientId) &&
+    !domain.includes('your-tenant') &&
+    !clientId.includes('your-auth0');
+
+  return {
+    domain,
+    clientId,
+    audience,
+    isConfigured,
+  };
 };

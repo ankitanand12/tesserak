@@ -83,6 +83,14 @@ export const Pipelines: React.FC = () => {
   const [dockerfilePath, setDockerfilePath] = useState('');
   const [imageTag, setImageTag] = useState('');
   const [gitIntegrationId, setGitIntegrationId] = useState('');
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadPipelines = useCallback(
     async (force: boolean = false) => {
@@ -102,9 +110,12 @@ export const Pipelines: React.FC = () => {
                 headers: { 'x-user-email': userEmail },
               }),
             ]);
-            const nextPip: PipelineItem[] = pipRes.ok ? await pipRes.json() : [];
-            const nextTargets: ClusterTarget[] = tgtRes.ok ? await tgtRes.json() : [];
-            const ints: IntegrationItem[] = intRes.ok ? await intRes.json() : [];
+            const pipRaw = pipRes.ok ? await pipRes.json() : [];
+            const tgtRaw = tgtRes.ok ? await tgtRes.json() : [];
+            const intRaw = intRes.ok ? await intRes.json() : [];
+            const nextPip: PipelineItem[] = Array.isArray(pipRaw) ? pipRaw : [];
+            const nextTargets: ClusterTarget[] = Array.isArray(tgtRaw) ? tgtRaw : [];
+            const ints: IntegrationItem[] = Array.isArray(intRaw) ? intRaw : [];
             return {
               pipelines: nextPip,
               clusterTargets: nextTargets,
@@ -114,6 +125,7 @@ export const Pipelines: React.FC = () => {
           { force, dedupeWindowMs: 4000 }
         );
 
+        if (!mountedRef.current) return;
         setPipelines(bundle.pipelines);
         if (bundle.pipelines.length > 0 && !hasAutoSelectedLogRef.current) {
           hasAutoSelectedLogRef.current = true;
@@ -125,7 +137,9 @@ export const Pipelines: React.FC = () => {
         }
         setGitIntegrations(bundle.gitIntegrations);
       } catch {
-        setError('Unable to reach backend CI/CD runner');
+        if (mountedRef.current) {
+          setError('Unable to reach backend CI/CD runner');
+        }
       }
     },
     [userEmail]

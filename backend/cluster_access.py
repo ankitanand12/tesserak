@@ -21,6 +21,7 @@ import base64
 import hashlib
 import http.client
 import httpx
+import inspect
 import json as jsonlib
 import os
 import re
@@ -49,7 +50,15 @@ from sqlalchemy.exc import SQLAlchemyError
 
 import auth
 from connections import ConnectionManager, get_boto_client
-from db import MetadataCacheRecord, get_db, normalize_email
+from db import (
+    MetadataCacheRecord,
+    OrgMembershipRecord,
+    OrganizationRecord,
+    ensure_user_workspace,
+    get_db,
+    normalize_email,
+)
+from rbac_policy import can_k8s_permission, resolve_effective_permissions
 from state_manager import StateManager
 
 router = APIRouter()
@@ -296,6 +305,39 @@ def _lookup(subject, arn):
     return binding
 
 
+def _has_cluster_k8s_view(eff: Any, cluster_name: str) -> bool:
+    if eff is None:
+        return True
+    for rule in getattr(eff, "allow_rules", []) or []:
+        clusters = rule.get("clusters") or []
+        if "*" not in clusters and cluster_name not in clusters and not any(
+            ":cluster/" in rc and rc.rsplit("/", 1)[-1] == cluster_name for rc in clusters
+        ):
+            continue
+        actions = rule.get("actions") or []
+        resources = rule.get("k8sResources") or []
+        namespaces = rule.get("namespaces") or []
+        if not resources or not namespaces:
+            continue
+        if not ("view" in actions or "*" in actions or "admin" in actions):
+            continue
+        ns_candidates = (
+            ["default", "staging", "app", "__tesserak_wildcard_ns_probe__"]
+            if "*" in namespaces
+            else list(namespaces)
+        )
+        res_candidates = (
+            ["pods", "deployments", "services", "__tesserak_wildcard_res_probe__"]
+            if "*" in resources
+            else list(resources)
+        )
+        for tns in ns_candidates:
+            for tres in res_candidates:
+                if can_k8s_permission(eff, cluster_name, tns, tres, "view"):
+                    return True
+    return False
+
+
 @router.get("/api/kubernetes/clusters")
 async def list_clusters(request: Request, response: Response, refresh: bool = False):
     if os.environ.get("TESSERAK_CLUSTER_ACCESS_FILE"):
@@ -309,7 +351,14 @@ async def list_clusters(request: Request, response: Response, refresh: bool = Fa
             for (owner, _), b in sorted(records.items()) if owner == principal.subject
         ]}
     user_email, _, _ = await _connector_identity(request)
-    clusters = await _list_connector_clusters(user_email, refresh=refresh)
+    org_id = await _resolve_connector_org_id(request, user_email)
+    clusters = await _list_connector_clusters(user_email, refresh=refresh, org_id=org_id)
+    if org_id is not None and user_email:
+        try:
+            eff = await asyncio.to_thread(resolve_effective_permissions, org_id, user_email, db=get_db())
+        except Exception as exc:
+            raise HTTPException(503, "RBAC policy resolution unavailable.") from exc
+        clusters = [c for c in clusters if _has_cluster_k8s_view(eff, str(c.get("name") or ""))]
     response.headers["Cache-Control"] = "private, no-store"
     return {"clusters": clusters}
 
@@ -609,12 +658,30 @@ _CONNECTOR_LOG_BYTES = 512 * 1024
 _EKS_BOTO_CONFIG = Config(connect_timeout=4, read_timeout=10, retries={"max_attempts": 1})
 
 
-def invalidate_connector_fleet_cache(user_email: Optional[str] = None) -> None:
+def _supports_org_id(fn: Any) -> bool:
+    target = getattr(fn, "side_effect", None) or fn
+    try:
+        sig = inspect.signature(target)
+        return "org_id" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def invalidate_connector_fleet_cache(
+    user_email: Optional[str] = None,
+    org_id: Optional[str] = None,
+) -> None:
     """Clear in-memory and DB-backed connector fleet discovery cache."""
     clean = normalize_email(user_email) if user_email else None
-    if clean:
-        _FLEET_CACHE.pop(clean, None)
-        cache_key = f"k8s_fleet::{clean}"
+    clean_org = org_id.strip() if org_id else None
+    if not clean and not clean_org:
+        _FLEET_CACHE.clear()
+        return
+    for scope in [s for s in (clean_org, clean) if s]:
+        _FLEET_CACHE.pop(scope, None)
+        cache_key = f"k8s_fleet::{scope}"
         try:
             with get_db().session_scope() as session:
                 row = session.get(MetadataCacheRecord, cache_key)
@@ -622,26 +689,61 @@ def invalidate_connector_fleet_cache(user_email: Optional[str] = None) -> None:
                     session.delete(row)
         except Exception:
             pass
-    else:
-        _FLEET_CACHE.clear()
 
 
 async def _connector_identity(request: Request) -> tuple[str, int, str]:
     """Authenticate caller via Tesserak session (Auth0 JWT, Email token, or local workspace header)."""
     claims = await auth.require_auth_if_configured(request)
+    auth_header = request.headers.get("authorization", "")
+    token = auth_header.split(" ", 1)[1].strip() if auth_header.lower().startswith("bearer ") else ""
     header_email = (request.headers.get("x-user-email") or "").strip().lower()
     claim_email = ""
+    claim_sub = ""
     if isinstance(claims, Mapping):
-        raw_claim_email = claims.get("email") or claims.get("sub") or ""
+        raw_claim_email = claims.get("email") or ""
         if isinstance(raw_claim_email, str):
             claim_email = raw_claim_email.strip().lower()
-    user_email = header_email or claim_email
+        raw_claim_sub = claims.get("sub") or ""
+        if isinstance(raw_claim_sub, str):
+            claim_sub = raw_claim_sub.strip().lower()
+    if token.startswith("tesserak.") and (claim_email or claim_sub):
+        user_email = claim_email or claim_sub
+    elif claim_email:
+        # Verified Auth0 / JWT email claim cannot be overridden by X-User-Email
+        user_email = claim_email
+    else:
+        user_email = header_email or claim_sub
     if not user_email:
         raise _unauthorized()
     user_email = normalize_email(user_email)
     exp = claims.get("exp") if isinstance(claims, Mapping) and isinstance(claims.get("exp"), int) else int(time.time()) + 3600
     issuer = str(claims.get("iss") or "urn:tesserak:connector") if isinstance(claims, Mapping) else "urn:tesserak:connector"
     return user_email, exp, issuer
+
+
+async def _resolve_connector_org_id(request: Request, user_email: str) -> Optional[str]:
+    clean_email = normalize_email(user_email)
+    requested_org_id = (request.headers.get("x-org-id") or "").strip()
+    db_mgr = get_db()
+
+    def _resolve_sync() -> str:
+        with db_mgr.session_scope() as session:
+            if requested_org_id:
+                row = (
+                    session.query(OrgMembershipRecord)
+                    .filter(
+                        OrgMembershipRecord.org_id == requested_org_id,
+                        OrgMembershipRecord.user_email == clean_email,
+                    )
+                    .first()
+                )
+                if not row:
+                    raise HTTPException(403, "Not a member of the requested organization.")
+                return requested_org_id
+            org = ensure_user_workspace(clean_email, db=db_mgr, session=session)
+            return org.id
+
+    return await asyncio.to_thread(_resolve_sync)
 
 
 def _describe_eks_cluster_cached(connection: Any, account_id: str, region: str, cluster_name: str) -> dict:
@@ -667,14 +769,21 @@ def _describe_eks_cluster_cached(connection: Any, account_id: str, region: str, 
     return info
 
 
-async def _list_connector_clusters(user_email: str, *, refresh: bool = False) -> list[dict]:
+async def _list_connector_clusters(
+    user_email: str,
+    *,
+    refresh: bool = False,
+    org_id: Optional[str] = None,
+) -> list[dict]:
     clean_email = normalize_email(user_email)
+    clean_org = org_id.strip() if org_id else None
+    cache_scope = clean_org or clean_email
     now_mono = time.monotonic()
     if not refresh:
-        mem = _FLEET_CACHE.get(clean_email)
+        mem = _FLEET_CACHE.get(cache_scope)
         if mem and mem[0] > now_mono:
             return mem[1]
-        db_key = f"k8s_fleet::{clean_email}"
+        db_key = f"k8s_fleet::{cache_scope}"
         try:
             with get_db().session_scope() as session:
                 row = session.get(MetadataCacheRecord, db_key)
@@ -683,21 +792,24 @@ async def _list_connector_clusters(user_email: str, *, refresh: bool = False) ->
                     age = time.time() - cached_at
                     items = row.payload_json.get("clusters")
                     if isinstance(items, list) and age < _FLEET_DB_TTL:
-                        _FLEET_CACHE[clean_email] = (now_mono + _FLEET_MEMORY_TTL, items)
-                        if age >= _FLEET_MEMORY_TTL and clean_email not in _FLEET_REVALIDATE_TASKS:
-                            async def _bg_refresh_fleet(em: str = clean_email) -> None:
+                        _FLEET_CACHE[cache_scope] = (now_mono + _FLEET_MEMORY_TTL, items)
+                        if age >= _FLEET_MEMORY_TTL and cache_scope not in _FLEET_REVALIDATE_TASKS:
+                            async def _bg_refresh_fleet(em: str = clean_email, oid: Optional[str] = clean_org, sc: str = cache_scope) -> None:
                                 try:
-                                    await _list_connector_clusters(em, refresh=True)
+                                    await _list_connector_clusters(em, refresh=True, org_id=oid)
                                 except Exception:
                                     pass
                                 finally:
-                                    _FLEET_REVALIDATE_TASKS.pop(em, None)
-                            _FLEET_REVALIDATE_TASKS[clean_email] = asyncio.create_task(_bg_refresh_fleet())
+                                    _FLEET_REVALIDATE_TASKS.pop(sc, None)
+                            _FLEET_REVALIDATE_TASKS[cache_scope] = asyncio.create_task(_bg_refresh_fleet())
                         return items
         except Exception:
             pass
 
-    connections = await _CONNECTOR_MANAGER.list_connections(clean_email)
+    if clean_org is not None and _supports_org_id(_CONNECTOR_MANAGER.list_connections):
+        connections = await _CONNECTOR_MANAGER.list_connections(clean_email, org_id=clean_org)
+    else:
+        connections = await _CONNECTOR_MANAGER.list_connections(clean_email)
     valid: dict[str, tuple[Any, set[str]]] = {}
     for conn in connections:
         ok, _, acct = await _CONNECTOR_MANAGER.test_connection(conn, use_cache=not refresh)
@@ -707,9 +819,15 @@ async def _list_connector_clusters(user_email: str, *, refresh: bool = False) ->
                 entry[1].add(conn.region)
 
     # Also include regions recorded in local cluster states for multi-region discovery.
-    cluster_names = await asyncio.to_thread(_CONNECTOR_STATE.list_user_clusters, clean_email)
+    if clean_org is not None and _supports_org_id(_CONNECTOR_STATE.list_user_clusters):
+        cluster_names = await asyncio.to_thread(_CONNECTOR_STATE.list_user_clusters, clean_email, org_id=clean_org)
+    else:
+        cluster_names = await asyncio.to_thread(_CONNECTOR_STATE.list_user_clusters, clean_email)
     for cname in cluster_names:
-        rec = await asyncio.to_thread(_CONNECTOR_STATE.get_cluster_state, clean_email, cname)
+        if clean_org is not None and _supports_org_id(_CONNECTOR_STATE.get_cluster_state):
+            rec = await asyncio.to_thread(_CONNECTOR_STATE.get_cluster_state, clean_email, cname, org_id=clean_org)
+        else:
+            rec = await asyncio.to_thread(_CONNECTOR_STATE.get_cluster_state, clean_email, cname)
         st = (rec or {}).get("state") if isinstance(rec, dict) else {}
         if isinstance(st, dict):
             acct = str(st.get("accountId") or "").strip()
@@ -775,9 +893,9 @@ async def _list_connector_clusters(user_email: str, *, refresh: bool = False) ->
                     seen.add(key)
                     discovered.append(item)
     discovered.sort(key=lambda r: (r["name"], r["accountId"], r["region"]))
-    _FLEET_CACHE[clean_email] = (time.monotonic() + _FLEET_MEMORY_TTL, discovered)
+    _FLEET_CACHE[cache_scope] = (time.monotonic() + _FLEET_MEMORY_TTL, discovered)
     try:
-        db_key = f"k8s_fleet::{clean_email}"
+        db_key = f"k8s_fleet::{cache_scope}"
         payload = {"ts": time.time(), "clusters": discovered}
         now_iso = datetime.now(timezone.utc).isoformat()
         with get_db().session_scope() as session:
@@ -968,8 +1086,12 @@ class ConnectorClusterAccess:
         cluster_info: dict,
         connection: Any,
         expires_at: int,
+        org_id: Optional[str] = None,
+        effective_permissions: Optional[Any] = None,
     ):
         self.user_email = user_email
+        self.org_id = org_id
+        self.effective_permissions = effective_permissions
         self.subject = hashlib.sha256(f"{issuer}:{user_email}".encode("utf-8")).hexdigest()
         self.issuer = issuer
         self.principal_id = user_email
@@ -1093,7 +1215,16 @@ async def get_connector_cluster_access(
 ) -> ConnectorClusterAccess:
     _target_arn(account_id, region, cluster_name)
     user_email, exp, issuer = await _connector_identity(request)
-    return await build_connector_cluster_access(user_email, issuer, account_id, region, cluster_name, exp)
+    org_id = await _resolve_connector_org_id(request, user_email)
+    return await build_connector_cluster_access(
+        user_email,
+        issuer,
+        account_id,
+        region,
+        cluster_name,
+        exp,
+        org_id=org_id,
+    )
 
 
 async def build_connector_cluster_access(
@@ -1103,13 +1234,25 @@ async def build_connector_cluster_access(
     region: str,
     cluster_name: str,
     expires_at: Optional[int] = None,
+    org_id: Optional[str] = None,
 ) -> ConnectorClusterAccess:
-    conn = await _CONNECTOR_MANAGER.get_connection_for_account(user_email, account_id)
+    if org_id is not None and _supports_org_id(_CONNECTOR_MANAGER.get_connection_for_account):
+        conn = await _CONNECTOR_MANAGER.get_connection_for_account(user_email, account_id, org_id=org_id)
+    else:
+        conn = await _CONNECTOR_MANAGER.get_connection_for_account(user_email, account_id)
     if not conn:
         raise HTTPException(403, f"No verified AWS IAM connector found for account {account_id}.")
     info = await asyncio.to_thread(_describe_eks_cluster_cached, conn, account_id, region, cluster_name)
     if not info.get("endpoint") or not (info.get("certificateAuthority") or {}).get("data"):
         raise HTTPException(409, f"Cluster '{cluster_name}' endpoint is not active yet (status: {info.get('status')}).")
+    effective_permissions = None
+    if org_id is not None and user_email:
+        try:
+            effective_permissions = await asyncio.to_thread(
+                resolve_effective_permissions, org_id, user_email, db=get_db()
+            )
+        except Exception as exc:
+            raise HTTPException(503, "RBAC policy resolution unavailable.") from exc
     return ConnectorClusterAccess(
         user_email=user_email,
         issuer=issuer,
@@ -1119,4 +1262,6 @@ async def build_connector_cluster_access(
         cluster_info=info,
         connection=conn,
         expires_at=expires_at or int(time.time()) + 3600,
+        org_id=org_id,
+        effective_permissions=effective_permissions,
     )

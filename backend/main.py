@@ -25,6 +25,15 @@ from state_manager import StateManager
 from state_management import StateData
 from connections import ConnectionManager, Connection, ConnectionBase, _bump_pool_epoch, get_boto_client
 from db import AwsCatalogCacheRecord, MetadataCacheRecord, get_db
+from org_context import TenantContext, resolve_tenant_context, router as org_context_router
+from org_portability import router as org_portability_router
+from rbac_policy import (
+    EffectivePermissions,
+    require_k8s_permission,
+    require_platform_permission,
+    resolve_effective_permissions,
+    router as rbac_policy_router,
+)
 from pipelines_service import (
     _cli_env as _pip_cli_env,
     build_eks_cli_env,
@@ -219,31 +228,39 @@ _SSM_AMI_TO_EKS_ENUM = {
 }
 
 
-def invalidate_cluster_list_cache(user_email: Optional[str] = None) -> None:
+def invalidate_cluster_list_cache(
+    user_email: Optional[str] = None,
+    org_id: Optional[str] = None,
+) -> None:
     try:
         from cluster_access import invalidate_connector_fleet_cache
-        invalidate_connector_fleet_cache(user_email)
+        invalidate_connector_fleet_cache(user_email, org_id=org_id)
     except Exception:
         pass
-    if not user_email:
+    if not user_email and not org_id:
         _CLUSTER_LIST_CACHE.clear()
         return
-    clean = user_email.strip().lower()
-    prefix = f"{clean}::"
-    for key in [k for k in _CLUSTER_LIST_CACHE if k == clean or k.startswith(prefix)]:
-        _CLUSTER_LIST_CACHE.pop(key, None)
-    _CLUSTER_LIST_CACHE.pop(clean, None)
-    try:
-        with get_db().session_scope() as session:
-            rows = (
-                session.query(MetadataCacheRecord)
-                .filter(MetadataCacheRecord.cache_key.like(f"eks_clusters::{clean}::%"))
-                .all()
-            )
-            for row in rows:
-                session.delete(row)
-    except Exception:
-        pass
+    scopes = []
+    if org_id:
+        scopes.append(org_id.strip())
+    if user_email:
+        scopes.append(user_email.strip().lower())
+    for clean in scopes:
+        prefix = f"{clean}::"
+        for key in [k for k in _CLUSTER_LIST_CACHE if k == clean or k.startswith(prefix)]:
+            _CLUSTER_LIST_CACHE.pop(key, None)
+        _CLUSTER_LIST_CACHE.pop(clean, None)
+        try:
+            with get_db().session_scope() as session:
+                rows = (
+                    session.query(MetadataCacheRecord)
+                    .filter(MetadataCacheRecord.cache_key.like(f"eks_clusters::{clean}::%"))
+                    .all()
+                )
+                for row in rows:
+                    session.delete(row)
+        except Exception:
+            pass
 
 def get_cors_settings() -> Dict[str, Any]:
     """Build CORS origins and optional regex from CORS_ALLOWED_ORIGINS, FRONTEND_URL, and CORS_ALLOW_ORIGIN_REGEX."""
@@ -530,9 +547,17 @@ def _get_eks_supported_versions_sync(conn: Any, region: Optional[str] = None) ->
     return payload
 
 
-async def _resolve_account_connection(user_email: str, account_id: Optional[str] = None) -> Any:
+async def _resolve_account_connection(
+    user_email: str,
+    account_id: Optional[str] = None,
+    org_id: Optional[str] = None,
+) -> Any:
     """Resolve connector strictly scoped to `account_id` when supplied, raising HTTP 400 on miss."""
-    conn = await connection_manager.get_connection_for_account(user_email, account_id)
+    conn = (
+        await connection_manager.get_connection_for_account(user_email, account_id, org_id=org_id)
+        if org_id is not None
+        else await connection_manager.get_connection_for_account(user_email, account_id)
+    )
     if not conn:
         detail = (
             f"No valid AWS IAM connector found matching AWS account {account_id}."
@@ -543,13 +568,21 @@ async def _resolve_account_connection(user_email: str, account_id: Optional[str]
     return conn
 
 
+async def _require_platform_scope(tenant: TenantContext, scope: str) -> EffectivePermissions:
+    eff = await asyncio.to_thread(resolve_effective_permissions, tenant.org_id, tenant.user_email, db=get_db())
+    require_platform_permission(eff, scope)
+    return eff
+
+
 @app.get("/api/aws/eks-versions", dependencies=[Depends(require_auth_if_configured)])
 async def get_eks_versions(
+    request: Request,
     region: Optional[str] = None,
     account_id: Optional[str] = None,
-    x_user_email: str = Header(...),
 ):
-    conn = await connection_manager.get_catalog_connection(x_user_email, account_id)
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:read")
+    conn = await connection_manager.get_catalog_connection(tenant.user_email, account_id, org_id=tenant.org_id)
     if not conn:
         raise HTTPException(status_code=400, detail="No valid AWS connection or platform catalog credentials found")
     try:
@@ -643,13 +676,15 @@ def _fetch_all_addon_versions_sync(conn: Any, eks_version: str, region: Optional
 @app.get("/api/aws/addon-versions/{eks_version}", dependencies=[Depends(require_auth_if_configured)])
 async def get_addon_versions(
     eks_version: str,
+    request: Request,
     region: Optional[str] = None,
     account_id: Optional[str] = None,
-    x_user_email: str = Header(...),
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Get available versions for AWS & Community EKS addons in parallel."""
     try:
-        conn = await connection_manager.get_catalog_connection(x_user_email, account_id)
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
+        conn = await connection_manager.get_catalog_connection(tenant.user_email, account_id, org_id=tenant.org_id)
         if not conn:
             raise HTTPException(status_code=400, detail="No active AWS connection or catalog credentials found")
         return await asyncio.to_thread(_fetch_all_addon_versions_sync, conn, eks_version, region)
@@ -1154,8 +1189,10 @@ def _create_vpc_sync(conn: Any, payload: VpcCreateRequest) -> Dict[str, Any]:
 
 
 @app.post("/api/vpc", dependencies=[Depends(require_auth_if_configured)])
-async def create_vpc(payload: VpcCreateRequest, x_user_email: str = Header(...)):
-    conn = await _resolve_account_connection(x_user_email, payload.accountId)
+async def create_vpc(payload: VpcCreateRequest, request: Request):
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:write")
+    conn = await _resolve_account_connection(tenant.user_email, payload.accountId, org_id=tenant.org_id)
     try:
         return await asyncio.to_thread(_create_vpc_sync, conn, payload)
     except Exception as e:
@@ -1248,7 +1285,12 @@ def _resolve_cluster_subnets(ec2_client, vpc_id: Optional[str], availability_zon
     return selected
 
 
-def _create_eks_cluster_sync(conn: Any, cluster: ClusterRequest, user_email: str):
+def _create_eks_cluster_sync(
+    conn: Any,
+    cluster: ClusterRequest,
+    user_email: str,
+    org_id: Optional[str] = None,
+):
     region = cluster.region or conn.region or "us-east-1"
     sts_client = _pooled_boto_client("sts", conn, region=region, config=AWS_FAST_CFG)
     eks_client = _pooled_boto_client("eks", conn, region=region, config=AWS_FAST_CFG)
@@ -1289,7 +1331,10 @@ def _create_eks_cluster_sync(conn: Any, cluster: ClusterRequest, user_email: str
     create_payload = cluster.dict()
     create_payload["nodeGroupName"] = cluster.nodeGroupName or f"{cluster.name}-ng"
     initial_state = state_data.create_initial_state(create_payload, user_email)
-    state_manager.save_cluster_state(user_email, cluster.name, initial_state)
+    if org_id is not None:
+        state_manager.save_cluster_state(user_email, cluster.name, initial_state, org_id=org_id)
+    else:
+        state_manager.save_cluster_state(user_email, cluster.name, initial_state)
 
     auth_mode = (cluster.authenticationMode or "API_AND_CONFIG_MAP").strip().upper()
     if auth_mode not in {"API", "API_AND_CONFIG_MAP", "CONFIG_MAP"}:
@@ -1340,7 +1385,10 @@ def _create_eks_cluster_sync(conn: Any, cluster: ClusterRequest, user_email: str
         "aws_response": aws_cluster,
     }
     updated_state = state_data.record_state_change(initial_state, "create", aws_details)
-    state_manager.save_cluster_state(user_email, cluster.name, updated_state)
+    if org_id is not None:
+        state_manager.save_cluster_state(user_email, cluster.name, updated_state, org_id=org_id)
+    else:
+        state_manager.save_cluster_state(user_email, cluster.name, updated_state)
     return account_id, region, aws_cluster
 
 
@@ -1352,6 +1400,7 @@ async def _finalize_cluster_addons(
     eks_version: str,
     nodegroup_req: Optional[NodeGroupCreateRequest] = None,
     user_email: str = "",
+    org_id: Optional[str] = None,
 ) -> None:
     if not addons and not nodegroup_req:
         return
@@ -1375,6 +1424,7 @@ async def _finalize_cluster_addons(
                     nodegroup_req,
                     user_email,
                     region,
+                    org_id,
                 )
                 has_community = any(a.type != "aws" for a in addons)
                 if has_community:
@@ -1407,7 +1457,11 @@ async def _finalize_cluster_addons(
                 live_ngs = await asyncio.to_thread(
                     lambda: [eks_client.describe_nodegroup(clusterName=cluster_name, nodegroupName=n)["nodegroup"] for n in ng_names[:20]]
                 )
-                curr = state_manager.get_cluster_state(user_email, cluster_name)
+                curr = (
+                    state_manager.get_cluster_state(user_email, cluster_name, org_id=org_id)
+                    if org_id is not None
+                    else state_manager.get_cluster_state(user_email, cluster_name)
+                )
                 base_state = dict(curr.get("state", curr)) if curr else {"name": cluster_name, "region": region}
                 updated = state_data.record_state_change(
                     base_state,
@@ -1420,8 +1474,11 @@ async def _finalize_cluster_addons(
                         "communityAddons": community_results,
                     },
                 )
-                state_manager.save_cluster_state(user_email, cluster_name, updated)
-                invalidate_cluster_list_cache(user_email)
+                if org_id is not None:
+                    state_manager.save_cluster_state(user_email, cluster_name, updated, org_id=org_id)
+                else:
+                    state_manager.save_cluster_state(user_email, cluster_name, updated)
+                invalidate_cluster_list_cache(user_email, org_id=org_id)
             except Exception as sync_exc:
                 logger.warning(f"Post-finalize local state sync skipped for {cluster_name}: {sync_exc}")
     except Exception as exc:
@@ -1429,17 +1486,20 @@ async def _finalize_cluster_addons(
 
 
 @app.post("/clusters", response_model=ClusterResponse, dependencies=[Depends(require_auth_if_configured)])
-async def create_cluster(cluster: ClusterRequest, x_user_email: str = Header(...)):
+async def create_cluster(cluster: ClusterRequest, request: Request):
     try:
-        conn = await _resolve_account_connection(x_user_email, cluster.accountId)
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:write")
+        conn = await _resolve_account_connection(tenant.user_email, cluster.accountId, org_id=tenant.org_id)
 
         account_id, region, aws_cluster = await asyncio.to_thread(
             _create_eks_cluster_sync,
             conn,
             cluster,
-            x_user_email,
+            tenant.user_email,
+            tenant.org_id,
         )
-        invalidate_cluster_list_cache(x_user_email)
+        invalidate_cluster_list_cache(tenant.user_email, org_id=tenant.org_id)
 
         initial_ng_req = None
         if cluster.createNodeGroup:
@@ -1465,7 +1525,8 @@ async def create_cluster(cluster: ClusterRequest, x_user_email: str = Header(...
                     cluster.addons or [],
                     aws_cluster.get("version", "1.37"),
                     nodegroup_req=initial_ng_req,
-                    user_email=x_user_email,
+                    user_email=tenant.user_email,
+                    org_id=tenant.org_id,
                 )
             )
 
@@ -1505,7 +1566,12 @@ def _parse_utc_naive(val: Any) -> Optional[datetime]:
         return None
 
 
-def _list_clusters_sync(connection: Any, x_user_email: str, account_id: Optional[str] = None) -> List[ClusterResponse]:
+def _list_clusters_sync(
+    connection: Any,
+    x_user_email: str,
+    account_id: Optional[str] = None,
+    org_id: Optional[str] = None,
+) -> List[ClusterResponse]:
     region = connection.region or "us-east-1"
     eks_client = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
     if not account_id:
@@ -1513,7 +1579,11 @@ def _list_clusters_sync(connection: Any, x_user_email: str, account_id: Optional
         account_id = sts_client.get_caller_identity()["Account"]
 
     response = eks_client.list_clusters()
-    local_cluster_names = state_manager.list_user_clusters(x_user_email)
+    local_cluster_names = (
+        state_manager.list_user_clusters(x_user_email, org_id=org_id)
+        if org_id is not None
+        else state_manager.list_user_clusters(x_user_email)
+    )
     aws_cluster_names = response.get("clusters", [])
     all_cluster_names = sorted(set(local_cluster_names) | set(aws_cluster_names))
     if not all_cluster_names:
@@ -1522,7 +1592,11 @@ def _list_clusters_sync(connection: Any, x_user_email: str, account_id: Optional
     current_time = datetime.utcnow()
 
     def _describe_one(cname: str) -> Optional[ClusterResponse]:
-        cstate = state_manager.get_cluster_state(x_user_email, cname)
+        cstate = (
+            state_manager.get_cluster_state(x_user_email, cname, org_id=org_id)
+            if org_id is not None
+            else state_manager.get_cluster_state(x_user_email, cname)
+        )
         if cstate:
             state = dict(cstate.get("state", cstate))
             if "name" not in state:
@@ -1534,7 +1608,10 @@ def _list_clusters_sync(connection: Any, x_user_email: str, account_id: Optional
             deleted_at = _parse_utc_naive(state["deletedAt"])
             if deleted_at and (current_time - deleted_at) >= timedelta(days=DELETED_CLUSTER_RETENTION_DAYS):
                 try:
-                    state_manager.delete_cluster_state(x_user_email, cname)
+                    if org_id is not None:
+                        state_manager.delete_cluster_state(x_user_email, cname, org_id=org_id)
+                    else:
+                        state_manager.delete_cluster_state(x_user_email, cname)
                 except Exception:
                     pass
                 return None
@@ -1559,7 +1636,11 @@ def _list_clusters_sync(connection: Any, x_user_email: str, account_id: Optional
                 differences = ["Cluster exists on AWS EKS; click Sync to import into local state"]
             else:
                 try:
-                    comparison = state_manager.compare_with_aws_state(x_user_email, cname, aws_state)
+                    comparison = (
+                        state_manager.compare_with_aws_state(x_user_email, cname, aws_state, org_id=org_id)
+                        if org_id is not None
+                        else state_manager.compare_with_aws_state(x_user_email, cname, aws_state)
+                    )
                     state_status = comparison["status"]
                     differences = comparison.get("differences", [])
                     if state_status == "in_sync":
@@ -1596,10 +1677,16 @@ def _list_clusters_sync(connection: Any, x_user_email: str, account_id: Optional
                     or state.get("deleteInitiatedBy")
                     or "aws-console"
                 )
-                state_manager.save_cluster_state(x_user_email, cname, state)
+                if org_id is not None:
+                    state_manager.save_cluster_state(x_user_email, cname, state, org_id=org_id)
+                else:
+                    state_manager.save_cluster_state(x_user_email, cname, state)
             elif (current_time - deleted_at) >= timedelta(days=DELETED_CLUSTER_RETENTION_DAYS):
                 try:
-                    state_manager.delete_cluster_state(x_user_email, cname)
+                    if org_id is not None:
+                        state_manager.delete_cluster_state(x_user_email, cname, org_id=org_id)
+                    else:
+                        state_manager.delete_cluster_state(x_user_email, cname)
                 except Exception:
                     pass
                 return None
@@ -1626,12 +1713,14 @@ def _list_clusters_sync(connection: Any, x_user_email: str, account_id: Optional
 
 @app.get("/clusters", response_model=List[ClusterResponse], dependencies=[Depends(require_auth_if_configured)])
 async def list_clusters(
+    request: Request,
     refresh: bool = False,
     account_id: Optional[str] = None,
-    x_user_email: str = Header(...),
 ):
     try:
-        cache_key = f"{x_user_email.strip().lower()}::{(account_id or 'default').strip()}"
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
+        cache_key = f"{tenant.org_id}::{(account_id or 'default').strip()}"
         db_cache_key = f"eks_clusters::{cache_key}"
         if not refresh:
             cached = _CLUSTER_LIST_CACHE.get(cache_key)
@@ -1649,10 +1738,16 @@ async def list_clusters(
             except Exception:
                 pass
 
-        connection = await _resolve_account_connection(x_user_email, account_id)
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
 
         _, _, resolved_account_id = await connection_manager.test_connection(connection, use_cache=not refresh)
-        clusters = await asyncio.to_thread(_list_clusters_sync, connection, x_user_email, resolved_account_id)
+        clusters = await asyncio.to_thread(
+            _list_clusters_sync,
+            connection,
+            tenant.user_email,
+            resolved_account_id,
+            tenant.org_id,
+        )
         _CLUSTER_LIST_CACHE[cache_key] = (time.monotonic() + 60.0, clusters)
         try:
             serialized = [c.model_dump() if hasattr(c, "model_dump") else dict(c) for c in clusters]
@@ -2074,7 +2169,13 @@ def _merge_nodes_and_compute_allocations(
     return merged
 
 
-def _get_cluster_details_sync(connection: Any, x_user_email: str, cluster_name: str, account_id: Optional[str] = None) -> Dict[str, Any]:
+def _get_cluster_details_sync(
+    connection: Any,
+    x_user_email: str,
+    cluster_name: str,
+    account_id: Optional[str] = None,
+    org_id: Optional[str] = None,
+) -> Dict[str, Any]:
     region = connection.region or "us-east-1"
     eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
     ec2 = _pooled_boto_client("ec2", connection, region=region, config=AWS_FAST_CFG)
@@ -2082,7 +2183,11 @@ def _get_cluster_details_sync(connection: Any, x_user_email: str, cluster_name: 
     if not account_id:
         account_id = _pooled_boto_client("sts", connection, region=region, config=AWS_FAST_CFG).get_caller_identity()["Account"]
 
-    local_wrapper = state_manager.get_cluster_state(x_user_email, cluster_name)
+    local_wrapper = (
+        state_manager.get_cluster_state(x_user_email, cluster_name, org_id=org_id)
+        if org_id is not None
+        else state_manager.get_cluster_state(x_user_email, cluster_name)
+    )
     local_state = dict(local_wrapper.get("state", local_wrapper)) if local_wrapper else None
 
     try:
@@ -2119,7 +2224,7 @@ def _get_cluster_details_sync(connection: Any, x_user_email: str, cluster_name: 
             )
         )
 
-    _cache_cluster_endpoint_info(connection, region, cluster_name, cluster_info)
+    _cache_cluster_endpoint_info(connection, region, cluster_name, cluster_info, org_id=org_id)
     aws_region = cluster_info["arn"].split(":")[3]
     vpc_cfg = cluster_info.get("resourcesVpcConfig", {})
     vpc_id = vpc_cfg.get("vpcId")
@@ -2406,7 +2511,11 @@ def _get_cluster_details_sync(connection: Any, x_user_email: str, cluster_name: 
         state_status = "missing_local"
         differences = ["missing_local_state"]
     else:
-        comparison = state_manager.compare_with_aws_state(x_user_email, cluster_name, aws_state)
+        comparison = (
+            state_manager.compare_with_aws_state(x_user_email, cluster_name, aws_state, org_id=org_id)
+            if org_id is not None
+            else state_manager.compare_with_aws_state(x_user_email, cluster_name, aws_state)
+        )
         state_status = "synced" if comparison.get("status") == "in_sync" else comparison.get("status", "unknown")
         differences = comparison.get("differences", [])
 
@@ -2457,18 +2566,21 @@ def _get_cluster_details_sync(connection: Any, x_user_email: str, cluster_name: 
 @app.get("/clusters/{cluster_name}", dependencies=[Depends(require_auth_if_configured)])
 async def get_cluster_details(
     cluster_name: str,
+    request: Request,
     account_id: Optional[str] = None,
-    x_user_email: str = Header(...),
 ):
     try:
-        connection = await _resolve_account_connection(x_user_email, account_id)
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
         _, _, resolved_account_id = await connection_manager.test_connection(connection, use_cache=True)
         return await asyncio.to_thread(
             _get_cluster_details_sync,
             connection,
-            x_user_email,
+            tenant.user_email,
             cluster_name,
             resolved_account_id,
+            tenant.org_id,
         )
     except HTTPException:
         raise
@@ -2541,6 +2653,7 @@ def _create_nodegroup_sync(
     req: NodeGroupCreateRequest,
     user_email: str,
     region_override: Optional[str] = None,
+    org_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     if req.minSize > req.desiredSize or req.desiredSize > req.maxSize:
         raise HTTPException(
@@ -2607,7 +2720,11 @@ def _create_nodegroup_sync(
     ng = resp.get("nodegroup", {})
     if user_email:
         try:
-            current_state = state_manager.get_cluster_state(user_email, cluster_name) or {
+            current_state = (
+                state_manager.get_cluster_state(user_email, cluster_name, org_id=org_id)
+                if org_id is not None
+                else state_manager.get_cluster_state(user_email, cluster_name)
+            ) or {
                 "name": cluster_name,
                 "region": region,
             }
@@ -2616,10 +2733,13 @@ def _create_nodegroup_sync(
                 "nodegroup_created",
                 {"nodegroupName": req.nodegroupName.strip(), "instanceTypes": instance_types, "amiType": ng_kwargs.get("amiType"), "amiId": req.amiId},
             )
-            state_manager.save_cluster_state(user_email, cluster_name, updated)
+            if org_id is not None:
+                state_manager.save_cluster_state(user_email, cluster_name, updated, org_id=org_id)
+            else:
+                state_manager.save_cluster_state(user_email, cluster_name, updated)
         except Exception:
             pass
-    invalidate_cluster_list_cache(user_email)
+    invalidate_cluster_list_cache(user_email, org_id=org_id)
     return json.loads(json.dumps(ng, default=str))
 
 
@@ -2627,12 +2747,22 @@ def _create_nodegroup_sync(
 async def create_cluster_nodegroup(
     cluster_name: str,
     payload: NodeGroupCreateRequest,
+    request: Request,
     account_id: Optional[str] = None,
-    x_user_email: str = Header(...),
 ):
     try:
-        connection = await _resolve_account_connection(x_user_email, account_id)
-        return await asyncio.to_thread(_create_nodegroup_sync, connection, cluster_name, payload, x_user_email)
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:nodegroups")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+        return await asyncio.to_thread(
+            _create_nodegroup_sync,
+            connection,
+            cluster_name,
+            payload,
+            tenant.user_email,
+            None,
+            tenant.org_id,
+        )
     except HTTPException:
         raise
     except Exception as e:
@@ -2644,13 +2774,15 @@ async def scale_cluster_nodegroup(
     cluster_name: str,
     nodegroup_name: str,
     payload: NodeGroupScaleRequest,
+    request: Request,
     account_id: Optional[str] = None,
-    x_user_email: str = Header(...),
 ):
     if payload.minSize > payload.desiredSize or payload.desiredSize > payload.maxSize:
         raise HTTPException(status_code=400, detail="Scaling config must satisfy minSize <= desiredSize <= maxSize.")
     try:
-        connection = await _resolve_account_connection(x_user_email, account_id)
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:nodegroups")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
 
         def _scale_sync():
             eks = _pooled_boto_client("eks", connection, region=connection.region or "us-east-1", config=AWS_FAST_CFG)
@@ -2665,7 +2797,7 @@ async def scale_cluster_nodegroup(
             )
             return json.loads(json.dumps(resp.get("update", {}), default=str))
 
-        invalidate_cluster_list_cache(x_user_email)
+        invalidate_cluster_list_cache(tenant.user_email, org_id=tenant.org_id)
         return await asyncio.to_thread(_scale_sync)
     except HTTPException:
         raise
@@ -2677,18 +2809,20 @@ async def scale_cluster_nodegroup(
 async def delete_cluster_nodegroup(
     cluster_name: str,
     nodegroup_name: str,
+    request: Request,
     account_id: Optional[str] = None,
-    x_user_email: str = Header(...),
 ):
     try:
-        connection = await _resolve_account_connection(x_user_email, account_id)
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:nodegroups")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
 
         def _delete_ng_sync():
             eks = _pooled_boto_client("eks", connection, region=connection.region or "us-east-1", config=AWS_FAST_CFG)
             resp = eks.delete_nodegroup(clusterName=cluster_name, nodegroupName=nodegroup_name)
             return json.loads(json.dumps(resp.get("nodegroup", {}), default=str))
 
-        invalidate_cluster_list_cache(x_user_email)
+        invalidate_cluster_list_cache(tenant.user_email, org_id=tenant.org_id)
         return await asyncio.to_thread(_delete_ng_sync)
     except HTTPException:
         raise
@@ -2713,9 +2847,10 @@ def _kubectl_pod_action_sync(
     pod_name: str,
     action: str,
     force: bool = False,
+    org_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     region = connection.region or "us-east-1"
-    ep_info = _get_cluster_endpoint_info(connection, region, cluster_name)
+    ep_info = _get_cluster_endpoint_info(connection, region, cluster_name, org_id=org_id)
     endpoint = ep_info.get("endpoint")
     ca_data = ep_info.get("ca_data")
     if not endpoint or not ca_data:
@@ -2773,13 +2908,16 @@ async def restart_cluster_pod(
     cluster_name: str,
     namespace: str,
     pod_name: str,
+    request: Request,
     account_id: Optional[str] = None,
-    x_user_email: str = Header(...),
 ):
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
     clean_ns = _validate_k8s_name(namespace, "namespace")
     clean_pod = _validate_k8s_name(pod_name, "pod name")
-    connection = await _resolve_account_connection(x_user_email, account_id)
-    return await asyncio.to_thread(_kubectl_pod_action_sync, connection, cluster_name, clean_ns, clean_pod, "restart", False)
+    eff = await _require_platform_scope(tenant, "clusters:write")
+    require_k8s_permission(eff, cluster_name, clean_ns, "pods", "delete")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+    return await asyncio.to_thread(_kubectl_pod_action_sync, connection, cluster_name, clean_ns, clean_pod, "restart", False, tenant.org_id)
 
 
 @app.delete("/clusters/{cluster_name}/pods/{namespace}/{pod_name}", dependencies=[Depends(require_auth_if_configured)])
@@ -2787,14 +2925,17 @@ async def delete_cluster_pod(
     cluster_name: str,
     namespace: str,
     pod_name: str,
+    request: Request,
     force: bool = False,
     account_id: Optional[str] = None,
-    x_user_email: str = Header(...),
 ):
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
     clean_ns = _validate_k8s_name(namespace, "namespace")
     clean_pod = _validate_k8s_name(pod_name, "pod name")
-    connection = await _resolve_account_connection(x_user_email, account_id)
-    return await asyncio.to_thread(_kubectl_pod_action_sync, connection, cluster_name, clean_ns, clean_pod, "delete", force)
+    eff = await _require_platform_scope(tenant, "clusters:write")
+    require_k8s_permission(eff, cluster_name, clean_ns, "pods", "delete")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+    return await asyncio.to_thread(_kubectl_pod_action_sync, connection, cluster_name, clean_ns, clean_pod, "delete", force, tenant.org_id)
 
 
 def _format_k8s_event_item(ev: Dict[str, Any]) -> Dict[str, Any]:
@@ -2894,23 +3035,31 @@ async def get_cluster_pod_events(
     cluster_name: str,
     namespace: str,
     pod_name: str,
+    request: Request,
     account_id: Optional[str] = None,
-    x_user_email: str = Header(...),
 ):
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
     clean_ns = _validate_k8s_name(namespace, "namespace")
     clean_pod = _validate_k8s_name(pod_name, "pod name")
-    connection = await _resolve_account_connection(x_user_email, account_id)
+    eff = await _require_platform_scope(tenant, "clusters:read")
+    require_k8s_permission(eff, cluster_name, clean_ns, "events", "view")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
     return await asyncio.to_thread(_fetch_pod_events_sync, connection, cluster_name, clean_ns, clean_pod)
 
 
 @app.delete("/clusters/{cluster_name}", dependencies=[Depends(require_auth_if_configured)])
 async def delete_cluster(
     cluster_name: str,
+    request: Request,
     account_id: Optional[str] = None,
-    x_user_email: str = Header(...),
 ):
+    tenant: Optional[TenantContext] = None
     try:
-        eks_client = await connection_manager.get_aws_client(x_user_email, account_id=account_id)
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:write")
+        eks_client = await connection_manager.get_aws_client(
+            tenant.user_email, account_id=account_id, org_id=tenant.org_id
+        )
         if not eks_client:
             raise HTTPException(
                 status_code=400,
@@ -2918,7 +3067,9 @@ async def delete_cluster(
             )
 
         # Get current state before deletion
-        current_state = state_manager.get_cluster_state(x_user_email, cluster_name)
+        current_state = state_manager.get_cluster_state(
+            tenant.user_email, cluster_name, org_id=tenant.org_id
+        )
         updated_state = None
         if current_state:
             updated_state = state_data.record_state_change(
@@ -2926,11 +3077,13 @@ async def delete_cluster(
                 "delete_initiated",
                 {"timestamp": datetime.utcnow().isoformat()}
             )
-            state_manager.save_cluster_state(x_user_email, cluster_name, updated_state)
+            state_manager.save_cluster_state(
+                tenant.user_email, cluster_name, updated_state, org_id=tenant.org_id
+            )
         
         # Delete from AWS
         await asyncio.to_thread(eks_client.delete_cluster, name=cluster_name)
-        invalidate_cluster_list_cache(x_user_email)
+        invalidate_cluster_list_cache(tenant.user_email, org_id=tenant.org_id)
         
         if current_state and updated_state:
             final_state = state_data.record_state_change(
@@ -2939,28 +3092,36 @@ async def delete_cluster(
                 {"timestamp": datetime.utcnow().isoformat(), "status": "DELETING"}
             )
             final_state["deleteInitiatedBy"] = "tesserak"
-            state_manager.save_cluster_state(x_user_email, cluster_name, final_state)
+            state_manager.save_cluster_state(
+                tenant.user_email, cluster_name, final_state, org_id=tenant.org_id
+            )
         
         return {"message": f"Cluster {cluster_name} deletion initiated"}
+    except HTTPException:
+        raise
     except Exception as e:
-        if 'current_state' in locals() and current_state and 'updated_state' in locals() and updated_state:
+        if tenant is not None and 'current_state' in locals() and current_state and 'updated_state' in locals() and updated_state:
             failed_state = state_data.record_state_change(
                 updated_state,
                 "delete_failed",
                 {"error": str(e)}
             )
-            state_manager.save_cluster_state(x_user_email, cluster_name, failed_state)
+            state_manager.save_cluster_state(
+                tenant.user_email, cluster_name, failed_state, org_id=tenant.org_id
+            )
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/clusters/{cluster_name}/sync", dependencies=[Depends(require_auth_if_configured)])
 async def sync_cluster_state(
     cluster_name: str,
+    request: Request,
     account_id: Optional[str] = None,
-    x_user_email: str = Header(...),
 ):
     try:
-        connection = await _resolve_account_connection(x_user_email, account_id)
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:sync")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
         region = connection.region or "us-east-1"
 
         def _sync_pull():
@@ -2986,7 +3147,9 @@ async def sync_cluster_state(
                     default=str,
                 )
             )
-            current_wrapper = state_manager.get_cluster_state(x_user_email, cluster_name)
+            current_wrapper = state_manager.get_cluster_state(
+                tenant.user_email, cluster_name, org_id=tenant.org_id
+            )
             base_state = (
                 dict(current_wrapper.get("state", current_wrapper))
                 if current_wrapper
@@ -2998,7 +3161,9 @@ async def sync_cluster_state(
                 change_type,
                 {"aws_state": aws_state},
             )
-            state_manager.save_cluster_state(x_user_email, cluster_name, updated_state)
+            state_manager.save_cluster_state(
+                tenant.user_email, cluster_name, updated_state, org_id=tenant.org_id
+            )
             return {
                 "message": "State synchronized successfully",
                 "status": aws_state["status"],
@@ -3007,7 +3172,7 @@ async def sync_cluster_state(
             }
 
         res = await asyncio.to_thread(_sync_pull)
-        invalidate_cluster_list_cache(x_user_email)
+        invalidate_cluster_list_cache(tenant.user_email, org_id=tenant.org_id)
         return res
     except HTTPException:
         raise
@@ -3019,10 +3184,12 @@ async def sync_cluster_state(
 async def install_cluster_community_addon(
     cluster_name: str,
     payload: CommunityAddonInstallRequest,
+    request: Request,
     account_id: Optional[str] = None,
-    x_user_email: str = Header(...),
 ):
-    connection = await _resolve_account_connection(x_user_email, account_id)
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:addons")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
     region = connection.region or "us-east-1"
     addon = AddonModel(
         id=payload.addonId.strip(),
@@ -3034,7 +3201,7 @@ async def install_cluster_community_addon(
     res = await install_community_addon(connection, region, cluster_name, addon)
 
     def _record_result():
-        wrapper = state_manager.get_cluster_state(x_user_email, cluster_name)
+        wrapper = state_manager.get_cluster_state(tenant.user_email, cluster_name, org_id=tenant.org_id)
         if not wrapper:
             return
         base = dict(wrapper.get("state", wrapper))
@@ -3045,10 +3212,15 @@ async def install_cluster_community_addon(
             "community_addon_install",
             {"communityAddons": existing, "addon": res},
         )
-        state_manager.save_cluster_state(x_user_email, cluster_name, updated)
+        state_manager.save_cluster_state(tenant.user_email, cluster_name, updated, org_id=tenant.org_id)
 
     await asyncio.to_thread(_record_result)
-    _invalidate_addon_details_cache(user_email=x_user_email, cluster_name=cluster_name, addon_id=addon.id)
+    _invalidate_addon_details_cache(
+        user_email=tenant.user_email,
+        cluster_name=cluster_name,
+        addon_id=addon.id,
+        org_id=tenant.org_id,
+    )
     if res.get("status") in ("failed", "unsupported"):
         raise HTTPException(status_code=400, detail=res.get("details") or f"Failed to install {addon.id}")
     return res
@@ -3092,28 +3264,44 @@ def _cache_cluster_endpoint_info(
     region: str,
     cluster_name: str,
     cluster_info: Dict[str, Any],
+    org_id: Optional[str] = None,
 ) -> None:
     endpoint = cluster_info.get("endpoint")
     ca_data = (cluster_info.get("certificateAuthority") or {}).get("data")
     status = cluster_info.get("status")
     if endpoint and ca_data and status == "ACTIVE":
-        acct = getattr(connection, "accountId", None) or "default"
-        cache_key = f"cluster_ep:{acct}:{region}:{cluster_name}"
+        scope = (
+            (org_id or "").strip()
+            or getattr(connection, "accessKey", None)
+            or getattr(connection, "accountId", None)
+            or "default"
+        )
+        cache_key = f"cluster_ep:{scope}:{region}:{cluster_name}"
         _EKS_META_CACHE[cache_key] = (
             time.monotonic() + 90.0,
             {"endpoint": endpoint, "ca_data": ca_data, "status": status},
         )
 
 
-def _get_cluster_endpoint_info(connection: Any, region: str, cluster_name: str) -> Dict[str, Any]:
-    acct = getattr(connection, "accountId", None) or "default"
-    cache_key = f"cluster_ep:{acct}:{region}:{cluster_name}"
+def _get_cluster_endpoint_info(
+    connection: Any,
+    region: str,
+    cluster_name: str,
+    org_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    scope = (
+        (org_id or "").strip()
+        or getattr(connection, "accessKey", None)
+        or getattr(connection, "accountId", None)
+        or "default"
+    )
+    cache_key = f"cluster_ep:{scope}:{region}:{cluster_name}"
     cached = _EKS_META_CACHE.get(cache_key)
     if cached and cached[0] > time.monotonic():
         return cached[1]
     eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
     cluster_info = eks.describe_cluster(name=cluster_name).get("cluster", {})
-    _cache_cluster_endpoint_info(connection, region, cluster_name, cluster_info)
+    _cache_cluster_endpoint_info(connection, region, cluster_name, cluster_info, org_id=org_id)
     return {
         "endpoint": cluster_info.get("endpoint"),
         "ca_data": (cluster_info.get("certificateAuthority") or {}).get("data"),
@@ -3125,11 +3313,14 @@ def _invalidate_addon_details_cache(
     user_email: str,
     cluster_name: str,
     addon_id: str,
+    org_id: Optional[str] = None,
 ) -> None:
-    prefix = f"addon_details:{(user_email or '').strip().lower()}:{cluster_name}:{addon_id.lower()}:"
-    for key in list(_EKS_META_CACHE.keys()):
-        if key.startswith(prefix):
-            _EKS_META_CACHE.pop(key, None)
+    scopes = [s for s in (org_id, (user_email or "").strip().lower()) if s]
+    for scope in scopes:
+        prefix = f"addon_details:{scope}:{cluster_name}:{addon_id.lower()}:"
+        for key in list(_EKS_META_CACHE.keys()):
+            if key.startswith(prefix):
+                _EKS_META_CACHE.pop(key, None)
 
 
 def _build_addon_release_tokens(
@@ -3219,13 +3410,18 @@ def _resolve_community_addon_target(
     addon_id: str,
     namespace_override: Optional[str] = None,
     release_override: Optional[str] = None,
+    org_id: Optional[str] = None,
 ) -> Tuple[str, str, Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
     cfg = _COMMUNITY_ADDON_REPOS.get(addon_id, {})
     preset = _COMMUNITY_ADDON_PRESETS.get(addon_id, {})
     release = str(cfg.get("release") or addon_id)
     namespace = str(cfg.get("namespace") or "kube-system")
 
-    wrapper = state_manager.get_cluster_state(user_email, cluster_name)
+    wrapper = (
+        state_manager.get_cluster_state(user_email, cluster_name, org_id=org_id)
+        if org_id is not None
+        else state_manager.get_cluster_state(user_email, cluster_name)
+    )
     base_state = dict(wrapper.get("state", wrapper)) if wrapper else {}
     tracked = next(
         (
@@ -3253,6 +3449,7 @@ def _fetch_community_addon_details_sync(
     namespace_override: Optional[str] = None,
     release_override: Optional[str] = None,
     refresh: bool = False,
+    org_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     region = connection.region or "us-east-1"
     release, namespace, cfg, preset, tracked, base_state = _resolve_community_addon_target(
@@ -3261,14 +3458,16 @@ def _fetch_community_addon_details_sync(
         addon_id,
         namespace_override=namespace_override,
         release_override=release_override,
+        org_id=org_id,
     )
-    details_cache_key = f"addon_details:{(user_email or '').strip().lower()}:{cluster_name}:{addon_id.lower()}:{namespace}:{release}"
+    cache_scope = org_id or (user_email or "").strip().lower()
+    details_cache_key = f"addon_details:{cache_scope}:{cluster_name}:{addon_id.lower()}:{namespace}:{release}"
     if not refresh:
         cached_details = _EKS_META_CACHE.get(details_cache_key)
         if cached_details and cached_details[0] > time.monotonic():
             return cached_details[1]
 
-    ep_info = _get_cluster_endpoint_info(connection, region, cluster_name)
+    ep_info = _get_cluster_endpoint_info(connection, region, cluster_name, org_id=org_id)
     endpoint = ep_info.get("endpoint")
     ca_data = ep_info.get("ca_data")
 
@@ -3458,22 +3657,25 @@ def _fetch_community_addon_details_sync(
 async def get_cluster_community_addon_details(
     cluster_name: str,
     addon_id: str,
+    request: Request,
     account_id: Optional[str] = None,
     namespace: Optional[str] = None,
     release_name: Optional[str] = None,
     refresh: bool = False,
-    x_user_email: str = Header(...),
 ):
-    connection = await _resolve_account_connection(x_user_email, account_id)
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:read")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
     return await asyncio.to_thread(
         _fetch_community_addon_details_sync,
         connection,
-        x_user_email,
+        tenant.user_email,
         cluster_name,
         addon_id,
         namespace,
         release_name,
         refresh,
+        tenant.org_id,
     )
 
 
@@ -3482,16 +3684,17 @@ def _uninstall_community_addon_sync(
     user_email: str,
     cluster_name: str,
     addon_id: str,
+    org_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     region = connection.region or "us-east-1"
     release, namespace, _cfg, _preset, _tracked, _base_state = _resolve_community_addon_target(
-        user_email, cluster_name, addon_id
+        user_email, cluster_name, addon_id, org_id=org_id
     )
     helm_bin = _resolve_helm_binary()
     if not helm_bin:
         raise HTTPException(status_code=500, detail="Helm CLI is not installed on the backend host.")
 
-    ep_info = _get_cluster_endpoint_info(connection, region, cluster_name)
+    ep_info = _get_cluster_endpoint_info(connection, region, cluster_name, org_id=org_id)
     endpoint = ep_info.get("endpoint")
     ca_data = ep_info.get("ca_data")
     if not endpoint or not ca_data:
@@ -3522,7 +3725,11 @@ def _uninstall_community_addon_sync(
             shutil.rmtree(tmpdir, ignore_errors=True)
 
     details_msg = combined_out or f'Uninstalled Helm release "{release}" from namespace "{namespace}".'
-    wrapper = state_manager.get_cluster_state(user_email, cluster_name)
+    wrapper = (
+        state_manager.get_cluster_state(user_email, cluster_name, org_id=org_id)
+        if org_id is not None
+        else state_manager.get_cluster_state(user_email, cluster_name)
+    )
     if wrapper:
         base = dict(wrapper.get("state", wrapper))
         remaining_comm = [
@@ -3544,8 +3751,11 @@ def _uninstall_community_addon_sync(
                 "details": details_msg,
             },
         )
-        state_manager.save_cluster_state(user_email, cluster_name, updated)
-    _invalidate_addon_details_cache(user_email, cluster_name, addon_id)
+        if org_id is not None:
+            state_manager.save_cluster_state(user_email, cluster_name, updated, org_id=org_id)
+        else:
+            state_manager.save_cluster_state(user_email, cluster_name, updated)
+    _invalidate_addon_details_cache(user_email, cluster_name, addon_id, org_id=org_id)
 
     return {
         "status": "uninstalled",
@@ -3561,47 +3771,72 @@ def _uninstall_community_addon_sync(
 async def uninstall_cluster_community_addon(
     cluster_name: str,
     addon_id: str,
+    request: Request,
     account_id: Optional[str] = None,
-    x_user_email: str = Header(...),
 ):
-    connection = await _resolve_account_connection(x_user_email, account_id)
-    return await asyncio.to_thread(_uninstall_community_addon_sync, connection, x_user_email, cluster_name, addon_id)
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:addons")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+    return await asyncio.to_thread(
+        _uninstall_community_addon_sync,
+        connection,
+        tenant.user_email,
+        cluster_name,
+        addon_id,
+        tenant.org_id,
+    )
 
 @app.post("/api/connections/test", dependencies=[Depends(require_auth_if_configured)])
-async def test_connection(connection: ConnectionBase):
+async def test_connection(connection: ConnectionBase, request: Request):
     try:
+        tenant = await resolve_tenant_context(request, allow_default_email=True)
+        await _require_platform_scope(tenant, "connectors:write")
         is_valid, message, account_id = await connection_manager.test_connection(connection)
         if is_valid:
             return {"status": "success", "message": message, "accountId": account_id}
         raise HTTPException(status_code=400, detail=message)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 @app.post("/api/connections", response_model=Connection, dependencies=[Depends(require_auth_if_configured)])
-async def create_connection(connection: ConnectionBase, x_user_email: str = Header(...)):
+async def create_connection(connection: ConnectionBase, request: Request):
     try:
-        created = await connection_manager.create_connection(connection, x_user_email)
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "connectors:write")
+        created = await connection_manager.create_connection(
+            connection, tenant.user_email, org_id=tenant.org_id
+        )
         from resources_service import invalidate_resource_cache
-        invalidate_resource_cache(x_user_email)
-        invalidate_cluster_list_cache(x_user_email)
+        invalidate_resource_cache(tenant.user_email, org_id=tenant.org_id)
+        invalidate_cluster_list_cache(tenant.user_email, org_id=tenant.org_id)
         return created
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 @app.get("/api/connections", response_model=List[Connection], dependencies=[Depends(require_auth_if_configured)])
-async def list_connections(x_user_email: str = Header(...)):
+async def list_connections(request: Request):
     try:
-        return await connection_manager.list_connections(x_user_email)
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "connectors:read")
+        return await connection_manager.list_connections(tenant.user_email, org_id=tenant.org_id)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 @app.delete("/api/connections/{connection_id}", dependencies=[Depends(require_auth_if_configured)])
-async def delete_connection(connection_id: str):
+async def delete_connection(connection_id: str, request: Request):
     try:
-        if await connection_manager.delete_connection(connection_id):
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "connectors:write")
+        if await connection_manager.delete_connection(connection_id, org_id=tenant.org_id):
             from resources_service import invalidate_resource_cache
-            invalidate_resource_cache()
-            invalidate_cluster_list_cache()
+            invalidate_resource_cache(tenant.user_email, org_id=tenant.org_id)
+            invalidate_cluster_list_cache(tenant.user_email, org_id=tenant.org_id)
             return {"status": "success"}
         raise HTTPException(status_code=404, detail="Connection not found")
     except HTTPException:
@@ -3610,9 +3845,11 @@ async def delete_connection(connection_id: str):
         raise HTTPException(status_code=400, detail=str(e))
 
 @app.get("/api/connections/status", response_model=List[Dict], dependencies=[Depends(require_auth_if_configured)])
-async def check_connections_status(x_user_email: str = Header(...)):
+async def check_connections_status(request: Request):
     try:
-        connections = await connection_manager.list_connections(x_user_email)
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "connectors:read")
+        connections = await connection_manager.list_connections(tenant.user_email, org_id=tenant.org_id)
         if not connections:
             return []
 
@@ -3631,18 +3868,21 @@ async def check_connections_status(x_user_email: str = Header(...)):
             }
             for conn, (is_valid, message, account_id) in zip(connections, results)
         ]
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/aws/regions/{account_id}", dependencies=[Depends(require_auth_if_configured)])
-async def get_aws_regions(account_id: str, x_user_email: str = Header(...)):
+async def get_aws_regions(account_id: str, request: Request):
     try:
-        cache_key = f"regions:{account_id}"
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+        cache_key = f"regions:{tenant.org_id}:{account_id}"
         cached = _EKS_META_CACHE.get(cache_key)
         if cached and cached[0] > time.monotonic():
             return cached[1]
-
-        connection = await _resolve_account_connection(x_user_email, account_id)
 
         def _fetch_regions_sync():
             client = _pooled_boto_client("ec2", connection, region="us-east-1", config=AWS_FAST_CFG)
@@ -3658,14 +3898,15 @@ async def get_aws_regions(account_id: str, x_user_email: str = Header(...)):
 
 
 @app.get("/api/aws/vpcs/{account_id}/{region}", dependencies=[Depends(require_auth_if_configured)])
-async def get_aws_vpcs(account_id: str, region: str, x_user_email: str = Header(...)):
+async def get_aws_vpcs(account_id: str, region: str, request: Request):
     try:
-        cache_key = f"vpcs:{account_id}:{region}"
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+        cache_key = f"vpcs:{tenant.org_id}:{account_id}:{region}"
         cached = _EKS_META_CACHE.get(cache_key)
         if cached and cached[0] > time.monotonic():
             return cached[1]
-
-        connection = await _resolve_account_connection(x_user_email, account_id)
 
         def _fetch_vpcs_sync():
             client = _pooled_boto_client("ec2", connection, region=region, config=AWS_FAST_CFG)
@@ -3694,14 +3935,15 @@ async def get_aws_vpcs(account_id: str, region: str, x_user_email: str = Header(
 
 
 @app.get("/api/aws/zones/{account_id}/{region}", dependencies=[Depends(require_auth_if_configured)])
-async def get_aws_availability_zones(account_id: str, region: str, x_user_email: str = Header(...)):
+async def get_aws_availability_zones(account_id: str, region: str, request: Request):
     try:
-        cache_key = f"zones:{account_id}:{region}"
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+        cache_key = f"zones:{tenant.org_id}:{account_id}:{region}"
         cached = _EKS_META_CACHE.get(cache_key)
         if cached and cached[0] > time.monotonic():
             return cached[1]
-
-        connection = await _resolve_account_connection(x_user_email, account_id)
 
         def _fetch_zones_sync():
             client = _pooled_boto_client("ec2", connection, region=region, config=AWS_FAST_CFG)
@@ -3731,14 +3973,15 @@ async def get_aws_availability_zones(account_id: str, region: str, x_user_email:
 
 
 @app.get("/api/aws/subnets/{account_id}/{region}/{vpc_id}", dependencies=[Depends(require_auth_if_configured)])
-async def get_aws_vpc_subnets(account_id: str, region: str, vpc_id: str, x_user_email: str = Header(...)):
+async def get_aws_vpc_subnets(account_id: str, region: str, vpc_id: str, request: Request):
     try:
-        cache_key = f"subnets:{account_id}:{region}:{vpc_id}"
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
+        connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+        cache_key = f"subnets:{tenant.org_id}:{account_id}:{region}:{vpc_id}"
         cached = _EKS_META_CACHE.get(cache_key)
         if cached and cached[0] > time.monotonic():
             return cached[1]
-
-        connection = await _resolve_account_connection(x_user_email, account_id)
 
         def _fetch_subnets_sync():
             client = _pooled_boto_client("ec2", connection, region=region, config=AWS_FAST_CFG)
@@ -3833,12 +4076,16 @@ def _get_eks_ami_sync(
 async def get_eks_recommended_ami(
     account_id: str,
     region: str,
+    request: Request,
     ami_type: str = "amazon-linux-2023/x86_64/standard",
     kubernetes_version: Optional[str] = None,
-    x_user_email: str = Header(...),
 ):
     try:
-        connection = await connection_manager.get_catalog_connection(x_user_email, account_id)
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
+        connection = await connection_manager.get_catalog_connection(
+            tenant.user_email, account_id, org_id=tenant.org_id
+        )
         if not connection:
             raise HTTPException(
                 status_code=400,
@@ -4083,11 +4330,13 @@ async def _warm_ec2_instance_catalog(connection: Any, region: str) -> None:
 async def get_eks_compatible_instance_types(
     account_id: str,
     region: str,
+    request: Request,
     ami_type: str = "amazon-linux-2023/x86_64/standard",
     refresh: bool = False,
-    x_user_email: str = Header(...),
 ):
     try:
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "clusters:read")
         if not refresh:
             cached_hit = await asyncio.to_thread(_get_cached_ec2_catalog_only, region)
             if cached_hit:
@@ -4102,7 +4351,9 @@ async def get_eks_compatible_instance_types(
                     "instanceTypes": compatible,
                 }
 
-        connection = await connection_manager.get_catalog_connection(x_user_email, account_id)
+        connection = await connection_manager.get_catalog_connection(
+            tenant.user_email, account_id, org_id=tenant.org_id
+        )
         if not connection:
             raise HTTPException(
                 status_code=400,
@@ -4134,6 +4385,9 @@ from cluster_explorer import (
 from toolbox import router as toolbox_router, shutdown_toolbox, startup_toolbox
 app.include_router(tesserak_public_router)
 app.include_router(tesserak_router)
+app.include_router(org_context_router)
+app.include_router(org_portability_router)
+app.include_router(rbac_policy_router)
 app.include_router(cluster_access_router)
 app.include_router(cluster_explorer_router)
 app.include_router(toolbox_router)

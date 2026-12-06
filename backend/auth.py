@@ -20,7 +20,15 @@ from fastapi import HTTPException, Request
 from fastapi_plugin import Auth0FastAPI
 import httpx
 
-from db import DatabaseManager, EmailVerificationRecord, UserRecord, get_db, normalize_email
+from db import (
+    DatabaseManager,
+    EmailVerificationRecord,
+    OrganizationRecord,
+    UserRecord,
+    ensure_user_workspace,
+    get_db,
+    normalize_email,
+)
 
 logger = logging.getLogger("tesserak.auth")
 
@@ -145,6 +153,23 @@ def _serialize_user(row: UserRecord) -> Dict[str, Any]:
     }
 
 
+def ensure_user_workspace_for_email(
+    db: Optional[DatabaseManager],
+    user_email: str,
+    account_type: Optional[str] = None,
+    org_name: Optional[str] = None,
+    session: Optional[Any] = None,
+) -> OrganizationRecord:
+    db_mgr = db or get_db()
+    return ensure_user_workspace(
+        user_email,
+        account_type=account_type,
+        org_name=org_name,
+        db=db_mgr,
+        session=session,
+    )
+
+
 def get_user_profile(email: str, db: Optional[DatabaseManager] = None) -> Optional[Dict[str, Any]]:
     clean_email = normalize_email(email)
     db_mgr = db or get_db()
@@ -201,6 +226,13 @@ def upsert_user_profile(
             if avatar_url is not None:
                 row.avatar_url = avatar_url
         session.flush()
+        ensure_user_workspace_for_email(
+            db_mgr,
+            clean_email,
+            account_type=row.account_type,
+            org_name=row.organization,
+            session=session,
+        )
         return _serialize_user(row)
 
 
@@ -508,6 +540,13 @@ def verify_email_registration_otp(
                     session.add(row)
                 session.delete(pending)
                 session.flush()
+                ensure_user_workspace_for_email(
+                    db_mgr,
+                    clean_email,
+                    account_type=account_type,
+                    org_name=resolved_org,
+                    session=session,
+                )
                 public_user = _serialize_user(row)
 
     if failure_status is not None:

@@ -10,7 +10,40 @@ const DEFAULT_REVALIDATE_AFTER_MS = 3000;
 const DEFAULT_MAX_AGE_MS = 30 * 60 * 1000;
 
 const STORAGE_PREFIX = 'tesserak_swr::';
+const ACTIVE_ORG_STORAGE_KEY = 'tesserak_active_org_id';
 const MAX_ENTRY_BYTES = 260_000;
+
+let inMemoryActiveOrgId = 'default';
+
+export function getActiveSwrOrgId(): string {
+  if (typeof window !== 'undefined') {
+    try {
+      const stored = (window.localStorage.getItem(ACTIVE_ORG_STORAGE_KEY) || '').trim();
+      return stored || 'default';
+    } catch {
+      return inMemoryActiveOrgId || 'default';
+    }
+  }
+  return inMemoryActiveOrgId || 'default';
+}
+
+export function setActiveSwrOrgId(orgId?: string | null): string {
+  const normalized = (orgId || '').trim();
+  const resolved = !normalized || normalized === 'default' ? 'default' : normalized;
+  inMemoryActiveOrgId = resolved;
+  if (typeof window !== 'undefined') {
+    try {
+      if (resolved === 'default') {
+        window.localStorage.removeItem(ACTIVE_ORG_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(ACTIVE_ORG_STORAGE_KEY, resolved);
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+  return resolved;
+}
 
 function readStorageEntry<T>(fullKey: string, maxAgeMs: number): CacheEntry<T> | undefined {
   if (typeof window === 'undefined') return undefined;
@@ -88,15 +121,19 @@ function removeStorageEntries(match?: (fullKey: string) => boolean): void {
   }
 }
 
-export const makeSwrKey = (userEmail: string, key: string): string =>
-  `${(userEmail || 'anon').trim().toLowerCase()}::${key}`;
+export const makeSwrKey = (userEmail: string, key: string, orgId?: string): string => {
+  const normalizedEmail = (userEmail || 'anon').trim().toLowerCase();
+  const resolvedOrg = (orgId !== undefined ? orgId : getActiveSwrOrgId()).trim() || 'default';
+  return `${normalizedEmail}::${resolvedOrg}::${key}`;
+};
 
 export function readSwrCache<T>(
   userEmail: string,
   key: string,
-  maxAgeMs: number = DEFAULT_MAX_AGE_MS
+  maxAgeMs: number = DEFAULT_MAX_AGE_MS,
+  orgId?: string
 ): T | undefined {
-  const fullKey = makeSwrKey(userEmail, key);
+  const fullKey = makeSwrKey(userEmail, key, orgId);
   const entry = cacheStore.get(fullKey);
   if (entry) {
     if (Date.now() - entry.fetchedAt > maxAgeMs) {
@@ -114,8 +151,8 @@ export function readSwrCache<T>(
   return undefined;
 }
 
-export function writeSwrCache<T>(userEmail: string, key: string, data: T): void {
-  const fullKey = makeSwrKey(userEmail, key);
+export function writeSwrCache<T>(userEmail: string, key: string, data: T, orgId?: string): void {
+  const fullKey = makeSwrKey(userEmail, key, orgId);
   const entry: CacheEntry<T> = { data, fetchedAt: Date.now() };
   cacheStore.set(fullKey, entry);
   writeStorageEntry(fullKey, entry);
@@ -127,17 +164,27 @@ export function clearSwrCache(): void {
   removeStorageEntries();
 }
 
-export function invalidateSwrCache(userEmail?: string, keyPrefix?: string): void {
-  if (!userEmail && !keyPrefix) {
+export function invalidateSwrCache(userEmail?: string, keyPrefix?: string, orgId?: string): void {
+  if (!userEmail && !keyPrefix && !orgId) {
     cacheStore.clear();
     inflightRequests.clear();
     removeStorageEntries();
     return;
   }
-  const emailPrefix = userEmail ? `${userEmail.trim().toLowerCase()}::` : '';
+  const normalizedEmail = userEmail ? userEmail.trim().toLowerCase() : '';
+  const targetOrg =
+    orgId !== undefined ? orgId.trim() || 'default' : keyPrefix ? getActiveSwrOrgId() : undefined;
+
   const shouldRemove = (fullKey: string) => {
-    if (emailPrefix && !fullKey.startsWith(emailPrefix)) return false;
-    const rawKey = emailPrefix ? fullKey.slice(emailPrefix.length) : fullKey.split('::')[1] || fullKey;
+    const firstSep = fullKey.indexOf('::');
+    const emailPart = firstSep >= 0 ? fullKey.slice(0, firstSep) : fullKey;
+    const afterEmail = firstSep >= 0 ? fullKey.slice(firstSep + 2) : '';
+    const secondSep = afterEmail.indexOf('::');
+    const orgPart = secondSep >= 0 ? afterEmail.slice(0, secondSep) : 'default';
+    const rawKey = secondSep >= 0 ? afterEmail.slice(secondSep + 2) : afterEmail;
+
+    if (normalizedEmail && emailPart !== normalizedEmail) return false;
+    if (targetOrg && orgPart !== targetOrg) return false;
     return !keyPrefix || rawKey.startsWith(keyPrefix);
   };
   for (const store of [cacheStore, inflightRequests]) {
@@ -154,9 +201,9 @@ export async function fetchWithSwr<T>(
   userEmail: string,
   key: string,
   fetcher: () => Promise<T>,
-  options?: { force?: boolean; dedupeWindowMs?: number }
+  options?: { force?: boolean; dedupeWindowMs?: number; orgId?: string }
 ): Promise<T> {
-  const fullKey = makeSwrKey(userEmail, key);
+  const fullKey = makeSwrKey(userEmail, key, options?.orgId);
   const force = Boolean(options?.force);
   const dedupeWindowMs = options?.dedupeWindowMs ?? DEFAULT_REVALIDATE_AFTER_MS;
 

@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -78,11 +79,19 @@ def verify_git_remote(repo_url: str, branch: str, token: Optional[str] = None) -
     return first_sha
 
 
-async def list_deployable_clusters(user_email: str, connection_manager: Any) -> List[Dict[str, str]]:
+async def list_deployable_clusters(
+    user_email: str,
+    connection_manager: Any,
+    org_id: Optional[str] = None,
+) -> List[Dict[str, str]]:
     """Return real AWS EKS clusters and local kubectl contexts configured on the machine."""
     targets: List[Dict[str, str]] = []
 
-    conn = await connection_manager.get_valid_connection(user_email)
+    conn = (
+        await connection_manager.get_valid_connection(user_email, org_id=org_id)
+        if org_id is not None
+        else await connection_manager.get_valid_connection(user_email)
+    )
     if conn:
         try:
             region = conn.region or "us-east-1"
@@ -643,22 +652,40 @@ def _execute_pipeline_sync(
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+def _call_with_optional_org(fn: Callable[..., Any], *args: Any, org_id: Optional[str] = None) -> Any:
+    if org_id is not None:
+        try:
+            sig = inspect.signature(fn)
+            if "org_id" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return fn(*args, org_id=org_id)
+        except (TypeError, ValueError):
+            pass
+    return fn(*args)
+
+
 async def run_pipeline_async(
     pipeline_id: str,
     user_email: str,
     branch: str,
     git_token: Optional[str],
     connection_manager: Any,
-    load_state_fn: Callable[[str], Dict[str, Any]],
-    save_state_fn: Callable[[str, Dict[str, Any]], None],
+    load_state_fn: Callable[..., Dict[str, Any]],
+    save_state_fn: Callable[..., None],
+    org_id: Optional[str] = None,
 ) -> None:
     """Execute the real CI/CD pipeline in a worker thread and persist final real logs/status."""
-    state = load_state_fn(user_email)
+    state = _call_with_optional_org(load_state_fn, user_email, org_id=org_id)
     pipeline = next((p for p in state["pipelines"] if p["id"] == pipeline_id), None)
     if not pipeline:
         return
 
-    aws_conn = await connection_manager.get_valid_connection(user_email)
+    aws_conn = (
+        await connection_manager.get_valid_connection(user_email, org_id=org_id)
+        if org_id is not None
+        else await connection_manager.get_valid_connection(user_email)
+    )
     result = await asyncio.to_thread(
         _execute_pipeline_sync,
         dict(pipeline),
@@ -668,7 +695,7 @@ async def run_pipeline_async(
         state.get("guardrailRules", []),
     )
 
-    fresh = load_state_fn(user_email)
+    fresh = _call_with_optional_org(load_state_fn, user_email, org_id=org_id)
     target = next((p for p in fresh["pipelines"] if p["id"] == pipeline_id), None)
     if not target:
         return
@@ -691,4 +718,4 @@ async def run_pipeline_async(
         },
     )
     target["recentRuns"] = target["recentRuns"][:8]
-    save_state_fn(user_email, fresh)
+    _call_with_optional_org(save_state_fn, user_email, fresh, org_id=org_id)
