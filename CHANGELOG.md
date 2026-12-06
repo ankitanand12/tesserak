@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v1.3.0] - 2026-12-06
+
 ### Added
 - **2026-12-06** — Team Invites, RBAC Policy Engine & Dynamic Terminal Pod RBAC (`backend/db.py`, `backend/rbac_policy.py`, `backend/org_context.py`, `backend/org_portability.py`, `backend/cluster_access.py`, `backend/cluster_explorer.py`, `backend/tesserak_router.py`, `backend/main.py`, `backend/toolbox_connector.py`, `backend/test_rbac_policies.py`):
   - Added 5 multi-tenant RBAC/invite ORM models (`OrgInviteRecord`, `OrgGroupRecord`, `OrgGroupMemberRecord`, `OrgAccessPolicyRecord`, `OrgPolicyBindingRecord`) in `backend/db.py` and `rbac_resources_json` + `policy_fingerprint` (with idempotent `ALTER TABLE` migrations) on `ConnectorSessionRecord` in `backend/toolbox_connector.py`.
