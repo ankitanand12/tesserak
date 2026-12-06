@@ -1,6 +1,6 @@
 from fastapi import Depends, FastAPI, HTTPException, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from typing import List, Optional, Dict, Any, Tuple
 from pydantic import BaseModel
 import asyncio
@@ -21,9 +21,21 @@ import urllib.request
 from pathlib import Path
 from dotenv import load_dotenv
 from auth import require_auth_if_configured
+import aws_oidc
 from state_manager import StateManager
 from state_management import StateData
-from connections import ConnectionManager, Connection, ConnectionBase, _bump_pool_epoch, get_boto_client
+from connections import (
+    ConnectionManager,
+    Connection,
+    ConnectionBase,
+    ConnectionPublic,
+    ConnectionUpdate,
+    _bump_pool_epoch,
+    format_credential_hint,
+    get_boto_client,
+    is_host_role_enabled,
+    resolve_connection_credentials_sync,
+)
 from db import AwsCatalogCacheRecord, MetadataCacheRecord, get_db
 from org_context import TenantContext, resolve_tenant_context, router as org_context_router
 from org_portability import router as org_portability_router
@@ -81,11 +93,19 @@ def _pooled_boto_client(
             if boto3.client is not _LAST_BOTO3_CLIENT:
                 _LAST_BOTO3_CLIENT = boto3.client
                 _bump_pool_epoch()
+    target_region = region or getattr(connection, "region", None) or "us-east-1"
+    creds = resolve_connection_credentials_sync(
+        connection,
+        region=target_region,
+        connection_manager=connection_manager,
+        allow_raw_fallback=True,
+    )
     return get_boto_client(
         service,
-        access_key=connection.accessKey,
-        secret_key=connection.secretKey,
-        region=region or getattr(connection, "region", None) or "us-east-1",
+        access_key=creds.access_key,
+        secret_key=creds.secret_key,
+        session_token=creds.session_token,
+        region=creds.region or target_region,
         config=config or AWS_FAST_CFG,
     )
 _COMMUNITY_ADDON_REPOS = {
@@ -1317,7 +1337,8 @@ def _create_eks_cluster_sync(
     azs = env_cfg.availabilityZones if env_cfg else []
     explicit_subnets = list(dict.fromkeys([s for s in ([*(cluster.publicSubnets or []), *(cluster.privateSubnets or [])]) if s]))
     subnet_ids = explicit_subnets if len(explicit_subnets) >= 2 else _resolve_cluster_subnets(ec2_client, vpc_id, azs)
-    role_arn = _resolve_eks_role_arn(iam_client, cluster.roleArn)
+    explicit_cluster_role = (cluster.roleArn or "").strip() or (getattr(conn, "clusterRoleArn", None) or "").strip() or None
+    role_arn = _resolve_eks_role_arn(iam_client, explicit_cluster_role)
 
     tags_dict = {
         t.key.strip(): t.value.strip()
@@ -2671,7 +2692,8 @@ def _create_nodegroup_sync(
     if not subnets:
         raise HTTPException(status_code=400, detail="No subnets available on cluster for node group creation.")
 
-    node_role_arn = _resolve_eks_node_role_arn(iam, req.nodeRoleArn)
+    explicit_node_role = (req.nodeRoleArn or "").strip() or (getattr(connection, "nodeRoleArn", None) or "").strip() or None
+    node_role_arn = _resolve_eks_node_role_arn(iam, explicit_node_role)
     instance_types = [i.strip() for i in (req.instanceTypes or ["t3.medium"]) if i.strip()] or ["t3.medium"]
     capacity_type = (req.capacityType or "ON_DEMAND").upper()
 
@@ -3259,6 +3281,19 @@ _ADDON_RESOURCE_ALIASES: Dict[str, List[str]] = {
 }
 
 
+def _endpoint_cache_scope(connection: Any, org_id: Optional[str] = None) -> str:
+    parts = [
+        str(getattr(connection, "id", None) or "").strip(),
+        str(getattr(connection, "authMethod", None) or "").strip(),
+        str(getattr(connection, "roleArn", None) or "").strip(),
+        str(getattr(connection, "accessKey", None) or "").strip(),
+        str(getattr(connection, "accountId", None) or "").strip(),
+    ]
+    conn_scope = "|".join(parts) if any(parts) else "default"
+    clean_org = (org_id or "").strip()
+    return f"{clean_org}:{conn_scope}" if clean_org else conn_scope
+
+
 def _cache_cluster_endpoint_info(
     connection: Any,
     region: str,
@@ -3270,12 +3305,7 @@ def _cache_cluster_endpoint_info(
     ca_data = (cluster_info.get("certificateAuthority") or {}).get("data")
     status = cluster_info.get("status")
     if endpoint and ca_data and status == "ACTIVE":
-        scope = (
-            (org_id or "").strip()
-            or getattr(connection, "accessKey", None)
-            or getattr(connection, "accountId", None)
-            or "default"
-        )
+        scope = _endpoint_cache_scope(connection, org_id=org_id)
         cache_key = f"cluster_ep:{scope}:{region}:{cluster_name}"
         _EKS_META_CACHE[cache_key] = (
             time.monotonic() + 90.0,
@@ -3289,12 +3319,7 @@ def _get_cluster_endpoint_info(
     cluster_name: str,
     org_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    scope = (
-        (org_id or "").strip()
-        or getattr(connection, "accessKey", None)
-        or getattr(connection, "accountId", None)
-        or "default"
-    )
+    scope = _endpoint_cache_scope(connection, org_id=org_id)
     cache_key = f"cluster_ep:{scope}:{region}:{cluster_name}"
     cached = _EKS_META_CACHE.get(cache_key)
     if cached and cached[0] > time.monotonic():
@@ -3786,21 +3811,176 @@ async def uninstall_cluster_community_addon(
         tenant.org_id,
     )
 
+_CFN_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "tesserak-aws-role.yml"
+
+
+@app.get("/.well-known/openid-configuration")
+@app.get("/api/aws/oidc/.well-known/openid-configuration")
+async def get_aws_oidc_openid_configuration():
+    return JSONResponse(
+        content=aws_oidc.get_openid_configuration(),
+        headers={"Cache-Control": "public, max-age=300"},
+    )
+
+
+@app.get("/.well-known/jwks.json")
+@app.get("/api/aws/oidc/.well-known/jwks.json")
+async def get_aws_oidc_jwks():
+    jwks = await asyncio.to_thread(aws_oidc.get_jwks_document, db=get_db())
+    return JSONResponse(
+        content=jwks,
+        headers={"Cache-Control": "public, max-age=300"},
+    )
+
+
+@app.get("/api/connections/oidc-bundle", dependencies=[Depends(require_auth_if_configured)])
+async def get_connections_oidc_bundle(request: Request):
+    try:
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "connectors:read")
+        issuer_url = aws_oidc.get_oidc_issuer_url()
+        jwks = await asyncio.to_thread(aws_oidc.get_jwks_document, db=get_db())
+        return {
+            "issuerUrl": issuer_url,
+            "openidConfiguration": aws_oidc.get_openid_configuration(issuer_url),
+            "jwks": jwks,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/connections/onboarding-config", dependencies=[Depends(require_auth_if_configured)])
+async def get_connections_onboarding_config(request: Request):
+    try:
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "connectors:write")
+        default_region = (
+            os.getenv("TESSERAK_DEFAULT_AWS_REGION")
+            or os.getenv("AWS_DEFAULT_REGION")
+            or os.getenv("AWS_REGION")
+            or "us-east-1"
+        ).strip() or "us-east-1"
+        caller_info, onboarding_meta = await asyncio.gather(
+            asyncio.to_thread(connection_manager.get_assume_role_caller_identity, default_region),
+            connection_manager.get_org_onboarding_metadata(tenant.org_id),
+        )
+        raw_s3_url = (os.getenv("TESSERAK_CFN_TEMPLATE_S3_URL") or "").strip()
+        cfn_s3_url = raw_s3_url if raw_s3_url.startswith("https://") else None
+        host_role_enabled = is_host_role_enabled()
+        oidc_status = aws_oidc.get_oidc_issuer_status()
+        return {
+            "callerArn": caller_info.get("callerArn"),
+            "callerError": caller_info.get("callerError"),
+            "tesserakIdentifier": onboarding_meta["tesserakIdentifier"],
+            "externalId": onboarding_meta["externalId"],
+            "cfnQuickCreateAvailable": bool(cfn_s3_url),
+            "cfnTemplateS3Url": cfn_s3_url,
+            "hostRoleEnabled": host_role_enabled,
+            "defaultRegion": default_region,
+            "oidcIssuerUrl": oidc_status["oidcIssuerUrl"],
+            "oidcReady": oidc_status["oidcReady"],
+            "oidcLocalhostWarning": oidc_status["oidcLocalhostWarning"],
+            "oidcSubjectTemplate": aws_oidc.OIDC_SUBJECT_TEMPLATE,
+            "orgId": tenant.org_id,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/connections/cloudformation-template", dependencies=[Depends(require_auth_if_configured)])
+async def get_connections_cloudformation_template(request: Request):
+    try:
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "connectors:read")
+        if not _CFN_TEMPLATE_PATH.is_file():
+            raise HTTPException(status_code=500, detail="CloudFormation template not found")
+        yaml_text = await asyncio.to_thread(_CFN_TEMPLATE_PATH.read_text, encoding="utf-8")
+        return Response(
+            content=yaml_text,
+            media_type="application/x-yaml",
+            headers={"Content-Disposition": 'attachment; filename="tesserak-aws-role.yml"'},
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/api/connections/test", dependencies=[Depends(require_auth_if_configured)])
 async def test_connection(connection: ConnectionBase, request: Request):
     try:
         tenant = await resolve_tenant_context(request, allow_default_email=True)
         await _require_platform_scope(tenant, "connectors:write")
-        is_valid, message, account_id = await connection_manager.test_connection(connection)
-        if is_valid:
-            return {"status": "success", "message": message, "accountId": account_id}
-        raise HTTPException(status_code=400, detail=message)
+        details = await connection_manager.test_connection_with_details(
+            connection,
+            org_id=tenant.org_id,
+        )
+        if details["valid"]:
+            return {
+                "status": "success",
+                "message": details["message"],
+                "accountId": details["accountId"],
+                "authMethod": details["authMethod"],
+                "roleArn": details["roleArn"],
+                "permissionTier": details["permissionTier"],
+                "clusterRoleArn": details["clusterRoleArn"],
+                "nodeRoleArn": details["nodeRoleArn"],
+                "credentialHint": details["credentialHint"],
+            }
+        raise HTTPException(status_code=400, detail=details["message"])
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-@app.post("/api/connections", response_model=Connection, dependencies=[Depends(require_auth_if_configured)])
+
+@app.get("/api/connections/status", response_model=List[Dict], dependencies=[Depends(require_auth_if_configured)])
+async def check_connections_status(request: Request):
+    try:
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "connectors:read")
+        connections = await connection_manager.list_connections(tenant.user_email, org_id=tenant.org_id)
+        if not connections:
+            return []
+
+        results = await asyncio.gather(
+            *(
+                connection_manager.test_connection(conn, use_cache=True, org_id=tenant.org_id)
+                for conn in connections
+            )
+        )
+        return [
+            {
+                "id": conn.id,
+                "name": conn.accountName,
+                "accountName": conn.accountName,
+                "region": conn.region,
+                "status": "connected" if is_valid else "disconnected",
+                "message": message,
+                "accountId": account_id if is_valid else None,
+                "authMethod": conn.authMethod,
+                "roleArn": conn.roleArn,
+                "permissionTier": conn.permissionTier,
+                "clusterRoleArn": conn.clusterRoleArn,
+                "nodeRoleArn": conn.nodeRoleArn,
+                "credentialHint": format_credential_hint(
+                    conn,
+                    account_id=account_id if is_valid else conn.accountId,
+                ),
+            }
+            for conn, (is_valid, message, account_id) in zip(connections, results)
+        ]
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/connections", response_model=ConnectionPublic, dependencies=[Depends(require_auth_if_configured)])
 async def create_connection(connection: ConnectionBase, request: Request):
     try:
         tenant = await resolve_tenant_context(request, allow_default_email=False)
@@ -3811,22 +3991,46 @@ async def create_connection(connection: ConnectionBase, request: Request):
         from resources_service import invalidate_resource_cache
         invalidate_resource_cache(tenant.user_email, org_id=tenant.org_id)
         invalidate_cluster_list_cache(tenant.user_email, org_id=tenant.org_id)
-        return created
+        return created.to_public()
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-@app.get("/api/connections", response_model=List[Connection], dependencies=[Depends(require_auth_if_configured)])
+
+@app.get("/api/connections", response_model=List[ConnectionPublic], dependencies=[Depends(require_auth_if_configured)])
 async def list_connections(request: Request):
     try:
         tenant = await resolve_tenant_context(request, allow_default_email=False)
         await _require_platform_scope(tenant, "connectors:read")
-        return await connection_manager.list_connections(tenant.user_email, org_id=tenant.org_id)
+        return await connection_manager.list_connections_public(tenant.user_email, org_id=tenant.org_id)
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.patch("/api/connections/{connection_id}", response_model=ConnectionPublic, dependencies=[Depends(require_auth_if_configured)])
+async def update_connection(connection_id: str, updates: ConnectionUpdate, request: Request):
+    try:
+        tenant = await resolve_tenant_context(request, allow_default_email=False)
+        await _require_platform_scope(tenant, "connectors:write")
+        updated = await connection_manager.update_connection(
+            connection_id,
+            updates,
+            org_id=tenant.org_id,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="Connection not found")
+        from resources_service import invalidate_resource_cache
+        invalidate_resource_cache(tenant.user_email, org_id=tenant.org_id)
+        invalidate_cluster_list_cache(tenant.user_email, org_id=tenant.org_id)
+        return updated.to_public()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
 
 @app.delete("/api/connections/{connection_id}", dependencies=[Depends(require_auth_if_configured)])
 async def delete_connection(connection_id: str, request: Request):
@@ -3843,35 +4047,6 @@ async def delete_connection(connection_id: str, request: Request):
         raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
-
-@app.get("/api/connections/status", response_model=List[Dict], dependencies=[Depends(require_auth_if_configured)])
-async def check_connections_status(request: Request):
-    try:
-        tenant = await resolve_tenant_context(request, allow_default_email=False)
-        await _require_platform_scope(tenant, "connectors:read")
-        connections = await connection_manager.list_connections(tenant.user_email, org_id=tenant.org_id)
-        if not connections:
-            return []
-
-        results = await asyncio.gather(
-            *(connection_manager.test_connection(conn, use_cache=True) for conn in connections)
-        )
-        return [
-            {
-                "id": conn.id,
-                "name": conn.accountName,
-                "accountName": conn.accountName,
-                "region": conn.region,
-                "status": "connected" if is_valid else "disconnected",
-                "message": message,
-                "accountId": account_id if is_valid else None,
-            }
-            for conn, (is_valid, message, account_id) in zip(connections, results)
-        ]
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/aws/regions/{account_id}", dependencies=[Depends(require_auth_if_configured)])
 async def get_aws_regions(account_id: str, request: Request):

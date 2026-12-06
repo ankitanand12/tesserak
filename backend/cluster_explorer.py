@@ -121,9 +121,17 @@ _CONNECTOR_NODE_CACHE = _BackedOrderedDict("ce:node:")
 
 def _caller_scope(access: Any) -> str:
     conn = getattr(access, "connection", None)
-    access_key = getattr(conn, "accessKey", None) if conn is not None else None
-    if isinstance(access_key, str) and access_key:
-        iam_digest = hashlib.sha256(access_key.encode("utf-8")).hexdigest()[:16]
+    if conn is not None:
+        parts = [
+            str(getattr(conn, "id", None) or "").strip(),
+            str(getattr(conn, "authMethod", None) or "").strip(),
+            str(getattr(conn, "roleArn", None) or "").strip(),
+            str(getattr(conn, "accessKey", None) or "").strip(),
+        ]
+        if any(parts):
+            iam_digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+        else:
+            iam_digest = "none"
     else:
         iam_digest = "none"
     subject = getattr(access, "subject", None) or "anon"

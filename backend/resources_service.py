@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 import asyncio
+import hashlib
 import secrets
 import string
 import threading
@@ -12,43 +14,100 @@ import time
 import boto3
 from botocore.config import Config
 
+from connections import resolve_connection_credentials_sync
+
 BOTO_CFG = Config(connect_timeout=4, read_timeout=6, retries={"max_attempts": 1})
 DISCOVERY_CACHE_TTL_SECONDS = 30.0
 GUARDRAIL_CACHE_TTL_SECONDS = 20.0
 _DISCOVERY_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _GUARDRAIL_AUDIT_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _thread_local = threading.local()
+_CLIENT_POOL_LOCK = threading.Lock()
+_CLIENT_POOL_EPOCH = 0
+_LAST_BOTO3_CLIENT = boto3.client
+_THREAD_CLIENT_MAX_PER_THREAD = 32
 
 
 def _utc_now() -> str:
     return datetime.utcnow().isoformat() + "Z"
 
 
+def _digest(value: Optional[str]) -> str:
+    return hashlib.sha256((value or "").encode("utf-8")).hexdigest()[:16]
+
+
 def _aws_session(conn: Any, region: Optional[str] = None) -> boto3.Session:
-    return boto3.Session(
-        aws_access_key_id=conn.accessKey,
-        aws_secret_access_key=conn.secretKey,
-        region_name=region or conn.region or "us-east-1",
+    resolved_region = region or getattr(conn, "region", None) or "us-east-1"
+    creds = resolve_connection_credentials_sync(
+        conn,
+        region=resolved_region,
+        allow_raw_fallback=True,
     )
+    session_kwargs: Dict[str, Any] = {
+        "region_name": creds.region or resolved_region,
+    }
+    if creds.access_key is not None:
+        session_kwargs["aws_access_key_id"] = creds.access_key
+    if creds.secret_key is not None:
+        session_kwargs["aws_secret_access_key"] = creds.secret_key
+    if creds.session_token:
+        session_kwargs["aws_session_token"] = creds.session_token
+    return boto3.Session(**session_kwargs)
 
 
 def _thread_client(conn: Any, service: str, region: Optional[str] = None):
+    global _LAST_BOTO3_CLIENT, _CLIENT_POOL_EPOCH
+    with _CLIENT_POOL_LOCK:
+        if boto3.client is not _LAST_BOTO3_CLIENT:
+            _LAST_BOTO3_CLIENT = boto3.client
+            _CLIENT_POOL_EPOCH += 1
+        epoch = _CLIENT_POOL_EPOCH
+
     cache = getattr(_thread_local, "clients", None)
-    if cache is None:
-        cache = {}
+    if not isinstance(cache, OrderedDict):
+        cache = OrderedDict(cache) if isinstance(cache, dict) else OrderedDict()
         _thread_local.clients = cache
-    resolved_region = region or conn.region or "us-east-1"
-    key = (conn.accessKey, resolved_region, service)
+
+    resolved_region = region or getattr(conn, "region", None) or "us-east-1"
+    creds = resolve_connection_credentials_sync(
+        conn,
+        region=resolved_region,
+        allow_raw_fallback=True,
+    )
+    final_region = creds.region or resolved_region
+    key = (
+        creds.access_key,
+        _digest(creds.secret_key),
+        _digest(creds.session_token),
+        creds.auth_method,
+        final_region,
+        service,
+        epoch,
+    )
     client = cache.get(key)
-    if client is None:
-        client = boto3.client(
-            service,
-            aws_access_key_id=conn.accessKey,
-            aws_secret_access_key=conn.secretKey,
-            region_name=resolved_region,
-            config=BOTO_CFG,
-        )
-        cache[key] = client
+    if client is not None:
+        cache.move_to_end(key)
+        return client
+
+    client_kwargs: Dict[str, Any] = {
+        "region_name": final_region,
+        "config": BOTO_CFG,
+    }
+    if creds.access_key is not None:
+        client_kwargs["aws_access_key_id"] = creds.access_key
+    if creds.secret_key is not None:
+        client_kwargs["aws_secret_access_key"] = creds.secret_key
+    if creds.session_token:
+        client_kwargs["aws_session_token"] = creds.session_token
+    client = boto3.client(service, **client_kwargs)
+    cache[key] = client
+    cache.move_to_end(key)
+    while len(cache) > _THREAD_CLIENT_MAX_PER_THREAD:
+        _, evicted = cache.popitem(last=False)
+        try:
+            evicted.close()
+        except Exception:
+            pass
     return client
 
 

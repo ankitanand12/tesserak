@@ -29,6 +29,7 @@ import {
   CheckCircle as CheckCircleIcon,
   Delete as DeleteIcon,
   Dns as DnsIcon,
+  Edit as EditIcon,
   Error as ErrorIcon,
   GitHub as GitHubIcon,
   Layers as LayersIcon,
@@ -38,7 +39,7 @@ import {
 } from '@mui/icons-material';
 import { useTesserakAuth } from '../auth/AuthContext';
 import { ConfirmDeleteDialog } from '../components/ConfirmDeleteDialog';
-import ConnectorForm from '../components/Connectors/ConnectorForm';
+import ConnectorForm, { ConnectorFormSubmission } from '../components/Connectors/ConnectorForm';
 import ConnectorList, { Connector } from '../components/Connectors/ConnectorList';
 import { Perspective3DCard } from '../components/Perspective3DCard';
 import { IntegrationCategory, IntegrationItem, IntegrationProvider } from '../types/platform';
@@ -143,6 +144,7 @@ export const Integrations: React.FC = () => {
 
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [awsModalOpen, setAwsModalOpen] = useState(false);
+  const [editingAwsConnector, setEditingAwsConnector] = useState<Connector | null>(null);
 
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -335,13 +337,94 @@ export const Integrations: React.FC = () => {
     }
   };
 
-  const handleAwsSubmit = async (credentials: {
-    accessKey: string;
-    secretKey: string;
-    region: string;
-    accountName: string;
-  }) => {
+  const openNewAwsModal = () => {
+    setEditingAwsConnector(null);
+    setAwsModalOpen(true);
+  };
+
+  const openEditAwsModal = (connector: Connector) => {
+    setEditingAwsConnector(connector);
+    setAwsModalOpen(true);
+  };
+
+  const closeAwsModal = () => {
+    setAwsModalOpen(false);
+    setEditingAwsConnector(null);
+  };
+
+  const handleAwsSubmit = async (credentials: ConnectorFormSubmission) => {
     setError('');
+    if (editingAwsConnector) {
+      const patchBody: Record<string, any> = {
+        accountName: credentials.accountName,
+        region: credentials.region,
+      };
+      const initialAuth = editingAwsConnector.authMethod || 'access_key';
+      if (credentials.authMethod !== initialAuth) {
+        patchBody.authMethod = credentials.authMethod;
+      }
+      if (credentials.authMethod === 'access_key') {
+        if (credentials.accessKey && credentials.secretKey) {
+          patchBody.accessKey = credentials.accessKey;
+          patchBody.secretKey = credentials.secretKey;
+        }
+      } else if (credentials.authMethod === 'iam_role' || credentials.authMethod === 'oidc_role') {
+        if (
+          credentials.roleArn &&
+          (credentials.roleArn !== (editingAwsConnector.roleArn || '') ||
+            credentials.authMethod !== initialAuth)
+        ) {
+          patchBody.roleArn = credentials.roleArn;
+        }
+        if (credentials.externalId) {
+          patchBody.externalId = credentials.externalId;
+        }
+        if (credentials.accountId) {
+          patchBody.accountId = credentials.accountId;
+        }
+        if (credentials.permissionTier) {
+          patchBody.permissionTier = credentials.permissionTier;
+        }
+        if (credentials.clusterRoleArn !== undefined) {
+          patchBody.clusterRoleArn = credentials.clusterRoleArn;
+        } else if (editingAwsConnector.clusterRoleArn) {
+          patchBody.clusterRoleArn = '';
+        }
+        if (credentials.nodeRoleArn !== undefined) {
+          patchBody.nodeRoleArn = credentials.nodeRoleArn;
+        } else if (editingAwsConnector.nodeRoleArn) {
+          patchBody.nodeRoleArn = '';
+        }
+      } else if (credentials.authMethod === 'host_role' && credentials.accountId) {
+        patchBody.accountId = credentials.accountId;
+      }
+
+      const response = await fetch(
+        apiUrl(`/api/connections/${encodeURIComponent(editingAwsConnector.id)}`),
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-user-email': userEmail,
+          },
+          body: JSON.stringify(patchBody),
+        }
+      );
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const msg = extractErrorMessage(data.detail, 'Failed to update AWS connector');
+        setError(msg);
+        throw new Error(msg);
+      }
+      closeAwsModal();
+      setNotice(
+        `AWS connector "${credentials.accountName || editingAwsConnector.accountName}" updated.`
+      );
+      invalidateSwrCache(userEmail);
+      await loadAll(true);
+      return;
+    }
+
     const response = await fetch(apiUrl('/api/connections'), {
       method: 'POST',
       headers: {
@@ -356,21 +439,28 @@ export const Integrations: React.FC = () => {
       setError(msg);
       throw new Error(msg);
     }
-    setAwsModalOpen(false);
+    closeAwsModal();
     setNotice(`AWS IAM account "${credentials.accountName}" verified via STS and connected.`);
     invalidateSwrCache(userEmail);
     await loadAll(true);
   };
 
   const handleDeleteAwsConnector = async (id: string) => {
-    const res = await fetch(apiUrl(`/api/connections/${id}`), {
-      method: 'DELETE',
-      headers: { 'x-user-email': userEmail },
-    });
-    if (res.ok) {
-      setNotice('AWS IAM connection removed.');
-      invalidateSwrCache(userEmail);
-      await loadAll(true);
+    try {
+      const res = await fetch(apiUrl(`/api/connections/${id}`), {
+        method: 'DELETE',
+        headers: { 'x-user-email': userEmail },
+      });
+      if (res.ok) {
+        setNotice('AWS IAM connection removed.');
+        invalidateSwrCache(userEmail);
+        await loadAll(true);
+      } else {
+        const data = await res.json().catch(() => ({}));
+        setError(extractErrorMessage(data.detail, 'Failed to remove AWS IAM connection'));
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Network failure removing AWS IAM connection');
     }
   };
 
@@ -414,7 +504,7 @@ export const Integrations: React.FC = () => {
         <Box sx={{ display: 'flex', gap: 1.25, flexWrap: 'wrap' }}>
           <Button
             variant="outlined"
-            onClick={() => setAwsModalOpen(true)}
+            onClick={openNewAwsModal}
             sx={{ borderColor: '#09090b', color: '#09090b', fontWeight: 700 }}
           >
             + AWS IAM Connector
@@ -487,6 +577,7 @@ export const Integrations: React.FC = () => {
         <Perspective3DCard sx={{ p: 3 }}>
           <ConnectorList
             connectors={awsConnectors}
+            onEdit={openEditAwsModal}
             onDelete={handleDeleteAwsConnector}
             onStatusUpdate={setAwsConnectors}
           />
@@ -501,7 +592,7 @@ export const Integrations: React.FC = () => {
             Click <strong>+ AWS IAM Connector</strong> to connect your AWS account or select GitHub, GitLab, ECR, Docker Hub, Cloudflare, or GCP above. Invalid or dummy tokens are rejected by live verification.
           </Typography>
           <Box sx={{ display: 'flex', justifyContent: 'center', gap: 1.5, flexWrap: 'wrap' }}>
-            <Button variant="outlined" onClick={() => setAwsModalOpen(true)} sx={{ borderColor: '#09090b', color: '#09090b' }}>
+            <Button variant="outlined" onClick={openNewAwsModal} sx={{ borderColor: '#09090b', color: '#09090b' }}>
               + AWS IAM Connector
             </Button>
             <Button variant="contained" onClick={() => openProviderModal('github')}>
@@ -594,6 +685,21 @@ export const Integrations: React.FC = () => {
                       Provider: <strong>{item.provider.toUpperCase()}</strong>
                     </Typography>
                     <Box sx={{ display: 'flex', gap: 0.5 }}>
+                      {item.managedBy === 'connector' &&
+                        (() => {
+                          const matchedConn = awsConnectors.find((c) => c.id === item.id);
+                          return matchedConn ? (
+                            <Tooltip title="Refresh / Edit AWS Credentials">
+                              <IconButton
+                                size="small"
+                                aria-label={`Edit ${item.name}`}
+                                onClick={() => openEditAwsModal(matchedConn)}
+                              >
+                                <EditIcon fontSize="small" sx={{ color: '#2563eb' }} />
+                              </IconButton>
+                            </Tooltip>
+                          ) : null;
+                        })()}
                       <Tooltip title="Run Live API Health Check">
                         <span>
                           <IconButton
@@ -765,12 +871,18 @@ export const Integrations: React.FC = () => {
       </Dialog>
 
       {/* AWS IAM Connector Modal */}
-      <Dialog open={awsModalOpen} onClose={() => setAwsModalOpen(false)} maxWidth="sm" fullWidth>
+      <Dialog open={awsModalOpen} onClose={closeAwsModal} maxWidth="md" fullWidth>
         <DialogTitle sx={{ bgcolor: '#09090b', color: '#ffffff', fontWeight: 700 }}>
-          Add Live AWS IAM Credentials
+          {editingAwsConnector
+            ? `Refresh / Edit AWS Connector — ${editingAwsConnector.accountName}`
+            : 'Connect AWS Account (IAM Role / Credentials)'}
         </DialogTitle>
         <DialogContent sx={{ bgcolor: '#ffffff', pt: '20px !important' }}>
-          <ConnectorForm onSubmit={handleAwsSubmit} />
+          <ConnectorForm
+            onSubmit={handleAwsSubmit}
+            existingConnector={editingAwsConnector}
+            onCancel={closeAwsModal}
+          />
         </DialogContent>
       </Dialog>
 
