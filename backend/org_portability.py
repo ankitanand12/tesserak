@@ -242,18 +242,41 @@ def export_org_bundle(
 
         aws_export: List[Dict[str, Any]] = []
         for c in aws_rows:
+            auth_method = getattr(c, "auth_method", None) or "access_key"
             if include_secrets and bundle_fernet is not None:
                 plain_secret = db_mgr.decrypt_org_str(org_id, c.secret_key_enc)
                 secret_out = _encrypt_bundle_secret(bundle_fernet, plain_secret) if plain_secret else ""
-            else:
+            elif auth_method == "access_key" or c.secret_key_enc:
                 secret_out = REDACTED_SENTINEL
+            else:
+                secret_out = ""
+
+            raw_external_id_enc = getattr(c, "external_id_enc", None)
+            if raw_external_id_enc:
+                if include_secrets and bundle_fernet is not None:
+                    plain_ext = db_mgr.decrypt_org_str(org_id, raw_external_id_enc)
+                    ext_out: Optional[str] = (
+                        _encrypt_bundle_secret(bundle_fernet, plain_ext) if plain_ext else ""
+                    )
+                else:
+                    ext_out = REDACTED_SENTINEL
+            else:
+                ext_out = None
+
             aws_export.append(
                 {
                     "id": c.id,
                     "userEmail": c.user_email,
                     "accountName": c.account_name,
+                    "authMethod": auth_method,
                     "accessKey": c.access_key,
                     "secretKey": secret_out,
+                    "roleArn": getattr(c, "role_arn", None),
+                    "externalId": ext_out,
+                    "accountId": getattr(c, "account_id", None),
+                    "clusterRoleArn": getattr(c, "cluster_role_arn", None),
+                    "nodeRoleArn": getattr(c, "node_role_arn", None),
+                    "permissionTier": getattr(c, "permission_tier", None),
                     "region": c.region,
                     "type": c.type,
                     "status": c.status,
@@ -423,11 +446,21 @@ def import_org_bundle(
         owner_email or bundle.get("exportedBy") or org_meta.get("createdBy")
     )
 
+    from connections import VALID_AUTH_METHODS, build_synthetic_access_key, is_host_role_enabled
+
     aws_items = list(data.get("awsConnections") or [])
     int_items = list(data.get("integrations") or [])
+    for item in aws_items:
+        raw_method = (item.get("authMethod") or "access_key").strip()
+        if raw_method not in VALID_AUTH_METHODS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unsupported AWS authMethod in bundle: {raw_method}",
+            )
 
     # 1. Verify passphrase and decrypt ALL secrets BEFORE touching DB
     decrypted_aws_secrets: List[Optional[str]] = []
+    decrypted_aws_external_ids: List[Optional[str]] = []
     decrypted_int_secrets: List[Optional[str]] = []
     if include_secrets:
         if not passphrase:
@@ -454,6 +487,14 @@ def import_org_bundle(
                 else:
                     decrypted_aws_secrets.append(_decrypt_bundle_secret(bundle_fernet, raw_sec))
 
+                raw_ext = item.get("externalId")
+                if not raw_ext:
+                    decrypted_aws_external_ids.append(None)
+                elif raw_ext == REDACTED_SENTINEL:
+                    decrypted_aws_external_ids.append(REDACTED_SENTINEL)
+                else:
+                    decrypted_aws_external_ids.append(_decrypt_bundle_secret(bundle_fernet, raw_ext))
+
             for item in int_items:
                 raw_sec = item.get("secretPayload")
                 if not raw_sec or raw_sec == REDACTED_SENTINEL:
@@ -464,6 +505,13 @@ def import_org_bundle(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     else:
         decrypted_aws_secrets = [None] * len(aws_items)
+        decrypted_aws_external_ids = [
+            REDACTED_SENTINEL
+            if item.get("externalId") == REDACTED_SENTINEL
+            or (isinstance(item.get("externalId"), str) and item["externalId"].startswith("bundle:v1:"))
+            else None
+            for item in aws_items
+        ]
         decrypted_int_secrets = [None] * len(int_items)
 
     db_mgr = db or get_db()
@@ -542,10 +590,50 @@ def import_org_bundle(
 
         # AWS connections
         now_iso = _utc_now_iso()
-        for item, plain_secret in zip(aws_items, decrypted_aws_secrets):
-            has_secret = plain_secret is not None and plain_secret != ""
-            sec_enc = _enc_new_org(plain_secret) if has_secret else ""
-            status = item.get("status", "connected") if has_secret else "needs_credentials"
+        for item, plain_secret, plain_ext in zip(
+            aws_items, decrypted_aws_secrets, decrypted_aws_external_ids
+        ):
+            auth_method = (item.get("authMethod") or "access_key").strip()
+            role_arn = (item.get("roleArn") or "").strip() or None
+            account_id = (item.get("accountId") or "").strip() or None
+            cluster_role_arn = (item.get("clusterRoleArn") or "").strip() or None
+            node_role_arn = (item.get("nodeRoleArn") or "").strip() or None
+            permission_tier = (item.get("permissionTier") or "").strip() or None
+            resolved_access_key = build_synthetic_access_key(
+                auth_method,
+                account_id=account_id,
+                role_arn=role_arn,
+                access_key=item.get("accessKey"),
+            )
+
+            ext_redacted = plain_ext == REDACTED_SENTINEL or item.get("externalId") == REDACTED_SENTINEL
+            has_ext = plain_ext is not None and plain_ext != "" and not ext_redacted
+            ext_enc = _enc_new_org(plain_ext) if has_ext else None
+
+            if auth_method == "access_key":
+                has_secret = plain_secret is not None and plain_secret != ""
+                sec_enc = _enc_new_org(plain_secret) if has_secret else ""
+                status = item.get("status", "connected") if has_secret else "needs_credentials"
+            elif auth_method == "iam_role":
+                sec_enc = ""
+                status = (
+                    item.get("status", "connected")
+                    if (role_arn and not ext_redacted)
+                    else "needs_credentials"
+                )
+            elif auth_method == "oidc_role":
+                sec_enc = ""
+                # Imported org gets a new org_id, so the OIDC sub claim
+                # (org:<org_id>:aws:<account_id>) changes and trust must be re-verified.
+                status = "needs_credentials"
+            elif auth_method == "host_role":
+                sec_enc = ""
+                ext_enc = None
+                status = item.get("status", "connected") if is_host_role_enabled() else "needs_credentials"
+            else:
+                sec_enc = ""
+                status = "needs_credentials"
+
             conn_type = item.get("type") or "aws"
             new_conn_id = f"{conn_type}_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}"
             session.add(
@@ -554,10 +642,17 @@ def import_org_bundle(
                     org_id=new_org_id,
                     user_email=normalize_email(item.get("userEmail") or resolved_owner),
                     account_name=item.get("accountName") or "AWS Account",
-                    access_key=(item.get("accessKey") or "").strip(),
+                    access_key=resolved_access_key,
                     secret_key_enc=sec_enc,
                     region=item.get("region"),
                     type=conn_type,
+                    auth_method=auth_method,
+                    role_arn=role_arn,
+                    external_id_enc=ext_enc,
+                    account_id=account_id,
+                    cluster_role_arn=cluster_role_arn,
+                    node_role_arn=node_role_arn,
+                    permission_tier=permission_tier,
                     status=status,
                     created_at=item.get("createdAt") or now_iso,
                     last_updated=item.get("lastUpdated") or now_iso,

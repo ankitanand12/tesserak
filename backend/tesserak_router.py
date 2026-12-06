@@ -344,21 +344,53 @@ async def _load_aws_connectors_as_integrations(
     )
     out: List[Dict[str, Any]] = []
     for c in conns:
-        ak = c.accessKey or ""
-        masked = f"{ak[:4]}••••••••{ak[-4:]}" if len(ak) >= 8 else "Configured"
+        region = getattr(c, "region", None) or "us-east-1"
+        auth_method = (getattr(c, "authMethod", "access_key") or "access_key").strip()
+        role_arn = (getattr(c, "roleArn", None) or "").strip()
+        account_id = (getattr(c, "accountId", None) or "").strip()
+        ak = (getattr(c, "accessKey", "") or "").strip()
+
+        if auth_method == "iam_role":
+            scope = f"Region: {region} · IAM Role AssumeRole"
+            if account_id:
+                scope = f"{scope} ({account_id})"
+            hint = role_arn or ak or "IAM Role"
+        elif auth_method == "oidc_role":
+            scope = f"Region: {region} · OIDC Web Identity"
+            if account_id:
+                scope = f"{scope} ({account_id})"
+            hint = role_arn or ak or "OIDC Role"
+        elif auth_method == "host_role":
+            scope = f"Region: {region} · Host / Instance Role"
+            hint = f"host:{account_id}" if account_id else (ak or "Host Role")
+        else:
+            scope = f"Region: {region} · AWS IAM Key"
+            if len(ak) >= 8:
+                hint = f"{ak[:4]}••••••••{ak[-4:]}"
+            elif ak:
+                hint = "••••••••"
+            else:
+                hint = "Configured"
+
+        meta: Dict[str, Any] = {"region": region, "authMethod": auth_method}
+        if account_id:
+            meta["accountId"] = account_id
+        if role_arn:
+            meta["roleArn"] = role_arn
+
         out.append(
             {
                 "id": c.id,
                 "name": c.accountName,
                 "provider": "aws",
                 "category": "cloud",
-                "scope": f"Region: {c.region or 'us-east-1'} · AWS IAM STS",
-                "credentialHint": masked,
+                "scope": scope,
+                "credentialHint": hint,
                 "status": c.status,
                 "lastCheckedAt": c.lastUpdated,
                 "latencyMs": 0,
                 "managedBy": "connector",
-                "metadata": {"region": c.region or "us-east-1"},
+                "metadata": meta,
             }
         )
     return out
@@ -375,6 +407,7 @@ class IntegrationCreate(BaseModel):
     accessKey: Optional[str] = None
     secretKey: Optional[str] = None
     region: Optional[str] = None
+    useActiveAws: Optional[bool] = None
 
 
 class GuardrailRuleCreate(BaseModel):
@@ -862,6 +895,7 @@ async def create_integration(payload: IntegrationCreate, request: Request):
             connection_manager=connection_manager,
             user_email=tenant.user_email,
             org_id=tenant.org_id,
+            use_active_connector=payload.useActiveAws,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -934,6 +968,7 @@ async def test_integration(integration_id: str, request: Request):
             connection_manager=connection_manager,
             user_email=tenant.user_email,
             org_id=tenant.org_id,
+            use_active_connector=True if sp.get("useActiveConnector") else None,
         )
 
         def _mark_ok():
@@ -949,6 +984,8 @@ async def test_integration(integration_id: str, request: Request):
                 if not row:
                     return None
                 row.status = "connected"
+                row.scope = verified["scope"]
+                row.credential_hint = verified["credentialHint"]
                 row.last_checked_at = utc_now_iso()
                 row.latency_ms = int(verified["latencyMs"])
                 row.metadata_json = verified.get("metadata", {})

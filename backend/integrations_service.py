@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
+import asyncio
 import base64
+import inspect
 import json
 import os
 import subprocess
@@ -13,6 +15,8 @@ import urllib.parse
 import urllib.request
 
 import boto3
+
+from connections import resolve_connection_credentials_sync
 
 
 def utc_now_iso() -> str:
@@ -105,6 +109,7 @@ async def verify_integration_credentials(
     connection_manager: Any = None,
     user_email: str = "",
     org_id: Optional[str] = None,
+    use_active_connector: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Validate credentials directly against the real external provider API or AWS SDK.
@@ -290,32 +295,106 @@ async def verify_integration_credentials(
         ak = (access_key or "").strip()
         sk = (secret_key or "").strip()
         reg = (region or "").strip()
+        inherit_connector = bool(use_active_connector) or (use_active_connector is None and not (ak and sk))
 
-        if not (ak and sk) and connection_manager is not None and user_email:
+        conn = None
+        if inherit_connector and connection_manager is not None and user_email:
             conn = (
                 await connection_manager.get_active_connection(user_email, org_id=org_id)
                 if org_id is not None
                 else await connection_manager.get_active_connection(user_email)
             )
-            if conn:
-                ak = conn.accessKey
-                sk = conn.secretKey
-                reg = reg or conn.region or "us-east-1"
 
-        if not ak or not sk:
+        if inherit_connector:
+            if not conn:
+                raise ValueError(
+                    "AWS Access Key + Secret Key are required (or connect an AWS IAM account first)."
+                )
+            reg = reg or getattr(conn, "region", None) or "us-east-1"
+        elif not ak or not sk:
             raise ValueError(
                 "AWS Access Key + Secret Key are required (or connect an AWS IAM account first)."
             )
-        reg = reg or "us-east-1"
+        else:
+            reg = reg or "us-east-1"
+
+        effective_org = (org_id or getattr(conn, "orgId", None) or "").strip() or None
         start = time.perf_counter()
         try:
-            session = boto3.Session(
-                aws_access_key_id=ak,
-                aws_secret_access_key=sk,
-                region_name=reg,
-            )
+            if inherit_connector:
+                if hasattr(connection_manager, "resolve_credentials"):
+                    try:
+                        resolve_kwargs: Dict[str, Any] = {"region": reg}
+                        try:
+                            sig = inspect.signature(connection_manager.resolve_credentials)
+                            if "org_id" in sig.parameters or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in sig.parameters.values()
+                            ):
+                                resolve_kwargs["org_id"] = effective_org
+                        except (TypeError, ValueError):
+                            pass
+                        creds = await connection_manager.resolve_credentials(conn, **resolve_kwargs)
+                    except ValueError:
+                        creds = await asyncio.to_thread(
+                            resolve_connection_credentials_sync,
+                            conn,
+                            region=reg,
+                            connection_manager=connection_manager,
+                            allow_raw_fallback=True,
+                            org_id=effective_org,
+                        )
+                else:
+                    creds = await asyncio.to_thread(
+                        resolve_connection_credentials_sync,
+                        conn,
+                        region=reg,
+                        connection_manager=connection_manager,
+                        allow_raw_fallback=True,
+                        org_id=effective_org,
+                    )
+                reg = creds.region or reg
+                session_kwargs: Dict[str, Any] = {"region_name": reg}
+                if creds.access_key is not None:
+                    session_kwargs["aws_access_key_id"] = creds.access_key
+                if creds.secret_key is not None:
+                    session_kwargs["aws_secret_access_key"] = creds.secret_key
+                if creds.session_token:
+                    session_kwargs["aws_session_token"] = creds.session_token
+                auth_method = creds.auth_method
+                if auth_method == "access_key" and getattr(conn, "accessKey", ""):
+                    credential_hint = mask_secret(conn.accessKey)
+                elif auth_method in ("iam_role", "oidc_role"):
+                    role_arn = (getattr(conn, "roleArn", None) or "").strip()
+                    role_name = role_arn.rsplit("/", 1)[-1] if "/" in role_arn else role_arn
+                    credential_hint = (
+                        f"Inherited ({auth_method}: {role_name})"
+                        if role_name
+                        else f"Inherited ({auth_method})"
+                    )
+                elif auth_method == "host_role":
+                    credential_hint = "Inherited (host_role)"
+                else:
+                    credential_hint = "Inherited from AWS IAM"
+                secret_payload: Dict[str, Any] = {"useActiveConnector": True, "region": reg}
+            else:
+                session_kwargs = {
+                    "aws_access_key_id": ak,
+                    "aws_secret_access_key": sk,
+                    "region_name": reg,
+                }
+                auth_method = "access_key"
+                credential_hint = mask_secret(ak)
+                secret_payload = {"accessKey": ak, "secretKey": sk, "region": reg}
+
+            session = boto3.Session(**session_kwargs)
             account_id = session.client("sts").get_caller_identity()["Account"]
-            metadata: Dict[str, Any] = {"accountId": account_id, "region": reg}
+            metadata: Dict[str, Any] = {
+                "accountId": account_id,
+                "region": reg,
+                "authMethod": auth_method,
+                "inheritedConnector": inherit_connector,
+            }
 
             if prov == "aws-ecr":
                 repos_resp = session.client("ecr").describe_repositories(maxResults=25)
@@ -336,10 +415,10 @@ async def verify_integration_credentials(
 
         return {
             "scope": resolved_scope,
-            "credentialHint": mask_secret(ak),
+            "credentialHint": credential_hint,
             "latencyMs": latency,
             "metadata": metadata,
-            "secretPayload": {"accessKey": ak, "secretKey": sk, "region": reg},
+            "secretPayload": secret_payload,
         }
 
     raise ValueError(f"Unsupported integration provider '{provider}'. Supported: github, gitlab, aws-ecr, aws-secrets, dockerhub, cloudflare, gcp.")

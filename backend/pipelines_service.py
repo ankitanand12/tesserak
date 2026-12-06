@@ -16,6 +16,8 @@ import urllib.parse
 
 import boto3
 
+from connections import ResolvedAwsCredentials, resolve_connection_credentials_sync
+
 
 def _utc_now() -> str:
     return datetime.utcnow().isoformat() + "Z"
@@ -26,6 +28,9 @@ def _cli_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + env.get("PATH", "")
     env["GIT_TERMINAL_PROMPT"] = "0"
     if extra:
+        if "AWS_ACCESS_KEY_ID" in extra and "AWS_SESSION_TOKEN" not in extra:
+            env.pop("AWS_SESSION_TOKEN", None)
+            env.pop("AWS_SECURITY_TOKEN", None)
         env.update(extra)
     return env
 
@@ -94,15 +99,50 @@ async def list_deployable_clusters(
     )
     if conn:
         try:
+            effective_org = (org_id or getattr(conn, "orgId", None) or "").strip() or None
             region = conn.region or "us-east-1"
-            eks = boto3.client(
-                "eks",
-                aws_access_key_id=conn.accessKey,
-                aws_secret_access_key=conn.secretKey,
-                region_name=region,
-            )
+            if hasattr(connection_manager, "resolve_credentials"):
+                try:
+                    resolve_kwargs: Dict[str, Any] = {"region": region}
+                    try:
+                        sig = inspect.signature(connection_manager.resolve_credentials)
+                        if "org_id" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        ):
+                            resolve_kwargs["org_id"] = effective_org
+                    except (TypeError, ValueError):
+                        pass
+                    creds = await connection_manager.resolve_credentials(conn, **resolve_kwargs)
+                except ValueError:
+                    creds = await asyncio.to_thread(
+                        resolve_connection_credentials_sync,
+                        conn,
+                        region=region,
+                        connection_manager=connection_manager,
+                        allow_raw_fallback=True,
+                        org_id=effective_org,
+                    )
+            else:
+                creds = await asyncio.to_thread(
+                    resolve_connection_credentials_sync,
+                    conn,
+                    region=region,
+                    connection_manager=connection_manager,
+                    allow_raw_fallback=True,
+                    org_id=effective_org,
+                )
+            resolved_region = creds.region or region
+            client_kwargs: Dict[str, Any] = {"region_name": resolved_region}
+            if creds.access_key is not None:
+                client_kwargs["aws_access_key_id"] = creds.access_key
+            if creds.secret_key is not None:
+                client_kwargs["aws_secret_access_key"] = creds.secret_key
+            if creds.session_token:
+                client_kwargs["aws_session_token"] = creds.session_token
+            eks = boto3.client("eks", **client_kwargs)
             for name in eks.list_clusters().get("clusters", []):
-                targets.append({"id": f"eks:{name}", "name": name, "type": "aws-eks", "region": region})
+                targets.append({"id": f"eks:{name}", "name": name, "type": "aws-eks", "region": resolved_region})
         except Exception:
             pass
 
@@ -199,29 +239,53 @@ users:
 """
 
 
-def build_eks_cli_env(conn: Any, kubeconfig_path: Path, region: Optional[str] = None) -> Dict[str, str]:
+def build_eks_cli_env(
+    conn: Any,
+    kubeconfig_path: Path,
+    region: Optional[str] = None,
+    *,
+    resolved_creds: Optional[ResolvedAwsCredentials] = None,
+) -> Dict[str, str]:
     resolved_region = region or getattr(conn, "region", None) or "us-east-1"
-    return {
+    creds = resolved_creds or resolve_connection_credentials_sync(
+        conn,
+        region=resolved_region,
+        allow_raw_fallback=True,
+    )
+    env: Dict[str, str] = {
         "KUBECONFIG": str(kubeconfig_path),
-        "AWS_ACCESS_KEY_ID": conn.accessKey,
-        "AWS_SECRET_ACCESS_KEY": conn.secretKey,
-        "AWS_DEFAULT_REGION": resolved_region,
+        "AWS_DEFAULT_REGION": creds.region or resolved_region,
     }
+    if creds.access_key is not None:
+        env["AWS_ACCESS_KEY_ID"] = creds.access_key
+    if creds.secret_key is not None:
+        env["AWS_SECRET_ACCESS_KEY"] = creds.secret_key
+    if creds.session_token:
+        env["AWS_SESSION_TOKEN"] = creds.session_token
+    return env
 
 
 def _write_eks_kubeconfig(conn: Any, cluster_name: str, dest: Path) -> Dict[str, str]:
-    region = conn.region or "us-east-1"
-    eks = boto3.client(
-        "eks",
-        aws_access_key_id=conn.accessKey,
-        aws_secret_access_key=conn.secretKey,
-        region_name=region,
+    region = getattr(conn, "region", None) or "us-east-1"
+    creds = resolve_connection_credentials_sync(
+        conn,
+        region=region,
+        allow_raw_fallback=True,
     )
+    resolved_region = creds.region or region
+    client_kwargs: Dict[str, Any] = {"region_name": resolved_region}
+    if creds.access_key is not None:
+        client_kwargs["aws_access_key_id"] = creds.access_key
+    if creds.secret_key is not None:
+        client_kwargs["aws_secret_access_key"] = creds.secret_key
+    if creds.session_token:
+        client_kwargs["aws_session_token"] = creds.session_token
+    eks = boto3.client("eks", **client_kwargs)
     cluster = eks.describe_cluster(name=cluster_name)["cluster"]
     endpoint = cluster["endpoint"]
     ca_data = cluster["certificateAuthority"]["data"]
-    dest.write_text(build_eks_kubeconfig_yaml(cluster_name, endpoint, ca_data, region))
-    return build_eks_cli_env(conn, dest, region)
+    dest.write_text(build_eks_kubeconfig_yaml(cluster_name, endpoint, ca_data, resolved_region))
+    return build_eks_cli_env(conn, dest, resolved_region, resolved_creds=creds)
 
 
 def _parse_applied_workloads(apply_out: str) -> Tuple[List[str], List[str]]:

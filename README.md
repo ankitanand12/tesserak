@@ -34,7 +34,7 @@ Tesserak is a full-stack Kubernetes and AWS cloud internal developer platform (I
 
 ### 5. Guardrails, Integrations & Safety Confirmations
 - **Guardrails (`/guardrails`)**: Policy rule management and resource approval workflows (`tesserak_router.py`).
-- **Integrations (`/integrations`)**: AWS IAM connectors and third-party tool connections stored in PostgreSQL (`AwsConnectionRecord`, `IntegrationRecord`) with Fernet-based secret encryption.
+- **Integrations (`/integrations`)**: Multi-method AWS connectors (`IAM Role` cross-account `sts:AssumeRole` with CloudFormation stack onboarding via `tesserak-aws-role.yml`, `OIDC Keyless` RS256 web-identity federation, direct `Access Keys`, and opt-in `Host / EC2 Instance Profile`) plus third-party tool connections stored in PostgreSQL (`AwsConnectionRecord`, `IntegrationRecord`) with per-org DEK Fernet encryption and `ConnectionPublic` secret redaction.
 - **Safe Destructive Actions (`ConfirmDeleteDialog`)**: Consistent confirmation dialog across cluster, nodegroup, pipeline, resource, connector, and integration deletions.
 - **Authentication & Clean URLs**: Auth0 SSO integration (`@auth0/auth0-react` / `auth0-fastapi-api`) plus individual/organization email workspace sign-in, routed cleanly with React Router `BrowserRouter`.
 
@@ -70,8 +70,10 @@ python -m org_portability import <bundle.json> [--passphrase ...] [--owner ...] 
 ```text
 tesserak/
 ├── .dockerignore
-├── .env.docker.example          # Docker Compose env template (local & EC2)
+├── .env.docker.example          # Docker Compose env template (local & public HTTPS)
+├── Caddyfile                    # Caddy auto-HTTPS reverse proxy for public domain deployment
 ├── docker-compose.yml           # postgres, optional redis (--profile scale), backend, frontend
+├── docker-compose.prod.yml      # Production Caddy HTTPS overlay (ports 80/443)
 ├── README.md
 ├── PROJECT_CONTEXT.md
 ├── GEMINI.md
@@ -83,7 +85,10 @@ tesserak/
 │   ├── main.py                  # FastAPI entry point, EKS/VPC/Catalog APIs
 │   ├── tesserak_router.py       # Overview, Resources, Guardrails, Approvals, Pipelines APIs
 │   ├── db.py                    # SQLAlchemy models & PostgreSQL DatabaseManager
-│   ├── connections.py           # AWS IAM connector storage, STS validation, catalog lookup
+│   ├── connections.py           # Multi-method AWS connectors, STS resolution/caching & CFN metadata
+│   ├── aws_oidc.py              # Built-in RS256 OIDC Identity Provider & JWKS discovery
+│   ├── templates/
+│   │   └── tesserak-aws-role.yml # Parameterized IAM-only CloudFormation onboarding stack
 │   ├── auth.py                  # Auth0 / user session identity resolution
 │   ├── org_context.py           # TenantContext, X-Org-Id resolution & /api/orgs CRUD
 │   ├── org_portability.py       # tesserak.org.bundle/v1 workspace export/import API & CLI
@@ -95,13 +100,14 @@ tesserak/
 │   ├── integrations_service.py  # Platform integrations service
 │   ├── migrate_json_to_pg.py    # Legacy JSON-to-PostgreSQL migration utility
 │   ├── test_fixes.py            # Backend unit & regression tests
+│   ├── test_aws_auth_methods.py # Multi-method AWS auth, CFN, OIDC & gating tests
 │   ├── test_multitenant_orgs.py # Multi-tenant orgs, DEK & portability tests
 │   ├── test_rbac_policies.py    # RBAC policy engine, route enforcement & Terminal Pod RBAC tests
 │   ├── requirements.txt
 │   └── .env.example
 └── frontend/
     ├── Dockerfile               # Multi-stage node:20-alpine build -> nginx:1.27-alpine runtime
-    ├── nginx.conf               # Reverse proxy (/api/, /clusters SPA vs API, SSE/WS, /runtime-config.js)
+    ├── nginx.conf               # Reverse proxy (/.well-known/, /api/, /clusters SPA vs API, SSE/WS, /runtime-config.js)
     ├── docker-entrypoint.sh     # Runtime config generator for window.__TESSERAK_CONFIG__
     ├── package.json
     ├── tsconfig.json
@@ -157,10 +163,15 @@ docker compose --profile scale up -d --build
 ### Runtime Config Injection (`/runtime-config.js`)
 The frontend container injects `window.__TESSERAK_CONFIG__` into `/usr/share/nginx/html/runtime-config.js` at startup via `frontend/docker-entrypoint.sh` (served with `Cache-Control: no-store, no-cache, must-revalidate` and loaded before the React bundle in `frontend/public/index.html`). `frontend/src/config/api.ts` (`getApiBaseUrl`, `getRuntimeAuth0Config`) and `frontend/src/auth/AuthContext.tsx` read `TESSERAK_API_URL`, `TESSERAK_AUTH0_DOMAIN`, `TESSERAK_AUTH0_CLIENT_ID`, and `TESSERAK_AUTH0_AUDIENCE` dynamically at boot (falling back to `REACT_APP_*` when unset), so a single image works across localhost and EC2 without rebuilding.
 
-### Amazon EC2 Deployment Notes
-1. Generate a strong `TESSERAK_SESSION_SECRET` (`openssl rand -hex 32`) and `POSTGRES_PASSWORD` in `.env`.
-2. Set `FRONTEND_URL` and `CORS_ALLOWED_ORIGINS` to your EC2 public DNS/domain (e.g. `https://tesserak.example.com` or `http://<EC2_PUBLIC_IP>:3000`), and leave `TESSERAK_API_URL` empty to route API, SSE, and WebSocket traffic through Nginx on the same origin.
-3. If using Auth0, configure `TESSERAK_AUTH0_DOMAIN`, `TESSERAK_AUTH0_CLIENT_ID`, `TESSERAK_AUTH0_AUDIENCE`, `AUTH0_DOMAIN`, and `AUTH0_AUDIENCE` in `.env` and add your EC2 origin to Auth0 Allowed Callback/Logout/Web Origins.
+### Public HTTPS Deployment (GCP / EC2 + Custom Domain)
+1. Configure a DNS `A` record for your subdomain (e.g., `app.technophilesworld.com`) pointing to your VM's static public IP, and allow inbound TCP ports `80` and `443` in your cloud firewall (keep `3000`, `8000`, and `5432` closed externally).
+2. Generate a strong `TESSERAK_SESSION_SECRET` (`openssl rand -hex 32`) and `POSTGRES_PASSWORD` in `.env`, set `FRONTEND_BIND_ADDR=127.0.0.1` and `BACKEND_BIND_ADDR=127.0.0.1`, and set `DOMAIN`, `ACME_EMAIL`, `FRONTEND_URL`, `CORS_ALLOWED_ORIGINS`, and `TESSERAK_OIDC_ISSUER_URL` to your HTTPS origin (`https://app.technophilesworld.com`). Leave `TESSERAK_API_URL` empty to route API, SSE, OIDC, and WebSocket traffic through Nginx + Caddy on the same origin.
+3. If using Auth0, configure `TESSERAK_AUTH0_DOMAIN`, `TESSERAK_AUTH0_CLIENT_ID`, `TESSERAK_AUTH0_AUDIENCE`, `AUTH0_DOMAIN`, and `AUTH0_AUDIENCE` in `.env` and add `https://app.technophilesworld.com` to Auth0 Allowed Callback/Logout/Web Origins & CORS.
+4. Start the stack with the Caddy HTTPS overlay (`docker-compose.prod.yml`):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+```
 
 ---
 
@@ -179,6 +190,8 @@ Key backend variables (`backend/.env`):
 - `DATABASE_URL`: PostgreSQL connection string (defaults to `postgresql://tesserak:tesserak123@localhost:5432/tesserak`).
 - `TESSERAK_ENCRYPTION_KEY`: Optional custom Fernet key for encrypting stored AWS/integration secrets.
 - `TESSERAK_CATALOG_AWS_ACCESS_KEY_ID`, `TESSERAK_CATALOG_AWS_SECRET_ACCESS_KEY`, `TESSERAK_CATALOG_AWS_REGION`: Optional read-only IAM credentials used for global AWS catalog endpoints (`eks-versions`, `addon-versions`, `eks-ami`, `eks-instance-types`).
+- `TESSERAK_ASSUME_ROLE_ACCESS_KEY_ID`, `TESSERAK_ASSUME_ROLE_SECRET_ACCESS_KEY`, `TESSERAK_ASSUME_ROLE_SESSION_TOKEN`, `TESSERAK_DEFAULT_AWS_REGION`: Optional base AWS caller credentials and default region for cross-account `sts:AssumeRole` connectors (`iam_role`).
+- `TESSERAK_CFN_TEMPLATE_S3_URL`, `TESSERAK_OIDC_ISSUER_URL`, `TESSERAK_ENABLE_HOST_ROLE`: Optional HTTPS S3 CloudFormation Quick-Create URL for `tesserak-aws-role.yml`, public HTTPS OIDC issuer URL (no trailing slash) for `oidc_role`, and explicit opt-in flag (`false` by default) for `host_role` connectors.
 - `AUTH0_DOMAIN`, `AUTH0_AUDIENCE`: Optional Auth0 API verification settings.
 - `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, `SMTP_USE_TLS`: Optional SMTP settings for sending 6-digit email signup OTP codes (when `SMTP_HOST` is unset locally, the UI displays a preview OTP code for development).
 - `CORS_ALLOWED_ORIGINS`, `FRONTEND_URL`, `CORS_ALLOW_ORIGIN_REGEX`: Optional CORS settings when accessing Tesserak from forwarded VS Code DevTunnels, custom frontend domains, or reverse proxies.
@@ -251,7 +264,9 @@ CI=true npm test -- --watchAll=false
 | `GET /api/aws/zones/{account_id}/{region}` | Availability Zones in account/region |
 | `GET /api/aws/subnets/{account_id}/{region}/{vpc_id}` | Subnets for a VPC |
 | `POST /api/vpc` | Create VPC + subnets + Internet Gateway |
-| `POST /api/connections` / `GET /api/connections` / `POST /api/connections/test` / `DELETE /api/connections/{connection_id}` | Manage and test AWS IAM connectors |
+| `GET /.well-known/openid-configuration` / `GET /.well-known/jwks.json` | Public OIDC discovery & RS256 JWKS for AWS IAM Web Identity Federation |
+| `GET /api/connections/onboarding-config` / `oidc-bundle` / `cloudformation-template` | Guided IAM Role & OIDC onboarding metadata, static OIDC bundle, and CFN YAML download |
+| `POST /api/connections` / `GET /api/connections` / `PATCH /api/connections/{connection_id}` / `POST /api/connections/test` / `GET /api/connections/status` / `DELETE /api/connections/{connection_id}` | Manage and test multi-method AWS connectors (`ConnectionPublic`) |
 | `GET /clusters` / `POST /clusters` / `GET /clusters/{cluster_name}` / `POST /clusters/{cluster_name}/sync` / `DELETE /clusters/{cluster_name}` | EKS cluster CRUD, reconciliation, and 7-day soft-delete audit list |
 | `POST /clusters/{cluster_name}/nodegroups` / `PATCH /clusters/{cluster_name}/nodegroups/{nodegroup_name}` / `DELETE /clusters/{cluster_name}/nodegroups/{nodegroup_name}` | Managed node group creation, scaling, and deletion |
 | `POST /clusters/{cluster_name}/pods/{namespace}/{pod_name}/restart` / `DELETE /clusters/{cluster_name}/pods/{namespace}/{pod_name}` / `GET /clusters/{cluster_name}/pods/{namespace}/{pod_name}/events` | Restart, delete, or stream live Kubernetes events for a pod in an EKS cluster |

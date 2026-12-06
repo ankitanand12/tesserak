@@ -195,6 +195,18 @@ class AwsConnectionRecord(Base):
     status = Column(String(32), nullable=False, default="connected")
     created_at = Column(String(64), nullable=False)
     last_updated = Column(String(64), nullable=False)
+    auth_method = Column(
+        String(32),
+        nullable=False,
+        default="access_key",
+        server_default=text("'access_key'"),
+    )
+    role_arn = Column(String(512), nullable=True)
+    external_id_enc = Column(Text, nullable=True)
+    account_id = Column(String(32), nullable=True, index=True)
+    cluster_role_arn = Column(String(512), nullable=True)
+    node_role_arn = Column(String(512), nullable=True)
+    permission_tier = Column(String(32), nullable=True)
 
 
 class ClusterStateRecord(Base):
@@ -574,6 +586,9 @@ class DatabaseManager:
                         with self.engine.begin() as conn:
                             conn.execute(text(f'CREATE INDEX IF NOT EXISTS "ix_{tbl}_org_id" ON "{tbl}" (org_id)'))
 
+                # 1b. Add Phase 1 AWS auth-method columns & indexes idempotently
+                self._migrate_aws_connections_schema(insp, table_names)
+
                 # 2. Gather distinct normalized user emails across UserRecord and all tenant tables
                 distinct_emails: set[str] = set()
                 with self.engine.connect() as conn:
@@ -684,7 +699,11 @@ class DatabaseManager:
 
                 # 5. Re-encrypt enc:v1: secrets to enc:v2: using each row's org DEK
                 master_fernet = self._fernet()
-                for tbl, col in (("aws_connections", "secret_key_enc"), ("integrations", "secret_payload_enc")):
+                for tbl, col in (
+                    ("aws_connections", "secret_key_enc"),
+                    ("aws_connections", "external_id_enc"),
+                    ("integrations", "secret_payload_enc"),
+                ):
                     if tbl not in table_names:
                         continue
                     with self.engine.begin() as conn:
@@ -716,6 +735,31 @@ class DatabaseManager:
             finally:
                 self._in_migration = False
                 self._initializing_schema = prev_init
+
+    def _migrate_aws_connections_schema(self, insp: Any, table_names: set[str]) -> None:
+        if "aws_connections" not in table_names:
+            return
+        cols = {c["name"] for c in insp.get_columns("aws_connections")}
+        column_ddl = (
+            ("auth_method", "VARCHAR(32) NOT NULL DEFAULT 'access_key'"),
+            ("role_arn", "VARCHAR(512)"),
+            ("external_id_enc", "TEXT"),
+            ("account_id", "VARCHAR(32)"),
+            ("cluster_role_arn", "VARCHAR(512)"),
+            ("node_role_arn", "VARCHAR(512)"),
+            ("permission_tier", "VARCHAR(32)"),
+        )
+        for col_name, col_def in column_ddl:
+            if col_name not in cols:
+                with self.engine.begin() as conn:
+                    conn.execute(text(f'ALTER TABLE "aws_connections" ADD COLUMN {col_name} {col_def}'))
+        indexes = insp.get_indexes("aws_connections")
+        has_acct_idx = any((ix.get("column_names") or []) == ["account_id"] for ix in indexes)
+        if not has_acct_idx:
+            with self.engine.begin() as conn:
+                conn.execute(
+                    text('CREATE INDEX IF NOT EXISTS "ix_aws_connections_account_id" ON "aws_connections" (account_id)')
+                )
 
     def _migrate_constraints_postgresql(self, insp: Any, table_names: set[str]) -> None:
         with self.engine.begin() as conn:
@@ -790,6 +834,13 @@ class DatabaseManager:
                                 status VARCHAR(32) NOT NULL,
                                 created_at VARCHAR(64) NOT NULL,
                                 last_updated VARCHAR(64) NOT NULL,
+                                auth_method VARCHAR(32) NOT NULL DEFAULT 'access_key',
+                                role_arn VARCHAR(512),
+                                external_id_enc TEXT,
+                                account_id VARCHAR(32),
+                                cluster_role_arn VARCHAR(512),
+                                node_role_arn VARCHAR(512),
+                                permission_tier VARCHAR(32),
                                 PRIMARY KEY (id),
                                 CONSTRAINT uq_aws_conn_org_type_key UNIQUE (org_id, type, access_key)
                             )
@@ -801,11 +852,16 @@ class DatabaseManager:
                             """
                             INSERT INTO aws_connections_new (
                                 id, org_id, user_email, account_name, access_key,
-                                secret_key_enc, region, type, status, created_at, last_updated
+                                secret_key_enc, region, type, status, created_at, last_updated,
+                                auth_method, role_arn, external_id_enc, account_id,
+                                cluster_role_arn, node_role_arn, permission_tier
                             )
                             SELECT
                                 id, org_id, user_email, account_name, access_key,
-                                secret_key_enc, region, type, status, created_at, last_updated
+                                secret_key_enc, region, type, status, created_at, last_updated,
+                                COALESCE(NULLIF(TRIM(auth_method), ''), 'access_key'),
+                                role_arn, external_id_enc, account_id,
+                                cluster_role_arn, node_role_arn, permission_tier
                             FROM aws_connections
                             """
                         )
@@ -814,6 +870,7 @@ class DatabaseManager:
                     conn.execute(text("ALTER TABLE aws_connections_new RENAME TO aws_connections"))
                     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_aws_connections_org_id ON aws_connections (org_id)"))
                     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_aws_connections_user_email ON aws_connections (user_email)"))
+                    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_aws_connections_account_id ON aws_connections (account_id)"))
 
         if "cluster_states" in table_names:
             uqs = insp.get_unique_constraints("cluster_states")

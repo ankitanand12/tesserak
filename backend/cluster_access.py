@@ -49,7 +49,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.exc import SQLAlchemyError
 
 import auth
-from connections import ConnectionManager, get_boto_client
+from connections import ConnectionManager, get_boto_client, resolve_connection_credentials_sync
 from db import (
     MetadataCacheRecord,
     OrgMembershipRecord,
@@ -746,17 +746,39 @@ async def _resolve_connector_org_id(request: Request, user_email: str) -> Option
     return await asyncio.to_thread(_resolve_sync)
 
 
+def _connector_identity_key(connection: Any) -> str:
+    conn_id = str(getattr(connection, "id", "") or "").strip()
+    auth_method = str(getattr(connection, "authMethod", "access_key") or "access_key").strip()
+    role_arn = str(getattr(connection, "roleArn", None) or "").strip()
+    ak = str(getattr(connection, "accessKey", "") or "").strip()
+    acct = str(getattr(connection, "accountId", None) or "").strip()
+    if conn_id or role_arn or auth_method != "access_key":
+        return "|".join((conn_id, auth_method, role_arn, ak or acct))
+    return ak
+
+
+def _resolve_connector_credentials(connection: Any, region: str):
+    return resolve_connection_credentials_sync(
+        connection,
+        region=region,
+        connection_manager=_CONNECTOR_MANAGER,
+        allow_raw_fallback=True,
+    )
+
+
 def _describe_eks_cluster_cached(connection: Any, account_id: str, region: str, cluster_name: str) -> dict:
-    key = (connection.accessKey, account_id, region, cluster_name)
+    key = (_connector_identity_key(connection), account_id, region, cluster_name)
     now = time.monotonic()
     cached = _DESCRIBE_CACHE.get(key)
     if cached and cached[0] > now:
         return cached[1]
+    creds = _resolve_connector_credentials(connection, region)
     eks = get_boto_client(
         "eks",
-        access_key=connection.accessKey,
-        secret_key=connection.secretKey,
-        region=region,
+        access_key=creds.access_key,
+        secret_key=creds.secret_key,
+        session_token=creds.session_token,
+        region=creds.region or region,
         config=_EKS_BOTO_CONFIG,
     )
     try:
@@ -839,11 +861,13 @@ async def _list_connector_clusters(
         return []
 
     def _scan_region(account_id: str, conn: Any, reg: str) -> list[dict]:
+        creds = _resolve_connector_credentials(conn, reg)
         eks = get_boto_client(
             "eks",
-            access_key=conn.accessKey,
-            secret_key=conn.secretKey,
-            region=reg,
+            access_key=creds.access_key,
+            secret_key=creds.secret_key,
+            session_token=creds.session_token,
+            region=creds.region or reg,
             config=_EKS_BOTO_CONFIG,
         )
         rows = []
@@ -916,15 +940,24 @@ def _build_connector_connection(connection: Any, region: str, cluster_name: str,
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     tls.minimum_version = ssl.TLSVersion.TLSv1_2
     tls.load_verify_locations(cadata=der)
+    creds = _resolve_connector_credentials(connection, region)
     regional_sts = f"https://sts.{region}.amazonaws.com"
     req = AWSRequest(
         method="GET",
         url=regional_sts + "/?Action=GetCallerIdentity&Version=2011-06-15",
         headers={"x-k8s-aws-id": cluster_name},
     )
-    SigV4QueryAuth(Credentials(connection.accessKey, connection.secretKey), "sts", region, expires=60).add_auth(req)
+    SigV4QueryAuth(
+        Credentials(creds.access_key, creds.secret_key, creds.session_token),
+        "sts",
+        region,
+        expires=60,
+    ).add_auth(req)
     signed = base64.urlsafe_b64encode(req.url.encode("ascii")).rstrip(b"=").decode("ascii")
-    return _Connection(tls, "k8s-aws-v1." + signed, time.time() + 50)
+    token_expiry = time.time() + 50
+    if creds.expires_at is not None:
+        token_expiry = min(token_expiry, creds.expires_at)
+    return _Connection(tls, "k8s-aws-v1." + signed, token_expiry)
 
 
 def _get_pooled_eks_client(endpoint: str, ca_sha256: str, tls: ssl.SSLContext) -> httpx.AsyncClient:
