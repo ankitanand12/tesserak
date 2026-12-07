@@ -105,7 +105,30 @@ _TOKEN_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
 _OTP_TTL_SECONDS = 60 * 10  # 10 minutes
 _OTP_RESEND_COOLDOWN_SECONDS = 30
 _OTP_MAX_ATTEMPTS = 5
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def is_dev_header_auth_enabled() -> bool:
+    """Return True only when explicit development header-only identity fallback is opted in."""
+    return (os.getenv("TESSERAK_ALLOW_DEV_HEADER_AUTH") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _is_valid_email_syntax(value: str) -> bool:
+    if not value or len(value) > 254 or any(ch.isspace() for ch in value):
+        return False
+    local, sep, domain = value.partition("@")
+    if not sep or not local or not domain or "@" in domain:
+        return False
+    return (
+        "." in domain
+        and not domain.startswith(".")
+        and not domain.endswith(".")
+        and ".." not in domain
+    )
 
 
 def _get_session_secret(db: Optional[DatabaseManager] = None) -> bytes:
@@ -284,7 +307,7 @@ def verify_email_session_token(token: str, db: Optional[DatabaseManager] = None)
 
 def _validate_email(email: str) -> str:
     clean_email = (email or "").strip().lower()
-    if not clean_email or not _EMAIL_RE.match(clean_email):
+    if not _is_valid_email_syntax(clean_email):
         raise HTTPException(status_code=400, detail="Enter a valid email address.")
     return clean_email
 
@@ -646,7 +669,12 @@ async def require_auth_if_configured(request: Request) -> Dict[str, Any]:
 
     dep = _require_auth_dependency
     if dep is None:
-        return {}
+        if is_dev_header_auth_enabled():
+            return {}
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required. Sign in or set TESSERAK_ALLOW_DEV_HEADER_AUTH=true for local header-only development.",
+        )
 
     cache_key: Optional[tuple[int, str]] = None
     if token:

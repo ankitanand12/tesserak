@@ -160,7 +160,7 @@ const KeyValRow: React.FC<{ label: string; value?: React.ReactNode; copyValue?: 
 
   const handleCopy = () => {
     if (!copyValue || !navigator.clipboard) return;
-    navigator.clipboard.writeText(copyValue);
+    void navigator.clipboard?.writeText(copyValue);
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
@@ -375,7 +375,7 @@ export const ClusterDetails: React.FC = () => {
     setNgSubnets((detail?.networking.subnets || []).map((s) => s.subnetId));
     setNgDialogError('');
     setNgDialogOpen(true);
-    fetchNodegroupAmi(defaultType, true);
+    void fetchNodegroupAmi(defaultType, true);
   };
 
   const handleCreateNodegroup = async (e: React.FormEvent) => {
@@ -1847,7 +1847,7 @@ export const ClusterDetails: React.FC = () => {
                       } else if (!next.includes('arm64') && ngInstanceType.startsWith('t4g.')) {
                         setNgInstanceType('t3.medium');
                       }
-                      fetchNodegroupAmi(next, true);
+                      void fetchNodegroupAmi(next, true);
                     }}
                   >
                     {EKS_AMI_TYPES.map((opt) => (

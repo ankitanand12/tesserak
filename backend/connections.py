@@ -1322,7 +1322,7 @@ class ConnectionManager:
                     existing.org_id = clean_org
                 row = existing
             else:
-                connection_id = f"{connection.type}_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}"
+                connection_id = f"{connection.type}_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}"
                 row = AwsConnectionRecord(
                     id=connection_id,
                     org_id=clean_org,
@@ -1539,7 +1539,7 @@ class ConnectionManager:
                 }
             )
 
-        now = datetime.utcnow().isoformat()
+        now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
         async with self._create_lock:
             return await asyncio.to_thread(
                 self._upsert_connection_sync,
@@ -1645,7 +1645,7 @@ class ConnectionManager:
                     }
                 )
 
-        now = datetime.utcnow().isoformat()
+        now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
         async with self._create_lock:
             return await asyncio.to_thread(
                 self._update_connection_sync,

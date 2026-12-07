@@ -14,3 +14,5 @@ postgresql
 .agents/skills
 skills-lock.json
 .vscode
+sonarreport.py
+sonarcloud_report.csv

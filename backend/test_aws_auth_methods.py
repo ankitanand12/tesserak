@@ -831,6 +831,9 @@ class Phase2SessionTokenPropagationTests(unittest.IsolatedAsyncioTestCase):
     """Phase 2 tests for STS SessionToken & resolve_credentials propagation across backend services."""
 
     async def asyncSetUp(self):
+        self._dev_auth_patch = patch.dict(os.environ, {"TESSERAK_ALLOW_DEV_HEADER_AUTH": "true"})
+        self._dev_auth_patch.start()
+        self.addCleanup(self._dev_auth_patch.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.db_mgr = DatabaseManager(f"sqlite:///{os.path.join(self.tmp.name, 'phase2.db')}")
         self.db_mgr.init_schema()
@@ -1943,6 +1946,9 @@ class Phase3CloudFormationAndIamRoleOnboardingTests(unittest.IsolatedAsyncioTest
     """Phase 3 tests for CloudFormation template, base caller resolution, onboarding metadata, role auto-discovery, PATCH, and ConnectionPublic redaction."""
 
     async def asyncSetUp(self):
+        self._dev_auth_patch = patch.dict(os.environ, {"TESSERAK_ALLOW_DEV_HEADER_AUTH": "true"})
+        self._dev_auth_patch.start()
+        self.addCleanup(self._dev_auth_patch.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.db_mgr = DatabaseManager(f"sqlite:///{os.path.join(self.tmp.name, 'phase3.db')}")
         self.db_mgr.init_schema()
@@ -3363,6 +3369,9 @@ class Phase3CloudFormationAndIamRoleOnboardingTests(unittest.IsolatedAsyncioTest
 
 class Phase6HostGatingAndPortabilityTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self._dev_auth_patch = patch.dict(os.environ, {"TESSERAK_ALLOW_DEV_HEADER_AUTH": "true"})
+        self._dev_auth_patch.start()
+        self.addCleanup(self._dev_auth_patch.stop)
         self.tmp = tempfile.TemporaryDirectory()
         db_path = os.path.join(self.tmp.name, "phase6.db")
         self.db_mgr = DatabaseManager(database_url=f"sqlite:///{db_path}")
@@ -3793,6 +3802,181 @@ class Phase6HostGatingAndPortabilityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(bad_m.exception.status_code, 422)
         finally:
             dst_db.engine.dispose()
+
+    async def test_cwe287_fail_closed_auth_and_database_url_required(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        import auth
+        import main as backend_main
+        import org_context
+        from db import OrgMembershipRecord, OrganizationRecord
+
+        # 1. Missing DATABASE_URL fails fast instead of falling back to hardcoded password
+        with patch.dict(os.environ, {"DATABASE_URL": ""}):
+            with self.assertRaises(RuntimeError) as db_err:
+                DatabaseManager()
+            self.assertIn("DATABASE_URL", str(db_err.exception))
+
+        # 2. Fail-closed header auth when TESSERAK_ALLOW_DEV_HEADER_AUTH is unset or false
+        app = FastAPI()
+        app.include_router(org_context.router)
+        app.include_router(backend_main.app.router)
+        client = TestClient(app)
+
+        with self.db_mgr.session_scope() as session:
+            session.add(
+                OrganizationRecord(
+                    id="org-cwe287",
+                    slug="org-cwe287",
+                    name="Org CWE287",
+                    account_type="organization",
+                    dek_enc=self.db_mgr.generate_wrapped_dek(),
+                    created_by="victim@cwe287.io",
+                )
+            )
+            session.add(
+                OrgMembershipRecord(
+                    org_id="org-cwe287",
+                    user_email="victim@cwe287.io",
+                    base_role="owner",
+                )
+            )
+            session.add(
+                OrgMembershipRecord(
+                    org_id="org-cwe287",
+                    user_email="attacker@cwe287.io",
+                    base_role="viewer",
+                )
+            )
+
+        with patch.object(org_context, "get_db", return_value=self.db_mgr), \
+             patch.object(backend_main, "get_db", return_value=self.db_mgr), \
+             patch.object(backend_main, "connection_manager", self.mgr), \
+             patch.object(auth, "_require_auth_dependency", None), \
+             patch.dict(os.environ, {"TESSERAK_ALLOW_DEV_HEADER_AUTH": "false"}):
+            self.assertFalse(auth.is_dev_header_auth_enabled())
+            # Bare X-User-Email header without token fails closed with 401
+            self.assertEqual(
+                client.get("/api/orgs", headers={"X-User-Email": "victim@cwe287.io"}).status_code,
+                401,
+            )
+            self.assertEqual(
+                client.get(
+                    "/api/connections",
+                    headers={"X-User-Email": "victim@cwe287.io", "X-Org-Id": "org-cwe287"},
+                ).status_code,
+                401,
+            )
+
+            # Signed tesserak.* session token succeeds and ignores spoofed X-User-Email
+            attacker_tok = auth.issue_email_session_token(
+                {"email": "attacker@cwe287.io", "accountType": "organization", "organization": "Org CWE287"},
+                db=self.db_mgr,
+            )
+            with patch.object(auth, "get_db", return_value=self.db_mgr):
+                orgs_res = client.get(
+                    "/api/orgs",
+                    headers={
+                        "Authorization": f"Bearer {attacker_tok}",
+                        "X-User-Email": "victim@cwe287.io",
+                    },
+                )
+                self.assertEqual(orgs_res.status_code, 200, orgs_res.text)
+                org_entries = orgs_res.json().get("orgs", [])
+                self.assertTrue(org_entries)
+                self.assertTrue(
+                    any(o.get("id") == "org-cwe287" and o.get("baseRole") == "viewer" for o in org_entries)
+                )
+                self.assertTrue(all(o.get("baseRole") == "viewer" for o in org_entries))
+
+            # Verified Auth0 JWT missing 'email' claim never falls back to spoofed X-User-Email
+            async def _jwt_no_email(_req):
+                return {"sub": "auth0|noemail", "exp": int(time.time()) + 300}
+
+            with patch.object(auth, "_require_auth_dependency", _jwt_no_email):
+                req_obj = SimpleNamespace(
+                    headers={"authorization": "Bearer eyFake.jwt.sig", "x-user-email": "victim@cwe287.io"}
+                )
+                resolved = await org_context.resolve_caller_email(req_obj)
+                self.assertEqual(resolved, "auth0|noemail")
+
+    async def test_batch2_s3_bucket_owner_k8s_path_validation_and_helpers(self):
+        from fastapi import HTTPException
+        import auth
+        import cluster_access as ca
+        import main as backend_main
+        import resources_service
+
+        # 1. cluster_access._build_k8s_target_url rejects SSRF / path traversal
+        self.assertEqual(
+            ca._build_k8s_target_url("https://eks.us-east-1.amazonaws.com", "/api/v1/pods", "limit=10"),
+            "https://eks.us-east-1.amazonaws.com/api/v1/pods?limit=10",
+        )
+        for bad_path in ("//evil.com/pods", "/api/../secrets", "/api/v1/@evil", "/api/v1/pods\r\n", "pods"):
+            with self.assertRaises(HTTPException):
+                ca._build_k8s_target_url("https://eks.us-east-1.amazonaws.com", bad_path)
+
+        # 2. resources_service passes ExpectedBucketOwner when accountId is 12-digit
+        s3_mock = MagicMock()
+        sess_mock = MagicMock()
+        sess_mock.client.return_value = s3_mock
+        role_conn = connections.Connection(
+            id="s3-owner-1",
+            authMethod="iam_role",
+            accessKey="role:123456789012:abcd",
+            secretKey="",
+            accountName="S3 Owner",
+            accountId="123456789012",
+            roleArn="arn:aws:iam::123456789012:role/TesserakRole-test",
+            region="us-east-1",
+            status="connected",
+            createdAt="t",
+            createdBy="ops@tesserak.io",
+            lastUpdated="t",
+        )
+        with patch("resources_service._aws_session", return_value=sess_mock):
+            resources_service.execute_aws_provision(
+                role_conn,
+                {"serviceType": "S3 Bucket", "name": "my-safe-bucket", "encrypted": True, "publicAccess": False},
+            )
+            self.assertEqual(s3_mock.put_bucket_encryption.call_args.kwargs["ExpectedBucketOwner"], "123456789012")
+            self.assertEqual(s3_mock.put_public_access_block.call_args.kwargs["ExpectedBucketOwner"], "123456789012")
+            resources_service.execute_aws_reconcile(role_conn, "aws-s3-my-safe-bucket")
+            self.assertEqual(s3_mock.put_bucket_encryption.call_args.kwargs["ExpectedBucketOwner"], "123456789012")
+            resources_service.execute_aws_delete(role_conn, "aws-s3-my-safe-bucket")
+            self.assertEqual(s3_mock.delete_bucket.call_args.kwargs["ExpectedBucketOwner"], "123456789012")
+
+        mismatched_conn = connections.Connection(
+            id="s3-owner-mismatch",
+            authMethod="iam_role",
+            accessKey="role:111111111111:abcd",
+            secretKey="",
+            accountName="Mismatched Imported Role",
+            accountId="111111111111",
+            roleArn="arn:aws:iam::222222222222:role/TesserakRole-test",
+            region="us-east-1",
+            status="connected",
+            createdAt="t",
+            createdBy="ops@tesserak.io",
+            lastUpdated="t",
+        )
+        s3_mismatch_mock = MagicMock()
+        sess_mismatch_mock = MagicMock()
+        sess_mismatch_mock.client.return_value = s3_mismatch_mock
+        with patch("resources_service._aws_session", return_value=sess_mismatch_mock):
+            with self.assertRaises(ValueError):
+                resources_service.execute_aws_provision(
+                    mismatched_conn,
+                    {"serviceType": "S3 Bucket", "name": "mismatch-bucket", "encrypted": True, "publicAccess": False},
+                )
+            s3_mismatch_mock.create_bucket.assert_not_called()
+
+        # 3. Chart suffix stripper & email validator run linearly and preserve semantics
+        self.assertEqual(backend_main._strip_chart_version_suffix("ingress-nginx-4.12.1"), "ingress-nginx")
+        self.assertEqual(backend_main._strip_chart_version_suffix("argo-cd"), "argo-cd")
+        self.assertTrue(auth._is_valid_email_syntax("ops+dev@sub.tesserak.io"))
+        self.assertFalse(auth._is_valid_email_syntax("not-an-email"))
+        self.assertFalse(auth._is_valid_email_syntax("bad@domain..com"))
 
 
 if __name__ == "__main__":

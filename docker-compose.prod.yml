@@ -1,4 +1,8 @@
 services:
+  backend:
+    environment:
+      TESSERAK_ALLOW_DEV_HEADER_AUTH: "false"
+
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped

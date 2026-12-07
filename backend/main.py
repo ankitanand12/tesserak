@@ -78,6 +78,35 @@ _EKS_META_CACHE: Dict[str, tuple[float, Any]] = {}
 _CLUSTER_LIST_CACHE: Dict[str, tuple[float, List[Any]]] = {}
 _LAST_BOTO3_CLIENT = boto3.client
 _BOTO_PATCH_LOCK = threading.Lock()
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _track_background_task(coro: Any) -> asyncio.Task[Any]:
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
+
+
+def _utcnow_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _sanitize_log_value(val: Any) -> str:
+    return str(val or "").replace("\r", " ").replace("\n", " ")
+
+
+def _strip_chart_version_suffix(val: str) -> str:
+    """Strip trailing '-<major>.<minor>...' version suffix in linear time without regex backtracking."""
+    n = len(val)
+    for idx in range(n):
+        if val[idx] == "-" and idx + 1 < n and val[idx + 1].isdigit():
+            pos = idx + 1
+            while pos < n and val[pos].isdigit():
+                pos += 1
+            if pos < n and val[pos] == "." and pos + 1 < n and val[pos + 1].isdigit():
+                return val[:idx]
+    return val
 
 
 def _pooled_boto_client(
@@ -608,7 +637,7 @@ async def get_eks_versions(
     try:
         result = await asyncio.to_thread(_get_eks_supported_versions_sync, conn, region)
         target_region = region or conn.region or "us-east-1"
-        asyncio.create_task(_warm_ec2_instance_catalog(conn, target_region))
+        _track_background_task(_warm_ec2_instance_catalog(conn, target_region))
         return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch AWS EKS versions: {str(e)}")
@@ -818,7 +847,7 @@ def _install_community_addon_sync(
 ) -> Dict[str, Any]:
     """Install or upgrade a Kubernetes community add-on via Helm CLI."""
     cfg = _COMMUNITY_ADDON_REPOS.get(addon.id)
-    now_iso = datetime.utcnow().isoformat() + "Z"
+    now_iso = _utcnow_naive().isoformat() + "Z"
     if not cfg or (not cfg.get("helm_repo_url") and not cfg.get("oci_chart")):
         return {
             "id": addon.id,
@@ -989,7 +1018,7 @@ def _install_community_addon_sync(
                     "status": "failed",
                     "version": addon.version,
                     "valuesYaml": addon.valuesYaml or "",
-                    "updatedAt": datetime.utcnow().isoformat() + "Z",
+                    "updatedAt": _utcnow_naive().isoformat() + "Z",
                     "details": err_msg[-1] if err_msg else "Helm install failed",
                     "logs": "\n".join(logs),
                 }
@@ -1013,7 +1042,7 @@ def _install_community_addon_sync(
                 "status": "installed",
                 "version": addon.version or "latest",
                 "valuesYaml": addon.valuesYaml or "",
-                "updatedAt": datetime.utcnow().isoformat() + "Z",
+                "updatedAt": _utcnow_naive().isoformat() + "Z",
                 "notes": notes_text,
                 "details": (proc.stdout or "Helm release installed").strip().splitlines()[0] if proc.stdout else "Installed",
                 "logs": "\n".join(logs),
@@ -1028,7 +1057,7 @@ def _install_community_addon_sync(
                 "chart": chart,
                 "status": "failed",
                 "version": addon.version,
-                "updatedAt": datetime.utcnow().isoformat() + "Z",
+                "updatedAt": _utcnow_naive().isoformat() + "Z",
                 "details": f"Timed out installing {release} via Helm.",
                 "logs": "\n".join(logs),
             }
@@ -1042,7 +1071,7 @@ def _install_community_addon_sync(
                 "chart": chart,
                 "status": "failed",
                 "version": addon.version,
-                "updatedAt": datetime.utcnow().isoformat() + "Z",
+                "updatedAt": _utcnow_naive().isoformat() + "Z",
                 "details": str(exc),
                 "logs": "\n".join(logs),
             }
@@ -1458,9 +1487,17 @@ async def _finalize_cluster_addons(
                             )
                         )
                     except Exception as wait_exc:
-                        logger.warning(f"Nodegroup waiter ended early for {cluster_name}: {wait_exc}")
+                        logger.warning(
+                            "Nodegroup waiter ended early for %s: %s",
+                            _sanitize_log_value(cluster_name),
+                            _sanitize_log_value(wait_exc),
+                        )
             except Exception as ng_exc:
-                logger.warning(f"Initial nodegroup creation skipped/failed for {cluster_name}: {ng_exc}")
+                logger.warning(
+                    "Initial nodegroup creation skipped/failed for %s: %s",
+                    _sanitize_log_value(cluster_name),
+                    _sanitize_log_value(ng_exc),
+                )
 
         community_results: List[Dict[str, Any]] = []
         for addon in addons:
@@ -1501,9 +1538,17 @@ async def _finalize_cluster_addons(
                     state_manager.save_cluster_state(user_email, cluster_name, updated)
                 invalidate_cluster_list_cache(user_email, org_id=org_id)
             except Exception as sync_exc:
-                logger.warning(f"Post-finalize local state sync skipped for {cluster_name}: {sync_exc}")
+                logger.warning(
+                    "Post-finalize local state sync skipped for %s: %s",
+                    _sanitize_log_value(cluster_name),
+                    _sanitize_log_value(sync_exc),
+                )
     except Exception as exc:
-        logger.warning(f"Background addon/nodegroup finalization skipped/failed for {cluster_name}: {exc}")
+        logger.warning(
+            "Background addon/nodegroup finalization skipped/failed for %s: %s",
+            _sanitize_log_value(cluster_name),
+            _sanitize_log_value(exc),
+        )
 
 
 @app.post("/clusters", response_model=ClusterResponse, dependencies=[Depends(require_auth_if_configured)])
@@ -1538,7 +1583,7 @@ async def create_cluster(cluster: ClusterRequest, request: Request):
             )
 
         if cluster.addons or initial_ng_req:
-            asyncio.create_task(
+            _track_background_task(
                 _finalize_cluster_addons(
                     conn,
                     region,
@@ -1559,7 +1604,7 @@ async def create_cluster(cluster: ClusterRequest, request: Request):
             version=aws_cluster.get("version", "1.33"),
             endpoint=aws_cluster.get("endpoint"),
             stateStatus="synced",
-            createdAt=datetime.utcnow(),
+            createdAt=_utcnow_naive(),
         )
     except HTTPException:
         raise
@@ -1610,7 +1655,7 @@ def _list_clusters_sync(
     if not all_cluster_names:
         return []
 
-    current_time = datetime.utcnow()
+    current_time = _utcnow_naive()
 
     def _describe_one(cname: str) -> Optional[ClusterResponse]:
         cstate = (
@@ -3097,7 +3142,7 @@ async def delete_cluster(
             updated_state = state_data.record_state_change(
                 current_state,
                 "delete_initiated",
-                {"timestamp": datetime.utcnow().isoformat()}
+                {"timestamp": _utcnow_naive().isoformat()}
             )
             state_manager.save_cluster_state(
                 tenant.user_email, cluster_name, updated_state, org_id=tenant.org_id
@@ -3111,7 +3156,7 @@ async def delete_cluster(
             final_state = state_data.record_state_change(
                 updated_state,
                 "deleted",
-                {"timestamp": datetime.utcnow().isoformat(), "status": "DELETING"}
+                {"timestamp": _utcnow_naive().isoformat(), "status": "DELETING"}
             )
             final_state["deleteInitiatedBy"] = "tesserak"
             state_manager.save_cluster_state(
@@ -3360,7 +3405,7 @@ def _build_addon_release_tokens(
         if not val:
             continue
         exact.add(val)
-        chart_base = re.sub(r"-\d+\.\d+.*$", "", val)
+        chart_base = _strip_chart_version_suffix(val)
         if chart_base:
             exact.add(chart_base)
             stems.add(chart_base)
@@ -3406,7 +3451,7 @@ def _k8s_item_matches_release(item: Dict[str, Any], exact_tokens: set, stem_toke
 
     helm_chart = labels.get("helm.sh/chart", "").strip()
     if helm_chart:
-        chart_base = re.sub(r"-\d+\.\d+.*$", "", helm_chart)
+        chart_base = _strip_chart_version_suffix(helm_chart)
         return _matches_prefix_or_exact(chart_base, stem_tokens)
 
     for lbl_key in ("app.kubernetes.io/name", "app.kubernetes.io/part-of", "app", "k8s-app"):
@@ -4427,7 +4472,7 @@ def _get_cached_ec2_catalog_only(region: str) -> Optional[Tuple[List[Dict[str, A
                 .first()
             )
             if row and row.updated_at:
-                age_sec = (datetime.utcnow() - row.updated_at).total_seconds()
+                age_sec = (_utcnow_naive() - row.updated_at).total_seconds()
                 if age_sec < _EC2_CATALOG_TTL_SECONDS and isinstance(row.payload_json, list):
                     _EKS_META_CACHE[mem_key] = (time.monotonic() + 3600.0, row.payload_json)
                     return row.payload_json, "db-cache"
@@ -4471,13 +4516,13 @@ def _load_ec2_catalog_sync(connection: Any, region: str, refresh: bool = False) 
             )
             if existing:
                 existing.payload_json = catalog
-                existing.updated_at = datetime.utcnow()
+                existing.updated_at = _utcnow_naive()
             else:
                 session.add(
                     AwsCatalogCacheRecord(
                         cache_key=db_key,
                         payload_json=catalog,
-                        updated_at=datetime.utcnow(),
+                        updated_at=_utcnow_naive(),
                     )
                 )
     except Exception as db_exc:

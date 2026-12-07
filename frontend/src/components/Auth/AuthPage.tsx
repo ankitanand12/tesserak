@@ -48,6 +48,22 @@ interface AuthPageProps {
   onSuccessToast?: (message: string) => void;
 }
 
+const generateSixDigitOtp = (): string => {
+  const cryptoObj = globalThis.crypto;
+  if (!cryptoObj?.getRandomValues) {
+    throw new Error('Secure random generator is unavailable.');
+  }
+  const range = 900000;
+  const maxUnbiased = Math.floor(0x100000000 / range) * range;
+  const buf = new Uint32Array(1);
+  let value = 0;
+  do {
+    cryptoObj.getRandomValues(buf);
+    value = buf[0];
+  } while (value >= maxUnbiased);
+  return String(100000 + (value % range));
+};
+
 interface PendingEmailVerification {
   email: string;
   accountType: AccountType;
@@ -321,7 +337,17 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
         }
         const resolvedOrg =
           accountType === 'organization' ? organization.trim() : 'Individual Workspace';
-        const localOtp = String(Math.floor(100000 + Math.random() * 900000));
+        let localOtp: string;
+        try {
+          localOtp = generateSixDigitOtp();
+        } catch (otpErr) {
+          setError(
+            otpErr instanceof Error
+              ? otpErr.message
+              : 'Unable to generate secure verification code.'
+          );
+          return;
+        }
         setPendingVerification({
           email: trimmedEmail,
           accountType,
@@ -417,7 +443,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
     setSubmitting(true);
     try {
       if (pendingVerification.deliveryMode === 'local-offline') {
-        const nextOtp = String(Math.floor(100000 + Math.random() * 900000));
+        const nextOtp = generateSixDigitOtp();
         setPendingVerification({
           ...pendingVerification,
           devOtp: nextOtp,

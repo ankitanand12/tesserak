@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -46,7 +46,7 @@ REDACTED_SENTINEL = "[REDACTED]"
 
 
 def _utc_now_iso() -> str:
-    return datetime.utcnow().isoformat() + "Z"
+    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat() + "Z"
 
 
 def _derive_bundle_fernet(passphrase: str, salt: bytes, iterations: int = PBKDF2_ITERATIONS) -> Fernet:
@@ -635,7 +635,7 @@ def import_org_bundle(
                 status = "needs_credentials"
 
             conn_type = item.get("type") or "aws"
-            new_conn_id = f"{conn_type}_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}"
+            new_conn_id = f"{conn_type}_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}"
             session.add(
                 AwsConnectionRecord(
                     id=new_conn_id,

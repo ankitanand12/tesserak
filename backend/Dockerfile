@@ -30,14 +30,14 @@ RUN set -eux; \
         arm64) AWS_ARCH="aarch64" ;; \
         *) echo "Unsupported TARGETARCH: $ARCH" >&2; exit 1 ;; \
     esac; \
-    KUBECTL_VERSION="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"; \
-    curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" -o /usr/local/bin/kubectl; \
+    KUBECTL_VERSION="$(curl --proto '=https' --tlsv1.2 -fsSL https://dl.k8s.io/release/stable.txt)"; \
+    curl --proto '=https' --tlsv1.2 -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" -o /usr/local/bin/kubectl; \
     chmod 0755 /usr/local/bin/kubectl; \
-    curl -fsSL "https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3" -o /tmp/get-helm-3; \
+    curl --proto '=https' --tlsv1.2 -fsSL "https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3" -o /tmp/get-helm-3; \
     chmod 0700 /tmp/get-helm-3; \
     /tmp/get-helm-3; \
     rm -f /tmp/get-helm-3; \
-    curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-${AWS_ARCH}.zip" -o /tmp/awscliv2.zip; \
+    curl --proto '=https' --tlsv1.2 -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-${AWS_ARCH}.zip" -o /tmp/awscliv2.zip; \
     unzip -q /tmp/awscliv2.zip -d /tmp; \
     /tmp/aws/install --bin-dir /usr/local/bin --install-dir /usr/local/aws-cli; \
     rm -rf /tmp/aws /tmp/awscliv2.zip; \

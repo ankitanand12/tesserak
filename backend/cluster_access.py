@@ -141,7 +141,7 @@ async def _verified_principal(request: Request) -> _Principal:
         except (ValueError, TypeError, AttributeError, UnicodeError):
             raise _unauthorized() from None
         sub = claims.get("sub")
-        if not isinstance(sub, str) or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", sub):
+        if not isinstance(sub, str) or not auth._is_valid_email_syntax(sub):
             raise _unauthorized()
         if sub != sub.lower() or sub != claims.get("email") or len(sub) > 255:
             raise _unauthorized()
@@ -983,6 +983,28 @@ def _get_pooled_eks_client(endpoint: str, ca_sha256: str, tls: ssl.SSLContext) -
     return client
 
 
+def _build_k8s_target_url(endpoint: str, path: str, query: str = "") -> str:
+    """Validate and construct an in-origin Kubernetes API target URL to prevent SSRF and path traversal."""
+    if (
+        not isinstance(path, str)
+        or not path.startswith("/")
+        or path.startswith("//")
+        or any(ch in path for ch in ("\x00", "\\", "@", " ", "\r", "\n", "\t"))
+    ):
+        raise HTTPException(422, "Invalid Kubernetes API path.")
+    segments = [seg for seg in path.split("/") if seg]
+    if any(seg in (".", "..") for seg in segments):
+        raise HTTPException(422, "Invalid Kubernetes API path.")
+    base_parts = urlsplit(endpoint.rstrip("/"))
+    if base_parts.scheme != "https" or not base_parts.netloc:
+        raise HTTPException(502, "Invalid Kubernetes cluster endpoint.")
+    target = endpoint.rstrip("/") + path + ("?" + query if query else "")
+    target_parts = urlsplit(target)
+    if target_parts.scheme != base_parts.scheme or target_parts.netloc != base_parts.netloc:
+        raise HTTPException(422, "Invalid Kubernetes API target URL.")
+    return target
+
+
 async def _connector_call_async(
     endpoint: str,
     ca_sha256: str,
@@ -1010,7 +1032,7 @@ async def _connector_call_async(
         payload_bytes = jsonlib.dumps(body).encode("utf-8")
         headers["Content-Type"] = content_type
 
-    target = endpoint.rstrip("/") + path + ("?" + query if query else "")
+    target = _build_k8s_target_url(endpoint, path, query)
     maximum = _CONNECTOR_LOG_BYTES if is_log else _CONNECTOR_JSON_BYTES
     try:
         async with client.stream(method, target, headers=headers, content=payload_bytes) as res:
@@ -1201,7 +1223,7 @@ class ConnectorClusterAccess:
             "Authorization": "Bearer " + conn_ctx.token,
             "Accept-Encoding": "identity",
         }
-        target = self.endpoint.rstrip("/") + path + ("?" + query if query else "")
+        target = _build_k8s_target_url(self.endpoint, path, query)
         timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
         try:
             async with httpx.AsyncClient(verify=conn_ctx.tls, timeout=timeout) as client:

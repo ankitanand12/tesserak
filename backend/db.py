@@ -9,7 +9,7 @@ import secrets
 import threading
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any, Dict, Generator, Optional
 
@@ -40,6 +40,10 @@ _ORG_DEK_LOCK = threading.RLock()
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
+def _utcnow_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 class Base(DeclarativeBase):
     pass
 
@@ -53,8 +57,8 @@ class OrganizationRecord(Base):
     account_type = Column(String(32), nullable=False, default="personal")
     dek_enc = Column(Text, nullable=False)
     created_by = Column(String(255), nullable=False, index=True)
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
-    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, nullable=False, default=_utcnow_naive)
+    updated_at = Column(DateTime, nullable=False, default=_utcnow_naive, onupdate=_utcnow_naive)
 
 
 class OrgMembershipRecord(Base):
@@ -63,7 +67,7 @@ class OrgMembershipRecord(Base):
     org_id = Column(String(64), ForeignKey("organizations.id", ondelete="CASCADE"), primary_key=True)
     user_email = Column(String(255), primary_key=True, index=True)
     base_role = Column(String(32), nullable=False, default="owner")
-    joined_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    joined_at = Column(DateTime, nullable=False, default=_utcnow_naive)
     invited_by = Column(String(255), nullable=True)
 
 
@@ -79,7 +83,7 @@ class OrgInviteRecord(Base):
     status = Column(String(32), nullable=False, default="pending")
     invited_by = Column(String(255), nullable=False, default="")
     expires_at = Column(DateTime, nullable=False)
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    created_at = Column(DateTime, nullable=False, default=_utcnow_naive)
 
 
 class OrgGroupRecord(Base):
@@ -92,7 +96,7 @@ class OrgGroupRecord(Base):
     org_id = Column(String(64), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(128), nullable=False)
     description = Column(Text, nullable=False, default="")
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    created_at = Column(DateTime, nullable=False, default=_utcnow_naive)
 
 
 class OrgGroupMemberRecord(Base):
@@ -100,7 +104,7 @@ class OrgGroupMemberRecord(Base):
 
     group_id = Column(String(64), ForeignKey("org_groups.id", ondelete="CASCADE"), primary_key=True)
     user_email = Column(String(255), primary_key=True, index=True)
-    added_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    added_at = Column(DateTime, nullable=False, default=_utcnow_naive)
 
 
 class OrgAccessPolicyRecord(Base):
@@ -114,8 +118,8 @@ class OrgAccessPolicyRecord(Base):
     name = Column(String(128), nullable=False)
     description = Column(Text, nullable=False, default="")
     rules_json = Column(JSON, nullable=False, default=list)
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
-    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, nullable=False, default=_utcnow_naive)
+    updated_at = Column(DateTime, nullable=False, default=_utcnow_naive, onupdate=_utcnow_naive)
 
 
 class OrgPolicyBindingRecord(Base):
@@ -129,7 +133,7 @@ class OrgPolicyBindingRecord(Base):
     policy_id = Column(String(64), ForeignKey("org_access_policies.id", ondelete="CASCADE"), nullable=False, index=True)
     subject_type = Column(String(16), nullable=False)
     subject_id = Column(String(255), nullable=False, index=True)
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    created_at = Column(DateTime, nullable=False, default=_utcnow_naive)
 
 
 class SettingRecord(Base):
@@ -137,7 +141,7 @@ class SettingRecord(Base):
 
     key = Column(String(128), primary_key=True)
     value = Column(Text, nullable=False)
-    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=_utcnow_naive, onupdate=_utcnow_naive)
 
 
 class AwsCatalogCacheRecord(Base):
@@ -145,7 +149,7 @@ class AwsCatalogCacheRecord(Base):
 
     cache_key = Column(String(128), primary_key=True)
     payload_json = Column(JSON, nullable=False)
-    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=_utcnow_naive, onupdate=_utcnow_naive)
 
 
 class UserRecord(Base):
@@ -162,7 +166,7 @@ class UserRecord(Base):
     mobile_number = Column(String(64), nullable=False, default="")
     avatar_url = Column(Text, nullable=True)
     created_at = Column(Integer, nullable=False)
-    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=_utcnow_naive, onupdate=_utcnow_naive)
 
 
 class EmailVerificationRecord(Base):
@@ -175,7 +179,7 @@ class EmailVerificationRecord(Base):
     attempts = Column(Integer, nullable=False, default=0)
     resend_available_at = Column(Integer, nullable=False, default=0)
     created_at = Column(Integer, nullable=False)
-    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=_utcnow_naive, onupdate=_utcnow_naive)
 
 
 class AwsConnectionRecord(Base):
@@ -241,7 +245,7 @@ class IntegrationRecord(Base):
     managed_by = Column(String(32), nullable=False, default="tesserak")
     metadata_json = Column(JSON, nullable=False, default=dict)
     secret_payload_enc = Column(Text, nullable=False, default="")
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    created_at = Column(DateTime, nullable=False, default=_utcnow_naive)
 
 
 class GuardrailRuleRecord(Base):
@@ -328,7 +332,7 @@ class PipelineRecord(Base):
     last_run_at = Column(String(64), nullable=False)
     stages_json = Column(JSON, nullable=False, default=list)
     recent_runs_json = Column(JSON, nullable=False, default=list)
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    created_at = Column(DateTime, nullable=False, default=_utcnow_naive)
 
 
 class MetadataCacheRecord(Base):
@@ -378,10 +382,11 @@ _TENANT_TABLES = (
 
 class DatabaseManager:
     def __init__(self, database_url: Optional[str] = None):
-        raw_url = database_url or os.getenv(
-            "DATABASE_URL",
-            "postgresql://tesserak:tesserak123@localhost:5432/tesserak",
-        )
+        raw_url = (database_url or os.getenv("DATABASE_URL") or "").strip()
+        if not raw_url:
+            raise RuntimeError(
+                "DATABASE_URL environment variable must be set."
+            )
         self.database_url = _normalize_database_url(raw_url)
         connect_args: Dict[str, Any] = {}
         if self.database_url.startswith("sqlite"):

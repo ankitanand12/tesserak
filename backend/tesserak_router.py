@@ -58,6 +58,14 @@ router = APIRouter(
 )
 
 connection_manager = ConnectionManager("connections")
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _track_background_task(coro: Any) -> asyncio.Task[Any]:
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
 
 
 def _default_guardrail_rules() -> List[Dict[str, Any]]:
@@ -1533,7 +1541,7 @@ async def trigger_pipeline(pipeline_id: str, payload: PipelineTriggerRequest, re
     if not target:
         raise HTTPException(status_code=404, detail="Pipeline not found")
 
-    asyncio.create_task(
+    _track_background_task(
         run_pipeline_async(
             pipeline_id=pipeline_id,
             user_email=tenant.user_email,

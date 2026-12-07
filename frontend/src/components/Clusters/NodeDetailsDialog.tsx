@@ -350,7 +350,7 @@ export const NodeDetailsDialog: React.FC<NodeDetailsDialogProps> = ({ node, pods
 
   const handleCopyJson = () => {
     if (!navigator.clipboard) return;
-    navigator.clipboard.writeText(rawPayload);
+    void navigator.clipboard?.writeText(rawPayload);
     setCopiedJson(true);
     setTimeout(() => setCopiedJson(false), 1500);
   };

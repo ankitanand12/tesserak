@@ -23,7 +23,11 @@ const normalizeBaseUrl = (raw?: string | null): string => {
   if (!trimmed || trimmed === '/') {
     return '';
   }
-  return trimmed.replace(/\/+$/, '');
+  let end = trimmed.length;
+  while (end > 0 && trimmed.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return trimmed.slice(0, end);
 };
 
 const resolveConfiguredUrl = (): string | null => {

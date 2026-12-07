@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
-import re
 import secrets
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import uuid
@@ -13,6 +12,7 @@ import uuid
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from auth import _is_valid_email_syntax
 from db import (
     DatabaseManager,
     OrgAccessPolicyRecord,
@@ -32,8 +32,6 @@ router = APIRouter(tags=["RBAC & Access Control"])
 VALID_BASE_ROLES: Tuple[str, ...] = ("owner", "admin", "operator", "viewer", "custom")
 VALID_K8S_ACTIONS: Tuple[str, ...] = ("view", "logs", "exec", "create", "edit", "delete", "admin")
 NON_ADMIN_K8S_ACTIONS: Tuple[str, ...] = ("view", "logs", "exec", "create", "edit", "delete")
-
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 _ADMIN_PLATFORM_SCOPES: List[str] = [
     "clusters:read",
@@ -1049,8 +1047,12 @@ def _hash_invite_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
+def _utcnow_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 def _serialize_invite(inv: OrgInviteRecord, org: Optional[OrganizationRecord] = None) -> Dict[str, Any]:
-    now = datetime.utcnow()
+    now = _utcnow_naive()
     eff_status = inv.status
     if eff_status == "pending" and inv.expires_at and inv.expires_at <= now:
         eff_status = "expired"
@@ -1162,7 +1164,7 @@ async def list_my_pending_invites(request: Request) -> Dict[str, Any]:
     db_mgr = get_db()
 
     def _sync() -> Dict[str, Any]:
-        now = datetime.utcnow()
+        now = _utcnow_naive()
         with db_mgr.session_scope() as session:
             rows = (
                 session.query(OrgInviteRecord, OrganizationRecord)
@@ -1196,7 +1198,7 @@ async def accept_org_invite(payload: InviteAcceptRequest, request: Request) -> D
     db_mgr = get_db()
 
     def _sync() -> Dict[str, Any]:
-        now = datetime.utcnow()
+        now = _utcnow_naive()
         with db_mgr.session_scope() as session:
             inv: Optional[OrgInviteRecord] = None
             if raw_token:
@@ -1542,7 +1544,7 @@ async def list_org_invites(org_id: str, request: Request) -> Dict[str, Any]:
     db_mgr = get_db()
 
     def _sync() -> Dict[str, Any]:
-        now = datetime.utcnow()
+        now = _utcnow_naive()
         with db_mgr.session_scope() as session:
             caller_mem, org = _require_org_membership(session, org_id, caller_email)
             eff = resolve_effective_permissions(org_id, caller_email, db=db_mgr, session=session)
@@ -1567,7 +1569,7 @@ async def list_org_invites(org_id: str, request: Request) -> Dict[str, Any]:
 async def create_org_invite(org_id: str, payload: InviteCreateRequest, request: Request) -> Dict[str, Any]:
     caller_email = await resolve_caller_email(request, allow_default_email=False)
     target_email = (payload.email or "").strip().lower()
-    if not target_email or not _EMAIL_RE.match(target_email):
+    if not _is_valid_email_syntax(target_email):
         raise HTTPException(status_code=422, detail="Enter a valid invite email address.")
 
     target_role = (payload.baseRole or "viewer").strip().lower()
@@ -1609,7 +1611,7 @@ async def create_org_invite(org_id: str, payload: InviteCreateRequest, request: 
                     raise HTTPException(status_code=404, detail=f"Group(s) not found in organization: {', '.join(missing)}")
 
             raw_token = secrets.token_urlsafe(32)
-            now = datetime.utcnow()
+            now = _utcnow_naive()
             inv = OrgInviteRecord(
                 id=f"inv-{uuid.uuid4().hex[:12]}",
                 org_id=org_id,
@@ -1983,7 +1985,7 @@ async def update_org_policy(
             if normalized_rules is not None:
                 pol.rules_json = normalized_rules
 
-            pol.updated_at = datetime.utcnow()
+            pol.updated_at = _utcnow_naive()
             session.flush()
             return _serialize_policy(pol)
 

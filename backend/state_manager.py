@@ -1,5 +1,5 @@
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 from db import ClusterStateRecord, DatabaseManager, get_db, normalize_email
@@ -30,7 +30,7 @@ class StateManager:
         self._validate_cluster_name(cluster_name)
         clean_email = normalize_email(user_email)
         clean_org = org_id.strip() if org_id else None
-        now = datetime.utcnow().isoformat()
+        now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
         serializable_state = json.loads(json.dumps(state, default=str))
         with self.db.session_scope() as session:
             query = session.query(ClusterStateRecord)

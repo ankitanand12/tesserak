@@ -827,7 +827,7 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
         // Non-fatal profile sync fallback
       }
     };
-    syncProfile();
+    void syncProfile();
     return () => {
       active = false;
     };

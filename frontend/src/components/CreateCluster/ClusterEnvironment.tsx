@@ -152,7 +152,7 @@ const ClusterEnvironment: React.FC<Props> = ({ config, onChange }) => {
       }
     };
 
-    fetchEksVersions();
+    void fetchEksVersions();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config.accountId, config.region, userEmail]);
 
@@ -182,7 +182,7 @@ const ClusterEnvironment: React.FC<Props> = ({ config, onChange }) => {
       }
     };
 
-    fetchZones();
+    void fetchZones();
     return () => {
       active = false;
     };
@@ -215,7 +215,7 @@ const ClusterEnvironment: React.FC<Props> = ({ config, onChange }) => {
       }
     };
 
-    fetchSubnets();
+    void fetchSubnets();
     return () => {
       active = false;
     };

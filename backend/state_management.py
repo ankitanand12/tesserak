@@ -3,7 +3,7 @@ from fastapi import Request
 import json
 import boto3
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 
 class StateData:
     def __init__(self):
@@ -39,7 +39,7 @@ class StateData:
                 "nodeGroups": nodegroups,
                 "vpc": cluster.get('resourcesVpcConfig', {}),
                 "logging": cluster.get('logging', {}),
-                "lastUpdated": datetime.utcnow().isoformat(),
+                "lastUpdated": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
                 "tags": cluster.get('tags', {})
             }
         except Exception as e:
@@ -60,8 +60,8 @@ class StateData:
             }],
             "status": "CREATING",
             "createdBy": user_email,
-            "createdAt": datetime.utcnow().isoformat(),
-            "lastUpdated": datetime.utcnow().isoformat(),
+            "createdAt": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
+            "lastUpdated": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
             "desiredState": cluster_request,
             "history": []
         }
@@ -70,14 +70,14 @@ class StateData:
         """Record a change in the cluster state"""
         updated = dict(current_state.get("state", current_state))
         history_entry = {
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
             "type": change_type,
             "details": details
         }
         
         updated["history"] = list(updated.get("history", []))
         updated["history"].append(history_entry)
-        updated["lastUpdated"] = datetime.utcnow().isoformat()
+        updated["lastUpdated"] = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
 
         # Sync top-level comparison attributes if provided directly or nested under aws_state
         source_aws = details.get("aws_state") if isinstance(details, dict) else None

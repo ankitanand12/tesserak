@@ -6,7 +6,7 @@ import json
 import os
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List
 
@@ -123,8 +123,8 @@ def migrate_all(base_dir: Path, cleanup: bool = False) -> Dict[str, int]:
                             region=data.get("region"),
                             type=conn_type,
                             status=data.get("status", "connected"),
-                            created_at=data.get("createdAt") or datetime.utcnow().isoformat(),
-                            last_updated=data.get("lastUpdated") or datetime.utcnow().isoformat(),
+                            created_at=data.get("createdAt") or datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
+                            last_updated=data.get("lastUpdated") or datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
                         )
                     )
                     counts["connections"] += 1
@@ -150,7 +150,7 @@ def migrate_all(base_dir: Path, cleanup: bool = False) -> Dict[str, int]:
                         ClusterStateRecord(
                             user_email=clean_email,
                             cluster_name=cname,
-                            last_updated=data.get("last_updated") or datetime.utcnow().isoformat(),
+                            last_updated=data.get("last_updated") or datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
                             state_json=data.get("state") or {},
                         )
                     )
@@ -196,7 +196,7 @@ def migrate_all(base_dir: Path, cleanup: bool = False) -> Dict[str, int]:
                                 enabled=bool(r.get("enabled", True)),
                                 threshold=r.get("threshold"),
                                 violations=int(r.get("violations", 0)),
-                                updated_at=r.get("updatedAt") or datetime.utcnow().isoformat(),
+                                updated_at=r.get("updatedAt") or datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
                                 sort_order=idx,
                             )
                         )
@@ -215,7 +215,7 @@ def migrate_all(base_dir: Path, cleanup: bool = False) -> Dict[str, int]:
                                 endpoint=item.get("endpoint"),
                                 credential_hint=item.get("credentialHint", ""),
                                 status=item.get("status", "connected"),
-                                last_checked_at=item.get("lastCheckedAt") or datetime.utcnow().isoformat(),
+                                last_checked_at=item.get("lastCheckedAt") or datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
                                 latency_ms=int(item.get("latencyMs", 0)),
                                 managed_by=item.get("managedBy", "tesserak"),
                                 metadata_json=item.get("metadata", {}),
@@ -239,7 +239,7 @@ def migrate_all(base_dir: Path, cleanup: bool = False) -> Dict[str, int]:
                                 triggered_rule=apr.get("triggeredRule", ""),
                                 reason=apr.get("reason", ""),
                                 status=apr.get("status", "pending"),
-                                created_at=apr.get("createdAt") or datetime.utcnow().isoformat(),
+                                created_at=apr.get("createdAt") or datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
                                 decided_at=apr.get("decidedAt"),
                                 comment=apr.get("comment"),
                                 provision_spec_json=apr.get("provisionSpec"),
@@ -254,7 +254,7 @@ def migrate_all(base_dir: Path, cleanup: bool = False) -> Dict[str, int]:
                                 id=pr["id"],
                                 user_email=clean_email,
                                 payload_json=pr,
-                                created_at=pr.get("createdAt") or datetime.utcnow().isoformat(),
+                                created_at=pr.get("createdAt") or datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
                             )
                         )
                         counts["pending_resources"] += 1
@@ -279,7 +279,7 @@ def migrate_all(base_dir: Path, cleanup: bool = False) -> Dict[str, int]:
                                 status=pip.get("status", "Ready"),
                                 duration_sec=float(pip.get("durationSec", 0.0)),
                                 triggered_by=pip.get("triggeredBy", clean_email),
-                                last_run_at=pip.get("lastRunAt") or datetime.utcnow().isoformat(),
+                                last_run_at=pip.get("lastRunAt") or datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
                                 stages_json=pip.get("stages", []),
                                 recent_runs_json=pip.get("recentRuns", []),
                             )

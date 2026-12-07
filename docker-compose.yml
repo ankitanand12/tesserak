@@ -5,7 +5,7 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-tesserak}
       POSTGRES_USER: ${POSTGRES_USER:-tesserak}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tesserak123}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
       - tesserak_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -35,8 +35,9 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-tesserak}:${POSTGRES_PASSWORD:-tesserak123}@postgres:5432/${POSTGRES_DB:-tesserak}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-tesserak}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-tesserak}
       TESSERAK_SESSION_SECRET: ${TESSERAK_SESSION_SECRET:-}
+      TESSERAK_ALLOW_DEV_HEADER_AUTH: ${TESSERAK_ALLOW_DEV_HEADER_AUTH:-false}
       REDIS_URL: ${REDIS_URL:-}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
       CORS_ALLOW_ORIGIN_REGEX: ${CORS_ALLOW_ORIGIN_REGEX:-}
@@ -84,9 +85,9 @@ services:
       TESSERAK_AUTH0_CLIENT_ID: ${TESSERAK_AUTH0_CLIENT_ID:-}
       TESSERAK_AUTH0_AUDIENCE: ${TESSERAK_AUTH0_AUDIENCE:-}
     ports:
-      - "${FRONTEND_BIND_ADDR:-0.0.0.0}:${FRONTEND_PORT:-3000}:80"
+      - "${FRONTEND_BIND_ADDR:-0.0.0.0}:${FRONTEND_PORT:-3000}:8080"
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/runtime-config.js"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/runtime-config.js"]
       interval: 15s
       timeout: 5s
       retries: 3

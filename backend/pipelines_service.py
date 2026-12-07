@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import asyncio
@@ -20,7 +20,7 @@ from connections import ResolvedAwsCredentials, resolve_connection_credentials_s
 
 
 def _utc_now() -> str:
-    return datetime.utcnow().isoformat() + "Z"
+    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat() + "Z"
 
 
 def _cli_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
@@ -146,7 +146,8 @@ async def list_deployable_clusters(
         except Exception:
             pass
 
-    proc = subprocess.run(
+    proc = await asyncio.to_thread(
+        subprocess.run,
         ["kubectl", "config", "get-contexts", "-o", "name"],
         capture_output=True,
         text=True,

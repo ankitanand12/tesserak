@@ -9,7 +9,7 @@
 		max_size 50MB
 	}
 
-	reverse_proxy frontend:80 {
+	reverse_proxy frontend:8080 {
 		flush_interval -1
 		header_up Host {host}
 		header_up X-Real-IP {remote_host}

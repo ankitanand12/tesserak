@@ -153,7 +153,7 @@ const ConnectorList: React.FC<ConnectorListProps> = ({
       }
     };
 
-    checkStatus();
+    void checkStatus();
     const interval = setInterval(checkStatus, 120000);
     return () => {
       cancelled = true;

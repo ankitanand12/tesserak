@@ -211,6 +211,9 @@ class FakeRbacK8sAccess:
 
 class RbacPoliciesPhase3Tests(unittest.TestCase):
     def setUp(self):
+        dev_auth_patch = patch.dict(os.environ, {"TESSERAK_ALLOW_DEV_HEADER_AUTH": "true"})
+        dev_auth_patch.start()
+        self.addCleanup(dev_auth_patch.stop)
         connections._ACCOUNT_CONN_CACHE.clear()
         resources_service.invalidate_resource_cache()
         backend_main.invalidate_cluster_list_cache()

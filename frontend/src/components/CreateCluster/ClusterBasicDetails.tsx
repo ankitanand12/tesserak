@@ -75,7 +75,7 @@ const ClusterBasicDetails: React.FC<Props> = ({ config, onChange }) => {
       }
     };
 
-    if (userEmail) fetchAccounts();
+    if (userEmail) void fetchAccounts();
   }, [userEmail]);
 
   // Fetch regions when account is selected
@@ -104,7 +104,7 @@ const ClusterBasicDetails: React.FC<Props> = ({ config, onChange }) => {
       }
     };
 
-    fetchRegions();
+    void fetchRegions();
   }, [config.accountId, userEmail]);
 
   // Fetch VPCs when region is selected
@@ -136,7 +136,7 @@ const ClusterBasicDetails: React.FC<Props> = ({ config, onChange }) => {
       }
     };
 
-    fetchVPCs();
+    void fetchVPCs();
   }, [config.accountId, config.region, userEmail]);
 
   const handleChange = (field: keyof ClusterConfig, value: any) => {

@@ -306,7 +306,7 @@ const ClusterAddons: React.FC<Props> = ({ config, onChange }) => {
     };
 
     if (config.environment.kubernetesVersion) {
-      fetchAddonVersions();
+      void fetchAddonVersions();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config.environment.kubernetesVersion, config.region, userEmail]);

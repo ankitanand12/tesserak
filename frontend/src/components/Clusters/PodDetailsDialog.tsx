@@ -391,7 +391,7 @@ export const PodDetailsDialog: React.FC<PodDetailsDialogProps> = ({
                 size="small"
                 startIcon={<CopyIcon fontSize="small" />}
                 onClick={() => {
-                  navigator.clipboard?.writeText(rawJsonString);
+                  void navigator.clipboard?.writeText(rawJsonString);
                   setCopiedRaw(true);
                   setTimeout(() => setCopiedRaw(false), 1200);
                 }}

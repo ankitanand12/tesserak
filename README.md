@@ -106,7 +106,7 @@ tesserak/
 │   ├── requirements.txt
 │   └── .env.example
 └── frontend/
-    ├── Dockerfile               # Multi-stage node:20-alpine build -> nginx:1.27-alpine runtime
+    ├── Dockerfile               # Multi-stage node:20-alpine build -> nginx-unprivileged:1.27-alpine (:8080)
     ├── nginx.conf               # Reverse proxy (/.well-known/, /api/, /clusters SPA vs API, SSE/WS, /runtime-config.js)
     ├── docker-entrypoint.sh     # Runtime config generator for window.__TESSERAK_CONFIG__
     ├── package.json
@@ -138,7 +138,7 @@ tesserak/
 
 - **Python**: 3.10+ (e.g., 3.12 virtualenv) recommended (3.9.2+ minimum required by the Auth0 API SDK)
 - **Node.js & npm**: Node 18+ recommended
-- **PostgreSQL**: Local or remote instance (default: `postgresql://tesserak:tesserak123@localhost:5432/tesserak`)
+- **PostgreSQL**: Local or remote instance configured via `DATABASE_URL` (for Docker Compose, set `POSTGRES_PASSWORD` in `.env`)
 - **CLI Tools (for CI/CD pipelines, pod inspection & community add-ons)**: `git`, `docker`, `aws`, `kubectl`, `helm`
 
 ---
@@ -148,11 +148,13 @@ tesserak/
 Run the full stack (`postgres`, `backend`, `frontend`) with one command:
 
 ```bash
-cp .env.docker.example .env
+[ -f .env ] || cp .env.docker.example .env
+grep -q '^POSTGRES_PASSWORD=.\+' .env || printf '\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" >> .env
+grep -q '^TESSERAK_SESSION_SECRET=.\+' .env || printf 'TESSERAK_SESSION_SECRET=%s\n' "$(openssl rand -hex 32)" >> .env
 docker compose up -d --build
 ```
 
-- **Frontend (Nginx SPA + Reverse Proxy)**: `http://localhost:3000` (configurable via `FRONTEND_PORT`, proxies `/api/` and non-HTML `/clusters*` requests, including SSE and WebSockets, to `backend:8000`)
+- **Frontend (Nginx SPA + Reverse Proxy)**: `http://localhost:3000` (configurable via `FRONTEND_PORT`, maps to non-root container port `8080` and proxies `/api/`, `/.well-known/`, and non-HTML `/clusters*` requests, including SSE and WebSockets, to `backend:8000`)
 - **Backend API**: `http://localhost:8000` (configurable via `BACKEND_PORT`, healthcheck `GET /api/auth/status`)
 - **Optional Redis Cache (`--profile scale`)**: Set `REDIS_URL=redis://redis:6379/0` in `.env` and start with:
 
@@ -165,7 +167,7 @@ The frontend container injects `window.__TESSERAK_CONFIG__` into `/usr/share/ngi
 
 ### Public HTTPS Deployment (GCP / EC2 + Custom Domain)
 1. Configure a DNS `A` record for your subdomain (e.g., `app.technophilesworld.com`) pointing to your VM's static public IP, and allow inbound TCP ports `80` and `443` in your cloud firewall (keep `3000`, `8000`, and `5432` closed externally).
-2. Generate a strong `TESSERAK_SESSION_SECRET` (`openssl rand -hex 32`) and `POSTGRES_PASSWORD` in `.env` (**back up `TESSERAK_SESSION_SECRET` and never change it after deployment**, as it wraps per-org Data Encryption Keys and OIDC keys in PostgreSQL). Set `FRONTEND_BIND_ADDR=127.0.0.1` and `BACKEND_BIND_ADDR=127.0.0.1`, and set `DOMAIN`, `ACME_EMAIL`, `FRONTEND_URL`, `CORS_ALLOWED_ORIGINS`, and `TESSERAK_OIDC_ISSUER_URL` to your HTTPS origin (`https://app.technophilesworld.com`). Leave `TESSERAK_API_URL` empty to route API, SSE, OIDC, and WebSocket traffic through Nginx + Caddy on the same origin.
+2. Generate strong secrets (`TESSERAK_SESSION_SECRET=$(openssl rand -hex 32)` and `POSTGRES_PASSWORD`) and put the **literal values** into `.env` (**back up `TESSERAK_SESSION_SECRET` and never change it after deployment**, as it wraps per-org Data Encryption Keys and OIDC keys in PostgreSQL). `docker-compose.prod.yml` pins `TESSERAK_ALLOW_DEV_HEADER_AUTH=false` so Auth0 JWT or signed Tesserak email tokens are always required. Set `FRONTEND_BIND_ADDR=127.0.0.1` and `BACKEND_BIND_ADDR=127.0.0.1`, and set `DOMAIN`, `ACME_EMAIL`, `FRONTEND_URL`, `CORS_ALLOWED_ORIGINS`, and `TESSERAK_OIDC_ISSUER_URL` to your HTTPS origin (`https://app.technophilesworld.com`). Leave `TESSERAK_API_URL` empty to route API, SSE, OIDC, and WebSocket traffic through Nginx + Caddy on the same origin.
 3. If using Auth0, configure `TESSERAK_AUTH0_DOMAIN`, `TESSERAK_AUTH0_CLIENT_ID`, `TESSERAK_AUTH0_AUDIENCE`, `AUTH0_DOMAIN`, and `AUTH0_AUDIENCE` in `.env` and add `https://app.technophilesworld.com` to Auth0 Allowed Callback/Logout/Web Origins & CORS.
 4. Start the stack with the Caddy HTTPS overlay (`docker-compose.prod.yml`):
 
@@ -187,7 +189,8 @@ cp frontend/.env.example frontend/.env
 ```
 
 Key backend variables (`backend/.env`):
-- `DATABASE_URL`: PostgreSQL connection string (defaults to `postgresql://tesserak:tesserak123@localhost:5432/tesserak`).
+- `DATABASE_URL`: PostgreSQL connection string (required; fails fast on startup if unset).
+- `TESSERAK_ALLOW_DEV_HEADER_AUTH`: Explicit dev-only opt-in (`false` by default) allowing unauthenticated `X-User-Email` / fallback requests when Auth0 is unconfigured; must remain `false` in production.
 - `TESSERAK_ENCRYPTION_KEY`: Optional custom Fernet key for encrypting stored AWS/integration secrets.
 - `TESSERAK_CATALOG_AWS_ACCESS_KEY_ID`, `TESSERAK_CATALOG_AWS_SECRET_ACCESS_KEY`, `TESSERAK_CATALOG_AWS_REGION`: Optional read-only IAM credentials used for global AWS catalog endpoints (`eks-versions`, `addon-versions`, `eks-ami`, `eks-instance-types`).
 - `TESSERAK_ASSUME_ROLE_ACCESS_KEY_ID`, `TESSERAK_ASSUME_ROLE_SECRET_ACCESS_KEY`, `TESSERAK_ASSUME_ROLE_SESSION_TOKEN`, `TESSERAK_DEFAULT_AWS_REGION`: Optional base AWS caller credentials and default region for cross-account `sts:AssumeRole` connectors (`iam_role`).

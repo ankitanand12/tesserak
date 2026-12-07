@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 import asyncio
 import hashlib
@@ -29,7 +29,44 @@ _THREAD_CLIENT_MAX_PER_THREAD = 32
 
 
 def _utc_now() -> str:
-    return datetime.utcnow().isoformat() + "Z"
+    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat() + "Z"
+
+
+def _extract_role_account_id(conn: Any) -> str:
+    role_arn = (getattr(conn, "roleArn", None) or "").strip()
+    if role_arn.startswith("arn:"):
+        parts = role_arn.split(":")
+        if len(parts) >= 5 and len(parts[4]) == 12 and parts[4].isdigit():
+            return parts[4]
+    return ""
+
+
+def _expected_bucket_owner_kwargs(conn: Any, region: Optional[str] = None) -> Dict[str, str]:
+    stored_acct = (getattr(conn, "accountId", None) or "").strip()
+    stored_valid = stored_acct if len(stored_acct) == 12 and stored_acct.isdigit() else ""
+    role_acct = _extract_role_account_id(conn)
+    if stored_valid and role_acct and stored_valid != role_acct:
+        raise ValueError(
+            f"AWS connector accountId '{stored_valid}' does not match roleArn account '{role_acct}'."
+        )
+
+    creds_acct = ""
+    if _aws_session is _ORIGINAL_AWS_SESSION:
+        creds = resolve_connection_credentials_sync(
+            conn,
+            region=region or getattr(conn, "region", None) or "us-east-1",
+            allow_raw_fallback=True,
+        )
+        raw_c_acct = (creds.account_id or "").strip()
+        if len(raw_c_acct) == 12 and raw_c_acct.isdigit():
+            creds_acct = raw_c_acct
+            if stored_valid and creds_acct != stored_valid:
+                raise ValueError(
+                    f"AWS connector accountId '{stored_valid}' does not match resolved credential account '{creds_acct}'."
+                )
+
+    owner = creds_acct or role_acct or stored_valid
+    return {"ExpectedBucketOwner": owner} if owner else {}
 
 
 def _digest(value: Optional[str]) -> str:
@@ -53,6 +90,9 @@ def _aws_session(conn: Any, region: Optional[str] = None) -> boto3.Session:
     if creds.session_token:
         session_kwargs["aws_session_token"] = creds.session_token
     return boto3.Session(**session_kwargs)
+
+
+_ORIGINAL_AWS_SESSION = _aws_session
 
 
 def _thread_client(conn: Any, service: str, region: Optional[str] = None):
@@ -285,7 +325,7 @@ def _inspect_sqs_queue_sync(conn: Any, q_url: str, region: str, now: str) -> Dic
     created_iso = now
     if attrs.get("CreatedTimestamp"):
         try:
-            created_iso = datetime.utcfromtimestamp(int(attrs["CreatedTimestamp"])).isoformat() + "+00:00"
+            created_iso = datetime.fromtimestamp(int(attrs["CreatedTimestamp"]), tz=timezone.utc).isoformat()
         except (TypeError, ValueError):
             created_iso = now
     return {
@@ -443,6 +483,7 @@ def execute_aws_provision(conn: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
 
     if service_type == "S3 Bucket":
         s3 = session.client("s3")
+        owner_kwargs = _expected_bucket_owner_kwargs(conn, region)
         create_kwargs: Dict[str, Any] = {"Bucket": name}
         if region != "us-east-1":
             create_kwargs["CreateBucketConfiguration"] = {"LocationConstraint": region}
@@ -453,6 +494,7 @@ def execute_aws_provision(conn: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
                 ServerSideEncryptionConfiguration={
                     "Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]
                 },
+                **owner_kwargs,
             )
         if not public_access:
             s3.put_public_access_block(
@@ -463,6 +505,7 @@ def execute_aws_provision(conn: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
                     "BlockPublicPolicy": True,
                     "RestrictPublicBuckets": True,
                 },
+                **owner_kwargs,
             )
         return {
             "id": f"aws-s3-{name}",
@@ -576,11 +619,13 @@ def execute_aws_reconcile(conn: Any, resource_id: str) -> str:
     if resource_id.startswith("aws-s3-"):
         bucket = resource_id[len("aws-s3-") :]
         s3 = session.client("s3")
+        owner_kwargs = _expected_bucket_owner_kwargs(conn)
         s3.put_bucket_encryption(
             Bucket=bucket,
             ServerSideEncryptionConfiguration={
                 "Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]
             },
+            **owner_kwargs,
         )
         s3.put_public_access_block(
             Bucket=bucket,
@@ -590,6 +635,7 @@ def execute_aws_reconcile(conn: Any, resource_id: str) -> str:
                 "BlockPublicPolicy": True,
                 "RestrictPublicBuckets": True,
             },
+            **owner_kwargs,
         )
         return f"Applied S3 AES256 encryption + BlockPublicAccess on bucket '{bucket}' in AWS."
     if resource_id.startswith("aws-sqs-"):
@@ -605,7 +651,8 @@ def execute_aws_delete(conn: Any, resource_id: str) -> str:
     session = _aws_session(conn)
     if resource_id.startswith("aws-s3-"):
         bucket = resource_id[len("aws-s3-") :]
-        session.client("s3").delete_bucket(Bucket=bucket)
+        owner_kwargs = _expected_bucket_owner_kwargs(conn)
+        session.client("s3").delete_bucket(Bucket=bucket, **owner_kwargs)
         return f"Deleted S3 bucket '{bucket}' from AWS."
     if resource_id.startswith("aws-sqs-"):
         q_name = resource_id[len("aws-sqs-") :]

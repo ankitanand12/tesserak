@@ -576,7 +576,7 @@ export const TerminalDockProvider: React.FC<{
       } catch (e) {
         if (!abort.signal.aborted) {
           const msg = errorMessage(e);
-          if (/^(404|410)\b|not found|gone/i.test(msg)) {
+          if (/^(?:404|410)\b|(?:not found|gone)/i.test(msg)) {
             setSession((prev) => {
               const ended = prev ? { ...prev, status: 'ended', reason: msg } : prev;
               sessionRef.current = ended;

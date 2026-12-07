@@ -1481,7 +1481,7 @@ export default function ResourceExplorer({
     effectiveRev
   );
   const namespaceOptions = useMemo(
-    () => (nsRead.data?.items || []).map((i) => i.name).filter(Boolean).sort(),
+    () => (nsRead.data?.items || []).map((i) => i.name).filter(Boolean).sort((a, b) => a.localeCompare(b)),
     [nsRead.data]
   );
 

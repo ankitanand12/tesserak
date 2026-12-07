@@ -273,7 +273,7 @@ const ConnectorForm: React.FC<ConnectorFormProps> = ({
       }
     };
 
-    loadOnboardingConfig();
+    void loadOnboardingConfig();
     return () => {
       cancelled = true;
     };

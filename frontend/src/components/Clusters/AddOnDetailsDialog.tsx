@@ -166,9 +166,15 @@ const KeyVal: React.FC<{ label: string; value?: React.ReactNode; copyValue?: str
               size="small"
               aria-label={`Copy ${label}`}
               onClick={() => {
-                navigator.clipboard?.writeText(copyValue);
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1200);
+                if (!navigator.clipboard?.writeText) {
+                  return;
+                }
+                void Promise.resolve(navigator.clipboard.writeText(copyValue))
+                  .then(() => {
+                    setCopied(true);
+                    setTimeout(() => setCopied(false), 1200);
+                  })
+                  .catch(() => {});
               }}
             >
               <CopyIcon sx={{ fontSize: 14 }} />
@@ -199,6 +205,22 @@ const COMMUNITY_ADDON_ALIASES: Record<string, string[]> = {
   'grafana-stack': ['grafana-stack', 'kube-prometheus-stack', 'grafana', 'prometheus', 'alertmanager'],
 };
 
+const stripChartVersionSuffix = (value: string): string => {
+  const isDigit = (code: number) => code >= 48 && code <= 57;
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.charCodeAt(i) !== 45) continue;
+    let j = i + 1;
+    if (j >= value.length || !isDigit(value.charCodeAt(j))) continue;
+    while (j < value.length && isDigit(value.charCodeAt(j))) {
+      j += 1;
+    }
+    if (j < value.length && value.charCodeAt(j) === 46 && j + 1 < value.length && isDigit(value.charCodeAt(j + 1))) {
+      return value.slice(0, i);
+    }
+  }
+  return value;
+};
+
 const buildCommunityReleaseTokens = (ca: CommunityClusterAddon): { exact: Set<string>; stems: Set<string> } => {
   const exact = new Set<string>();
   const stems = new Set<string>();
@@ -206,7 +228,7 @@ const buildCommunityReleaseTokens = (ca: CommunityClusterAddon): { exact: Set<st
     const val = (raw || '').trim().toLowerCase();
     if (!val) continue;
     exact.add(val);
-    const base = val.replace(/-\d+\.\d+.*$/, '');
+    const base = stripChartVersionSuffix(val);
     if (base) {
       exact.add(base);
       stems.add(base);
@@ -269,7 +291,7 @@ const matchesCommunityAddonPod = (
 
   const helmChart = (labels['helm.sh/chart'] || '').trim();
   if (helmChart) {
-    return matchesPrefixOrExact(helmChart.replace(/-\d+\.\d+.*$/, ''), stems);
+    return matchesPrefixOrExact(stripChartVersionSuffix(helmChart), stems);
   }
 
   for (const key of ['app.kubernetes.io/name', 'app.kubernetes.io/part-of', 'app', 'k8s-app']) {

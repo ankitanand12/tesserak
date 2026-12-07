@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 import re
 
@@ -53,7 +53,7 @@ class TenantContext:
 
 
 def default_guardrail_rules_payload() -> List[Dict[str, Any]]:
-    now = datetime.utcnow().isoformat() + "Z"
+    now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat() + "Z"
     return [
         {
             "id": "gr-cost-ceiling",
@@ -186,18 +186,17 @@ async def resolve_caller_email(request: Request, allow_default_email: bool = Fal
         claim_email = (claims.get("email") or "").strip()
         if claim_email:
             return normalize_email(claim_email)
-        header_email = (request.headers.get("x-user-email") or "").strip()
-        if header_email:
-            return normalize_email(header_email)
         sub = (claims.get("sub") or "").strip()
         if sub:
             return normalize_email(sub)
+        raise HTTPException(status_code=401, detail="Authenticated token missing email and subject claims.")
 
-    header_email = (request.headers.get("x-user-email") or "").strip()
-    if header_email:
-        return normalize_email(header_email)
-    if allow_default_email:
-        return normalize_email("demo@tesserak.dev")
+    if auth.is_dev_header_auth_enabled():
+        header_email = (request.headers.get("x-user-email") or "").strip()
+        if header_email:
+            return normalize_email(header_email)
+        if allow_default_email:
+            return normalize_email("demo@tesserak.dev")
     raise HTTPException(status_code=401, detail="Authentication required.")
 
 
@@ -404,7 +403,7 @@ async def update_org(org_id: str, payload: OrgPatchRequest, request: Request) ->
                     raise HTTPException(status_code=409, detail="Organization slug already exists.")
                 org.slug = clean_slug
 
-            org.updated_at = datetime.utcnow()
+            org.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
             session.flush()
             return serialize_org(org, mem)
 

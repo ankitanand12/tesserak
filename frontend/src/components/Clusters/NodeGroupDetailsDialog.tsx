@@ -130,7 +130,7 @@ const KeyVal: React.FC<{ label: string; value?: React.ReactNode; copyValue?: str
               size="small"
               aria-label={`Copy ${label}`}
               onClick={() => {
-                navigator.clipboard?.writeText(copyValue);
+                void navigator.clipboard?.writeText(copyValue);
                 setCopied(true);
                 setTimeout(() => setCopied(false), 1200);
               }}
