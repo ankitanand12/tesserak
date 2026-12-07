@@ -165,6 +165,7 @@ class UserRecord(Base):
     mobile_country_code = Column(String(16), nullable=False, default="+1")
     mobile_number = Column(String(64), nullable=False, default="")
     avatar_url = Column(Text, nullable=True)
+    default_org_id = Column(String(64), nullable=True)
     created_at = Column(Integer, nullable=False)
     updated_at = Column(DateTime, nullable=False, default=_utcnow_naive, onupdate=_utcnow_naive)
 
@@ -430,10 +431,27 @@ class DatabaseManager:
             self._initializing_schema = True
             try:
                 Base.metadata.create_all(bind=self.engine)
+                self._migrate_user_default_org_column()
                 self.migrate_legacy_user_tenants()
                 self._schema_ready = True
             finally:
                 self._initializing_schema = False
+
+    def _migrate_user_default_org_column(self) -> None:
+        insp = inspect(self.engine)
+        table_names = set(insp.get_table_names())
+        if "users" in table_names:
+            cols = {c["name"] for c in insp.get_columns("users")}
+            if "default_org_id" not in cols:
+                with self.engine.begin() as conn:
+                    conn.execute(text('ALTER TABLE "users" ADD COLUMN default_org_id VARCHAR(64)'))
+        if "user_identity_links" in table_names:
+            link_cols = {c["name"] for c in insp.get_columns("user_identity_links")}
+            if "verified_at" not in link_cols:
+                with self.engine.begin() as conn:
+                    conn.execute(
+                        text('ALTER TABLE "user_identity_links" ADD COLUMN verified_at FLOAT NOT NULL DEFAULT 0.0')
+                    )
 
     @contextmanager
     def session_scope(self) -> Generator[Session, None, None]:

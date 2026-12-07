@@ -11,9 +11,11 @@ const DEFAULT_MAX_AGE_MS = 30 * 60 * 1000;
 
 const STORAGE_PREFIX = 'tesserak_swr::';
 const ACTIVE_ORG_STORAGE_KEY = 'tesserak_active_org_id';
+const ACTIVE_ORG_OWNER_STORAGE_KEY = 'tesserak_active_org_owner';
 const MAX_ENTRY_BYTES = 260_000;
 
 let inMemoryActiveOrgId = 'default';
+let inMemoryActiveOrgOwner: string | null = null;
 
 export function getActiveSwrOrgId(): string {
   if (typeof window !== 'undefined') {
@@ -43,6 +45,37 @@ export function setActiveSwrOrgId(orgId?: string | null): string {
     }
   }
   return resolved;
+}
+
+export function getActiveSwrOrgOwner(): string | null {
+  if (typeof window !== 'undefined') {
+    try {
+      const stored = (window.localStorage.getItem(ACTIVE_ORG_OWNER_STORAGE_KEY) || '')
+        .trim()
+        .toLowerCase();
+      return stored || null;
+    } catch {
+      return inMemoryActiveOrgOwner;
+    }
+  }
+  return inMemoryActiveOrgOwner;
+}
+
+export function setActiveSwrOrgOwner(ownerEmail?: string | null): string | null {
+  const normalized = (ownerEmail || '').trim().toLowerCase() || null;
+  inMemoryActiveOrgOwner = normalized;
+  if (typeof window !== 'undefined') {
+    try {
+      if (!normalized) {
+        window.localStorage.removeItem(ACTIVE_ORG_OWNER_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(ACTIVE_ORG_OWNER_STORAGE_KEY, normalized);
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+  return normalized;
 }
 
 function readStorageEntry<T>(fullKey: string, maxAgeMs: number): CacheEntry<T> | undefined {

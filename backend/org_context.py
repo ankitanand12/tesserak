@@ -401,6 +401,7 @@ def _reconcile_legacy_identity_internal(
 
         changed = False
         source_org_to_invalidate: Optional[str] = None
+        merged_target_org_id: Optional[str] = None
         affected_org_ids: Set[str] = set()
         link_subject = subject_to_link or legacy_sub
         sub_cache_key = _subject_link_cache_key(db_mgr, link_subject)
@@ -537,6 +538,7 @@ def _reconcile_legacy_identity_internal(
                     source_org_id = legacy_personal.id
                     target_org_id = email_personal.id
                     source_org_to_invalidate = source_org_id
+                    merged_target_org_id = target_org_id
                     affected_org_ids.update((source_org_id, target_org_id))
 
                     # Ensure DEKs are available even if created concurrently after prewarm
@@ -693,6 +695,9 @@ def _reconcile_legacy_identity_internal(
                     session.query(OrgMembershipRecord).filter(
                         OrgMembershipRecord.org_id == source_org_id
                     ).delete(synchronize_session=False)
+                    session.query(UserRecord).filter(
+                        UserRecord.default_org_id == source_org_id
+                    ).update({UserRecord.default_org_id: target_org_id}, synchronize_session=False)
                     session.delete(legacy_personal)
                     session.flush()
 
@@ -795,6 +800,9 @@ def _reconcile_legacy_identity_internal(
                 legacy_user = session.get(UserRecord, legacy_sub)
                 if legacy_user is not None:
                     changed = True
+                    legacy_default_org = (getattr(legacy_user, "default_org_id", None) or "").strip() or None
+                    if source_org_to_invalidate and merged_target_org_id and legacy_default_org == source_org_to_invalidate:
+                        legacy_default_org = merged_target_org_id
                     email_user = session.get(UserRecord, clean_email)
                     if email_user is not None:
                         if not (email_user.first_name or "").strip() and (legacy_user.first_name or "").strip():
@@ -807,6 +815,8 @@ def _reconcile_legacy_identity_internal(
                             email_user.mobile_number = legacy_user.mobile_number
                             if (legacy_user.mobile_country_code or "").strip():
                                 email_user.mobile_country_code = legacy_user.mobile_country_code
+                        if not (getattr(email_user, "default_org_id", None) or "").strip() and legacy_default_org:
+                            email_user.default_org_id = legacy_default_org
                         session.delete(legacy_user)
                     else:
                         migrated_user = UserRecord(
@@ -820,6 +830,7 @@ def _reconcile_legacy_identity_internal(
                             mobile_country_code=legacy_user.mobile_country_code,
                             mobile_number=legacy_user.mobile_number,
                             avatar_url=legacy_user.avatar_url,
+                            default_org_id=legacy_default_org,
                             created_at=legacy_user.created_at,
                         )
                         session.add(migrated_user)
@@ -1002,6 +1013,7 @@ def serialize_org(
     org: OrganizationRecord,
     membership: OrgMembershipRecord,
     effective: Optional[Any] = None,
+    is_default: bool = False,
 ) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "id": org.id,
@@ -1010,6 +1022,7 @@ def serialize_org(
         "accountType": org.account_type,
         "baseRole": membership.base_role,
         "isPersonal": org.account_type == "personal",
+        "isDefault": bool(is_default),
         "createdBy": org.created_by,
         "createdAt": org.created_at.isoformat() if org.created_at else None,
         "joinedAt": membership.joined_at.isoformat() if membership.joined_at else None,
@@ -1019,6 +1032,28 @@ def serialize_org(
         out["platformScopes"] = list(effective.platform_scopes)
         out["isClusterAdmin"] = bool(effective.is_cluster_admin)
     return out
+
+
+def _resolve_user_default_org_id(
+    session: Session,
+    user_email: str,
+    rows: List[Tuple[OrgMembershipRecord, OrganizationRecord]],
+) -> str:
+    if not rows:
+        return ""
+    clean_email = normalize_email(user_email)
+    valid_ids = {org.id for _, org in rows}
+    user_row = session.get(UserRecord, clean_email)
+    preferred = (getattr(user_row, "default_org_id", None) or "").strip() if user_row else ""
+    if preferred and preferred in valid_ids:
+        return preferred
+    for _, org in rows:
+        if org.account_type == "personal":
+            return org.id
+    for mem, org in rows:
+        if mem.base_role == "owner":
+            return org.id
+    return rows[0][1].id
 
 
 async def resolve_caller_email(request: Request, allow_default_email: bool = False) -> str:
@@ -1136,9 +1171,10 @@ async def resolve_tenant_context(
                 )
                 if not rows:
                     raise HTTPException(status_code=403, detail="No organization membership found.")
+                default_org_id = _resolve_user_default_org_id(session, user_email, rows)
                 mem, org = next(
-                    ((m, o) for m, o in rows if o.account_type == "personal"),
-                    next(((m, o) for m, o in rows if m.base_role == "owner"), rows[0]),
+                    ((m, o) for m, o in rows if o.id == default_org_id),
+                    rows[0],
                 )
             return TenantContext(
                 user_email=user_email,
@@ -1187,22 +1223,72 @@ async def list_orgs(request: Request) -> Dict[str, Any]:
                 rows,
                 key=lambda pair: (0 if pair[1].account_type == "personal" else 1, pair[0].joined_at or datetime.min),
             )
+            default_org_id = _resolve_user_default_org_id(session, user_email, rows_sorted)
             orgs = [
                 serialize_org(
                     org,
                     mem,
                     effective=resolve_effective_permissions(org.id, user_email, db=db_mgr, session=session),
+                    is_default=(org.id == default_org_id),
                 )
                 for mem, org in rows_sorted
             ]
             org_ids = {o["id"] for o in orgs}
             if requested_org_id and requested_org_id in org_ids:
                 active_org_id = requested_org_id
+            elif default_org_id and default_org_id in org_ids:
+                active_org_id = default_org_id
             else:
                 active_org_id = orgs[0]["id"] if orgs else ""
-            return {"orgs": orgs, "activeOrgId": active_org_id}
+            return {"orgs": orgs, "activeOrgId": active_org_id, "defaultOrgId": default_org_id}
 
     return await asyncio.to_thread(_list_sync)
+
+
+@router.put("/api/orgs/{org_id}/default")
+async def set_default_org(org_id: str, request: Request) -> Dict[str, Any]:
+    user_email = await resolve_caller_email(request, allow_default_email=False)
+    db_mgr = get_db()
+
+    def _set_default_sync() -> Dict[str, Any]:
+        with db_mgr.session_scope() as session:
+            row = (
+                session.query(OrgMembershipRecord, OrganizationRecord)
+                .join(OrganizationRecord, OrgMembershipRecord.org_id == OrganizationRecord.id)
+                .filter(
+                    OrgMembershipRecord.org_id == org_id,
+                    OrgMembershipRecord.user_email == user_email,
+                )
+                .first()
+            )
+            if not row:
+                raise HTTPException(status_code=403, detail="Not a member of this organization.")
+            mem, org = row
+
+            user_row = session.get(UserRecord, user_email)
+            if user_row is None:
+                user_row = UserRecord(
+                    email=user_email,
+                    first_name="",
+                    last_name="",
+                    account_type="organization" if org.account_type == "organization" else "individual",
+                    organization=org.name if org.account_type == "organization" else "Individual Workspace",
+                    auth_provider="auth0" if "|" in user_email else "local",
+                    mobile_country_code="+1",
+                    mobile_number="",
+                    default_org_id=org.id,
+                    created_at=int(time.time()),
+                )
+                session.add(user_row)
+            else:
+                user_row.default_org_id = org.id
+            session.flush()
+            return {
+                "defaultOrgId": org.id,
+                "org": serialize_org(org, mem, is_default=True),
+            }
+
+    return await asyncio.to_thread(_set_default_sync)
 
 
 @router.post("/api/orgs", status_code=201)
@@ -1303,7 +1389,9 @@ async def update_org(org_id: str, payload: OrgPatchRequest, request: Request) ->
 
             org.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
             session.flush()
-            return serialize_org(org, mem)
+            user_row = session.get(UserRecord, user_email)
+            is_default = bool(user_row and (user_row.default_org_id or "").strip() == org.id)
+            return serialize_org(org, mem, is_default=is_default)
 
     return await asyncio.to_thread(_patch_sync)
 
@@ -1384,6 +1472,9 @@ async def delete_org(org_id: str, request: Request) -> Dict[str, Any]:
 
             session.query(OrgMembershipRecord).filter(OrgMembershipRecord.org_id == org_id).delete(
                 synchronize_session=False
+            )
+            session.query(UserRecord).filter(UserRecord.default_org_id == org_id).update(
+                {UserRecord.default_org_id: None}, synchronize_session=False
             )
             session.delete(org)
             session.flush()

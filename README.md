@@ -251,7 +251,7 @@ CI=true npm test -- --watchAll=false
 | Method & Path | Purpose |
 | :--- | :--- |
 | `GET /` / `GET /api/auth/status` | Service health & Auth0 status |
-| `GET /api/orgs` / `POST /api/orgs` / `PATCH /api/orgs/{org_id}` / `DELETE /api/orgs/{org_id}` | Multi-tenant workspace list, create, update, and atomic deletion |
+| `GET /api/orgs` / `POST /api/orgs` / `PATCH /api/orgs/{org_id}` / `PUT /api/orgs/{org_id}/default` / `DELETE /api/orgs/{org_id}` | Multi-tenant workspace list, create, update, default preference (`users.default_org_id`), and atomic deletion |
 | `POST /api/orgs/{org_id}/export` / `POST /api/orgs/import` | Export/import `tesserak.org.bundle/v1` workspace backups (passphrase-encrypted or redacted) |
 | `GET/PATCH/DELETE /api/orgs/{org_id}/members*` | List members, update base roles, and remove organization members |
 | `GET/POST/DELETE /api/orgs/{org_id}/invites*` / `GET /api/orgs/invites/pending` / `POST /api/orgs/invites/accept` | Manage organization team invites and accept pending invitations |

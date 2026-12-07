@@ -52,6 +52,8 @@ import {
   Preview as PreviewIcon,
   Refresh as RefreshIcon,
   Security as SecurityIcon,
+  Star as StarIcon,
+  StarBorder as StarBorderIcon,
 } from '@mui/icons-material';
 import { ConfirmDeleteDialog } from '../components/ConfirmDeleteDialog';
 import { Perspective3DCard } from '../components/Perspective3DCard';
@@ -368,6 +370,7 @@ export const Settings: React.FC = () => {
     refreshOrgs,
     switchOrg,
     createOrg,
+    setDefaultOrg,
     canPlatform,
     refreshAccess,
   } = useTesserakAuth();
@@ -449,6 +452,7 @@ export const Settings: React.FC = () => {
   const [workspaceName, setWorkspaceName] = useState(activeOrg?.name || '');
   const [workspaceSlug, setWorkspaceSlug] = useState(activeOrg?.slug || '');
   const [savingWorkspace, setSavingWorkspace] = useState(false);
+  const [settingDefault, setSettingDefault] = useState(false);
   const [workspaceMsg, setWorkspaceMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deletingWorkspace, setDeletingWorkspace] = useState(false);
@@ -1173,6 +1177,26 @@ export const Settings: React.FC = () => {
       });
     } finally {
       setSavingWorkspace(false);
+    }
+  };
+
+  const handleSetDefaultWorkspace = async () => {
+    if (!activeOrg) return;
+    setSettingDefault(true);
+    setWorkspaceMsg(null);
+    try {
+      await setDefaultOrg(activeOrg.id);
+      setWorkspaceMsg({
+        type: 'success',
+        text: `${activeOrg.name} is now your default workspace.`,
+      });
+    } catch (err) {
+      setWorkspaceMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to set default workspace',
+      });
+    } finally {
+      setSettingDefault(false);
     }
   };
 
@@ -2808,7 +2832,15 @@ export const Settings: React.FC = () => {
                   </Typography>
                 </Box>
                 {activeOrg && (
-                  <Box sx={{ display: 'flex', gap: 1 }}>
+                  <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
+                    {orgs.length > 1 && activeOrg.isDefault && (
+                      <Chip
+                        size="small"
+                        icon={<StarIcon sx={{ fontSize: 15, color: '#b45309 !important' }} />}
+                        label="Default"
+                        sx={{ bgcolor: '#fef3c7', color: '#92400e', fontWeight: 700 }}
+                      />
+                    )}
                     <Chip
                       size="small"
                       label={activeOrg.isPersonal ? 'Personal' : 'Organization'}
@@ -2881,13 +2913,26 @@ export const Settings: React.FC = () => {
                     </Grid>
                   </Grid>
                   <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 1.5 }}>
-                    <Button
-                      type="submit"
-                      variant="contained"
-                      disabled={!canManageWorkspace || savingWorkspace || !workspaceName.trim()}
-                    >
-                      {savingWorkspace ? 'Saving...' : 'Save Workspace Details'}
-                    </Button>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
+                      <Button
+                        type="submit"
+                        variant="contained"
+                        disabled={!canManageWorkspace || savingWorkspace || !workspaceName.trim()}
+                      >
+                        {savingWorkspace ? 'Saving...' : 'Save Workspace Details'}
+                      </Button>
+                      {orgs.length > 1 && !activeOrg.isDefault && (
+                        <Button
+                          type="button"
+                          variant="outlined"
+                          startIcon={<StarBorderIcon />}
+                          disabled={settingDefault}
+                          onClick={() => void handleSetDefaultWorkspace()}
+                        >
+                          {settingDefault ? 'Setting Default...' : 'Set as Default Workspace'}
+                        </Button>
+                      )}
+                    </Box>
                     <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
                       {isWorkspaceOwner && orgs.length <= 1 && (
                         <Typography variant="caption" color="text.secondary">

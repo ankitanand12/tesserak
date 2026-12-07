@@ -35,6 +35,7 @@ export interface OrgSummary {
   accountType: AccountType | 'personal' | 'organization' | string;
   baseRole: OrgBaseRole | string;
   isPersonal: boolean;
+  isDefault?: boolean;
   memberCount?: number;
   createdAt?: string;
   updatedAt?: string;

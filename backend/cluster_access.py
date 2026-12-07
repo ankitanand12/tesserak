@@ -804,6 +804,19 @@ async def _resolve_connector_org_id(request: Request, user_email: str) -> Option
                     raise HTTPException(403, "Not a member of the requested organization.")
                 return requested_org_id
             org = ensure_user_workspace(clean_email, db=db_mgr, session=session)
+            import org_context
+
+            resolve_default_fn = getattr(org_context, "_resolve_user_default_org_id", None)
+            if callable(resolve_default_fn):
+                rows = (
+                    session.query(OrgMembershipRecord, OrganizationRecord)
+                    .join(OrganizationRecord, OrgMembershipRecord.org_id == OrganizationRecord.id)
+                    .filter(OrgMembershipRecord.user_email == clean_email)
+                    .order_by(OrgMembershipRecord.joined_at.asc(), OrganizationRecord.created_at.asc())
+                    .all()
+                )
+                if rows:
+                    return resolve_default_fn(session, clean_email, rows)
             return org.id
 
     return await asyncio.to_thread(_resolve_sync)

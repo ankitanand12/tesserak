@@ -13,7 +13,9 @@ import { useNavigate } from 'react-router-dom';
 import {
   clearSwrCache,
   getActiveSwrOrgId,
+  getActiveSwrOrgOwner,
   setActiveSwrOrgId,
+  setActiveSwrOrgOwner,
 } from '../utils/swrCache';
 import { apiUrl, getRuntimeAuth0Config, isBackendApiRequest } from '../config/api';
 import type {
@@ -31,10 +33,23 @@ const isSafeWorkspaceRedirect = (path?: string | null): path is string =>
     path &&
       path.startsWith('/') &&
       path !== '/' &&
+      !path.startsWith('/?') &&
       !path.startsWith('/login') &&
       !path.startsWith('/register') &&
       !path.startsWith('/signup')
   );
+
+export const isClusterSpecificPath = (pathname: string): boolean => {
+  const clean = (pathname || '').replace(/\/+$/, '');
+  if (!clean.startsWith('/clusters/')) return false;
+  if (clean === '/clusters/workspaces/fleet') return false;
+  return true;
+};
+
+export interface WorkspaceRouterBridge {
+  getLocation: () => { pathname: string; search: string };
+  navigate: (to: string, options?: { replace?: boolean }) => void;
+}
 
 export const peekPostLoginRedirect = (): string | null => {
   try {
@@ -92,6 +107,7 @@ interface TesserakAuthContextValue {
   orgs: OrgSummary[];
   activeOrg: OrgSummary | null;
   activeOrgId: string;
+  defaultOrgId: string;
   orgsLoading: boolean;
   orgsError: string | null;
   effectivePermissions: EffectivePermissionsSummary | null;
@@ -100,6 +116,8 @@ interface TesserakAuthContextValue {
   switchOrg: (orgId: string) => void;
   refreshOrgs: () => Promise<OrgSummary[]>;
   createOrg: (payload: CreateOrgPayload) => Promise<OrgSummary>;
+  setDefaultOrg: (orgId: string) => Promise<void>;
+  registerRouterBridge?: (bridge: WorkspaceRouterBridge | null) => void;
   loginWithLocal: (email: string, options?: LocalLoginOptions) => void;
   loginWithAuth0: (options?: Auth0LoginOptions) => Promise<void>;
   simulateAuth0Sso: (email: string, organization?: string) => void;
@@ -269,6 +287,7 @@ const normalizeOrgList = (raw: any): OrgSummary[] => {
       accountType: String(item.accountType || (item.isPersonal ? 'personal' : 'organization')),
       baseRole: String(item.baseRole || 'owner'),
       isPersonal: Boolean(item.isPersonal ?? item.accountType === 'personal'),
+      isDefault: Boolean(item.isDefault ?? item.is_default ?? false),
       memberCount: typeof item.memberCount === 'number' ? item.memberCount : undefined,
       createdAt: typeof item.createdAt === 'string' ? item.createdAt : undefined,
       updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : undefined,
@@ -282,39 +301,110 @@ const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) =>
     const stored = getActiveSwrOrgId();
     return stored && stored !== 'default' ? stored : '';
   });
+  const [defaultOrgId, setDefaultOrgId] = useState<string>('');
   const [orgsLoading, setOrgsLoading] = useState<boolean>(false);
   const [orgsError, setOrgsError] = useState<string | null>(null);
 
+  const orgsRef = useRef<OrgSummary[]>(orgs);
+  orgsRef.current = orgs;
   const activeOrgIdRef = useRef<string>(activeOrgId);
   activeOrgIdRef.current = activeOrgId;
   const prevEmailRef = useRef<string | null>(normalizedEmail);
   const refreshGenRef = useRef<number>(0);
   const inflightRefreshRef = useRef<{ gen: number; promise: Promise<OrgSummary[]> } | null>(null);
+  const routerBridgeRef = useRef<WorkspaceRouterBridge | null>(null);
+
+  const registerRouterBridge = useCallback((bridge: WorkspaceRouterBridge | null) => {
+    routerBridgeRef.current = bridge;
+  }, []);
+
+  const readUrlWorkspaceParam = useCallback((): string => {
+    const routerSearch = routerBridgeRef.current?.getLocation().search || '';
+    const windowSearch = typeof window !== 'undefined' ? window.location.search || '' : '';
+    const search = routerSearch || windowSearch;
+    if (!search) return '';
+    return (new URLSearchParams(search).get('workspace') || '').trim();
+  }, []);
 
   const resetOrgs = useCallback(() => {
     refreshGenRef.current += 1;
     inflightRefreshRef.current = null;
     setActiveSwrOrgId('default');
+    setActiveSwrOrgOwner(null);
     activeOrgIdRef.current = '';
+    orgsRef.current = [];
     setActiveOrgId('');
+    setDefaultOrgId('');
     setOrgs([]);
     setOrgsError(null);
     setOrgsLoading(false);
   }, []);
 
   useLayoutEffect(() => {
-    if (prevEmailRef.current !== normalizedEmail) {
+    const prevEmail = prevEmailRef.current;
+    const storedOwner = getActiveSwrOrgOwner();
+
+    if (prevEmail !== normalizedEmail) {
       prevEmailRef.current = normalizedEmail;
-      resetOrgs();
+      if (normalizedEmail === null) {
+        // Only clear persisted org state when an active authenticated user signs out / clears
+        if (prevEmail !== null) {
+          resetOrgs();
+        }
+      } else if (prevEmail === null) {
+        // Hydrating null -> email (e.g. Auth0 initial loading -> resolved):
+        // Preserve localStorage org ID if stored owner matches or is unset (migration),
+        // and reset only when a different authenticated owner previously held it.
+        if (storedOwner && storedOwner !== normalizedEmail) {
+          resetOrgs();
+        }
+        setActiveSwrOrgOwner(normalizedEmail);
+      } else {
+        // Switching directly between two distinct authenticated emails
+        resetOrgs();
+        setActiveSwrOrgOwner(normalizedEmail);
+      }
+      return;
+    }
+
+    if (normalizedEmail) {
+      if (storedOwner && storedOwner !== normalizedEmail) {
+        resetOrgs();
+      }
+      setActiveSwrOrgOwner(normalizedEmail);
     }
   }, [normalizedEmail, resetOrgs]);
 
-  const switchOrg = useCallback((nextOrgId: string) => {
-    const cleaned = (nextOrgId || '').trim();
-    activeOrgIdRef.current = cleaned;
-    setActiveSwrOrgId(cleaned || 'default');
-    setActiveOrgId(cleaned);
-  }, []);
+  const switchOrg = useCallback(
+    (nextOrgId: string) => {
+      const cleaned = (nextOrgId || '').trim();
+      activeOrgIdRef.current = cleaned;
+      setActiveSwrOrgId(cleaned || 'default');
+      if (normalizedEmail) {
+        setActiveSwrOrgOwner(normalizedEmail);
+      }
+      setActiveOrgId(cleaned);
+
+      const targetOrg = orgsRef.current.find((o) => o.id === cleaned);
+      const bridge = routerBridgeRef.current;
+      if (targetOrg?.slug && bridge) {
+        const { pathname, search } = bridge.getLocation();
+        if (isClusterSpecificPath(pathname)) {
+          bridge.navigate(`/clusters?workspace=${encodeURIComponent(targetOrg.slug)}`, {
+            replace: true,
+          });
+        } else {
+          const params = new URLSearchParams(search || '');
+          if (params.get('workspace') !== targetOrg.slug) {
+            params.set('workspace', targetOrg.slug);
+            const qs = params.toString();
+            bridge.navigate(`${pathname}${qs ? `?${qs}` : ''}`, { replace: true });
+          }
+        }
+      }
+    },
+    [normalizedEmail]
+  );
 
   const refreshOrgs = useCallback(async (): Promise<OrgSummary[]> => {
     if (!isAuthenticated || !normalizedEmail) {
@@ -368,14 +458,36 @@ const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) =>
           setOrgsError('Failed to load workspaces: invalid response from server');
           return [];
         }
-        const nextOrgs = normalizeOrgList(data.orgs);
+        const rawNextOrgs = normalizeOrgList(data.orgs);
+        const serverDefaultId =
+          typeof data.defaultOrgId === 'string' && rawNextOrgs.some((o) => o.id === data.defaultOrgId)
+            ? data.defaultOrgId
+            : rawNextOrgs.find((o) => o.isDefault)?.id || '';
+        const nextOrgs = rawNextOrgs.map((o) => ({
+          ...o,
+          isDefault: Boolean(o.isDefault || (serverDefaultId && o.id === serverDefaultId)),
+        }));
+
+        const urlWs = readUrlWorkspaceParam();
+        const urlMatchedOrg = urlWs
+          ? nextOrgs.find(
+              (o) =>
+                o.slug.toLowerCase() === urlWs.toLowerCase() ||
+                o.id.toLowerCase() === urlWs.toLowerCase()
+            )
+          : undefined;
+
         const currentStored = getActiveSwrOrgId();
         const preferredId =
           activeOrgIdRef.current || (currentStored !== 'default' ? currentStored : '');
 
         let resolvedId = '';
-        if (preferredId && nextOrgs.some((o) => o.id === preferredId)) {
+        if (urlMatchedOrg) {
+          resolvedId = urlMatchedOrg.id;
+        } else if (preferredId && nextOrgs.some((o) => o.id === preferredId)) {
           resolvedId = preferredId;
+        } else if (serverDefaultId) {
+          resolvedId = serverDefaultId;
         } else if (
           typeof data.activeOrgId === 'string' &&
           nextOrgs.some((o) => o.id === data.activeOrgId)
@@ -389,9 +501,12 @@ const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) =>
         if (supersededBeforeCommit !== null) {
           return supersededBeforeCommit;
         }
+        orgsRef.current = nextOrgs;
         activeOrgIdRef.current = resolvedId;
         setActiveSwrOrgId(resolvedId || 'default');
+        setActiveSwrOrgOwner(normalizedEmail);
         setActiveOrgId(resolvedId);
+        setDefaultOrgId(serverDefaultId);
         setOrgs(nextOrgs);
         setOrgsError(null);
         return nextOrgs;
@@ -414,7 +529,7 @@ const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) =>
 
     inflightRefreshRef.current = { gen: reqGen, promise: runPromise };
     return await runPromise;
-  }, [isAuthenticated, normalizedEmail]);
+  }, [isAuthenticated, normalizedEmail, readUrlWorkspaceParam]);
 
   useEffect(() => {
     if (!isAuthenticated || !normalizedEmail) return;
@@ -451,6 +566,8 @@ const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) =>
       if (!created) {
         throw new Error('Organization created without a valid workspace ID');
       }
+      const nextList = [...orgsRef.current.filter((o) => o.id !== created.id), created];
+      orgsRef.current = nextList;
       setOrgs((prev) => {
         const filtered = prev.filter((o) => o.id !== created.id);
         return [...filtered, created];
@@ -460,6 +577,44 @@ const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) =>
     },
     [switchOrg]
   );
+
+  const setDefaultOrg = useCallback(async (targetOrgId: string): Promise<void> => {
+    const cleaned = (targetOrgId || '').trim();
+    if (!cleaned) {
+      throw new Error('Workspace ID is required');
+    }
+    const res = await fetch(
+      apiUrl(`/api/orgs/${encodeURIComponent(cleaned)}/default`),
+      { method: 'PUT' }
+    );
+    if (!res) {
+      throw new Error('Failed to set default workspace');
+    }
+    const body = typeof res.json === 'function' ? await res.json().catch(() => ({})) : {};
+    if (!res.ok) {
+      const msg =
+        (typeof body?.detail === 'string' && body.detail) ||
+        body?.detail?.message ||
+        body?.message ||
+        (res.status
+          ? `Failed to set default workspace (HTTP ${res.status})`
+          : 'Failed to set default workspace');
+      throw new Error(msg);
+    }
+    const resolvedDefault =
+      typeof body?.defaultOrgId === 'string' && body.defaultOrgId.trim()
+        ? body.defaultOrgId.trim()
+        : cleaned;
+    setDefaultOrgId(resolvedDefault);
+    setOrgs((prev) => {
+      const updated = prev.map((o) => ({
+        ...o,
+        isDefault: o.id === resolvedDefault,
+      }));
+      orgsRef.current = updated;
+      return updated;
+    });
+  }, []);
 
   const activeOrg = useMemo(
     () => orgs.find((o) => o.id === activeOrgId) || orgs[0] || null,
@@ -471,12 +626,16 @@ const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) =>
     activeOrg,
     activeOrgId,
     activeOrgIdRef,
+    defaultOrgId,
     orgsLoading,
     orgsError,
     switchOrg,
     refreshOrgs,
     createOrg,
+    setDefaultOrg,
     resetOrgs,
+    registerRouterBridge,
+    readUrlWorkspaceParam,
   };
 };
 
@@ -803,12 +962,16 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
     activeOrg,
     activeOrgId,
     activeOrgIdRef,
+    defaultOrgId,
     orgsLoading,
     orgsError,
     switchOrg,
     refreshOrgs,
     createOrg,
+    setDefaultOrg,
     resetOrgs,
+    registerRouterBridge,
+    readUrlWorkspaceParam,
   } = useWorkspaceOrgs(isAuthed, effectiveEmail);
 
   const { effectivePermissions, canPlatform, refreshAccess } = useEffectiveAccess(
@@ -931,10 +1094,21 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
   }, []);
 
   const loginWithAuth0 = useCallback(async (options?: Auth0LoginOptions) => {
-    const targetReturnTo =
+    const urlWs = readUrlWorkspaceParam();
+    const baseReturnTo =
       (isSafeWorkspaceRedirect(options?.returnTo) ? options?.returnTo : null) ||
       peekPostLoginRedirect() ||
       '/overview';
+    const targetReturnTo = (() => {
+      if (!urlWs) return baseReturnTo;
+      const [bp, rq = ''] = baseReturnTo.split('?');
+      const params = new URLSearchParams(rq);
+      if (!params.has('workspace')) {
+        params.set('workspace', urlWs);
+      }
+      const qs = params.toString();
+      return qs ? `${bp}?${qs}` : bp;
+    })();
     await loginWithRedirectRef.current({
       appState: {
         returnTo: targetReturnTo,
@@ -945,7 +1119,7 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
         ...(options?.login_hint ? { login_hint: options.login_hint } : {}),
       },
     });
-  }, []);
+  }, [readUrlWorkspaceParam]);
 
   const simulateAuth0Sso = useCallback(
     (email: string, organization = 'Enterprise SSO') => {
@@ -1011,6 +1185,7 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
       orgs,
       activeOrg,
       activeOrgId,
+      defaultOrgId,
       orgsLoading,
       orgsError,
       effectivePermissions,
@@ -1019,6 +1194,8 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
       switchOrg,
       refreshOrgs,
       createOrg,
+      setDefaultOrg,
+      registerRouterBridge,
       loginWithLocal,
       loginWithAuth0,
       simulateAuth0Sso,
@@ -1035,6 +1212,7 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
       orgs,
       activeOrg,
       activeOrgId,
+      defaultOrgId,
       orgsLoading,
       orgsError,
       effectivePermissions,
@@ -1043,6 +1221,8 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
       switchOrg,
       refreshOrgs,
       createOrg,
+      setDefaultOrg,
+      registerRouterBridge,
       loginWithLocal,
       loginWithAuth0,
       simulateAuth0Sso,
@@ -1088,12 +1268,15 @@ const FallbackAuthBridge: React.FC<{ children: React.ReactNode }> = ({ children 
     activeOrg,
     activeOrgId,
     activeOrgIdRef,
+    defaultOrgId,
     orgsLoading,
     orgsError,
     switchOrg,
     refreshOrgs,
     createOrg,
+    setDefaultOrg,
     resetOrgs,
+    registerRouterBridge,
   } = useWorkspaceOrgs(isAuthed, localEmail);
 
   const { effectivePermissions, canPlatform, refreshAccess } = useEffectiveAccess(
@@ -1182,6 +1365,7 @@ const FallbackAuthBridge: React.FC<{ children: React.ReactNode }> = ({ children 
       orgs,
       activeOrg,
       activeOrgId,
+      defaultOrgId,
       orgsLoading,
       orgsError,
       effectivePermissions,
@@ -1190,6 +1374,8 @@ const FallbackAuthBridge: React.FC<{ children: React.ReactNode }> = ({ children 
       switchOrg,
       refreshOrgs,
       createOrg,
+      setDefaultOrg,
+      registerRouterBridge,
       loginWithLocal,
       loginWithAuth0,
       simulateAuth0Sso,
@@ -1204,6 +1390,7 @@ const FallbackAuthBridge: React.FC<{ children: React.ReactNode }> = ({ children 
       orgs,
       activeOrg,
       activeOrgId,
+      defaultOrgId,
       orgsLoading,
       orgsError,
       effectivePermissions,
@@ -1212,6 +1399,8 @@ const FallbackAuthBridge: React.FC<{ children: React.ReactNode }> = ({ children 
       switchOrg,
       refreshOrgs,
       createOrg,
+      setDefaultOrg,
+      registerRouterBridge,
       loginWithLocal,
       loginWithAuth0,
       simulateAuth0Sso,

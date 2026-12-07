@@ -1102,3 +1102,89 @@ test('displays orgsError with Retry button in Workspace & Backup when /api/orgs 
     expect(screen.getByLabelText(/^Workspace Name/i)).toHaveValue('Acme Cloud');
   });
 });
+
+test('supports Set as Default Workspace and Default chip inside Settings Workspace & Backup when orgs.length > 1', async () => {
+  const state = seedState();
+  state.orgs = [
+    {
+      id: ORG_ID,
+      slug: 'acme-cloud',
+      name: 'Acme Cloud',
+      accountType: 'organization',
+      baseRole: 'owner',
+      isPersonal: false,
+      isDefault: false,
+    },
+    {
+      id: 'org-personal-1',
+      slug: 'owner-personal',
+      name: 'Personal Workspace',
+      accountType: 'personal',
+      baseRole: 'owner',
+      isPersonal: true,
+      isDefault: true,
+    },
+  ];
+
+  localStorage.setItem('currentUser', 'owner@tesserak.dev');
+  localStorage.setItem('tesserakSessionToken', 'tesserak.owner.sig');
+  localStorage.setItem('tesserak_active_org_id', ORG_ID);
+
+  const baseFetch = createMockFetch(state);
+  global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const rawUrl = typeof input === 'string' ? input : input.toString();
+    const url = rawUrl.replace(/^https?:\/\/[^/]+/, '');
+    const method = (init?.method || 'GET').toUpperCase();
+    if (url === `/api/orgs/${ORG_ID}/default` && method === 'PUT') {
+      state.calls.push({ method, url });
+      state.orgs = state.orgs.map((o) => ({ ...o, isDefault: o.id === ORG_ID }));
+      return {
+        ok: true,
+        json: async () => ({
+          defaultOrgId: ORG_ID,
+          org: state.orgs.find((o) => o.id === ORG_ID),
+        }),
+      } as Response;
+    }
+    if (url === '/api/orgs' && method === 'GET') {
+      state.calls.push({ method, url });
+      return {
+        ok: true,
+        json: async () => ({
+          activeOrgId: ORG_ID,
+          defaultOrgId: state.orgs.find((o) => o.isDefault)?.id || 'org-personal-1',
+          orgs: state.orgs,
+        }),
+      } as Response;
+    }
+    return baseFetch(input, init);
+  }) as any;
+
+  render(
+    <TesserakAuthProvider>
+      <Settings />
+    </TesserakAuthProvider>
+  );
+
+  await waitFor(() => {
+    expect(screen.getByRole('tab', { name: /Workspace & Backup/i })).toBeInTheDocument();
+  });
+  fireEvent.click(screen.getByRole('tab', { name: /Workspace & Backup/i }));
+
+  const setDefaultBtn = await screen.findByRole('button', {
+    name: /Set as Default Workspace/i,
+  });
+  expect(setDefaultBtn).toBeEnabled();
+  fireEvent.click(setDefaultBtn);
+
+  await waitFor(() => {
+    expect(
+      state.calls.some((c) => c.url === `/api/orgs/${ORG_ID}/default` && c.method === 'PUT')
+    ).toBe(true);
+    expect(screen.getByText('Acme Cloud is now your default workspace.')).toBeInTheDocument();
+    expect(screen.getByText('Default')).toBeInTheDocument();
+  });
+  expect(
+    screen.queryByRole('button', { name: /Set as Default Workspace/i })
+  ).not.toBeInTheDocument();
+});

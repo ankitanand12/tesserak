@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Alert,
   AppBar,
@@ -45,6 +45,8 @@ import {
   Menu as MenuIcon,
   Person as PersonIcon,
   Settings as SettingsIcon,
+  Star as StarIcon,
+  StarBorder as StarBorderIcon,
   Storage as StorageIcon,
 } from '@mui/icons-material';
 import {
@@ -191,6 +193,7 @@ interface LayoutProps {
   onLogout: () => void;
   currentUser: string;
   authProviderLabel: string;
+  onToast?: (message: string, severity?: 'success' | 'error') => void;
 }
 
 const SIDEBAR_OPEN_KEY = 'tesserak_sidebar_open';
@@ -200,6 +203,7 @@ const Layout: React.FC<LayoutProps> = ({
   onLogout,
   currentUser,
   authProviderLabel,
+  onToast,
 }) => {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [desktopOpen, setDesktopOpen] = useState<boolean>(() => {
@@ -217,6 +221,7 @@ const Layout: React.FC<LayoutProps> = ({
   const [newOrgSlug, setNewOrgSlug] = useState('');
   const [creatingOrg, setCreatingOrg] = useState(false);
   const [createOrgError, setCreateOrgError] = useState<string | null>(null);
+  const [settingDefaultOrgId, setSettingDefaultOrgId] = useState<string | null>(null);
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -228,8 +233,24 @@ const Layout: React.FC<LayoutProps> = ({
     document.title = title;
   }, [location.pathname]);
 
-  const { sessionUser, orgs, activeOrg, activeOrgId, switchOrg, createOrg } = useTesserakAuth();
+  const { sessionUser, orgs, activeOrg, activeOrgId, switchOrg, createOrg, setDefaultOrg } =
+    useTesserakAuth();
   const workspaceLabel = activeOrg?.name || sessionUser?.organization || 'Personal Workspace';
+
+  const handleSetDefaultOrg = async (targetOrgId: string, targetOrgName: string) => {
+    setSettingDefaultOrgId(targetOrgId);
+    try {
+      await setDefaultOrg(targetOrgId);
+      onToast?.(`${targetOrgName} is now your default workspace.`, 'success');
+    } catch (err) {
+      onToast?.(
+        err instanceof Error ? err.message : 'Failed to set default workspace',
+        'error'
+      );
+    } finally {
+      setSettingDefaultOrgId(null);
+    }
+  };
 
   const handleCreateOrgSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -608,7 +629,7 @@ const Layout: React.FC<LayoutProps> = ({
               onClose={() => setWorkspaceAnchorEl(null)}
               PaperProps={{
                 sx: {
-                  minWidth: 270,
+                  minWidth: 310,
                   borderRadius: 2.5,
                   border: '1px solid rgba(15, 23, 42, 0.12)',
                 },
@@ -667,6 +688,46 @@ const Layout: React.FC<LayoutProps> = ({
                           color: selected ? '#1d4ed8' : '#475569',
                         }}
                       />
+                      {orgs.length > 1 && org.isDefault && (
+                        <Chip
+                          size="small"
+                          icon={<StarIcon sx={{ fontSize: 13, color: '#b45309 !important' }} />}
+                          label="Default"
+                          sx={{
+                            height: 20,
+                            fontSize: '0.66rem',
+                            fontWeight: 700,
+                            bgcolor: '#fef3c7',
+                            color: '#92400e',
+                          }}
+                        />
+                      )}
+                      {orgs.length > 1 && !org.isDefault && (
+                        <Tooltip title="Set as default workspace">
+                          <span>
+                            <IconButton
+                              size="small"
+                              aria-label={`Set ${org.name} as default workspace`}
+                              disabled={settingDefaultOrgId === org.id}
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleSetDefaultOrg(org.id, org.name);
+                              }}
+                              sx={{
+                                color: '#94a3b8',
+                                p: 0.35,
+                                '&:hover': {
+                                  color: '#f59e0b',
+                                  bgcolor: 'rgba(245, 158, 11, 0.12)',
+                                },
+                              }}
+                            >
+                              <StarBorderIcon sx={{ fontSize: 17 }} />
+                            </IconButton>
+                          </span>
+                        </Tooltip>
+                      )}
                       {selected && <CheckIcon fontSize="small" color="primary" />}
                     </MenuItem>
                   );
@@ -883,6 +944,18 @@ const Layout: React.FC<LayoutProps> = ({
   );
 };
 
+const appendWorkspaceParam = (path: string, workspaceSlug?: string | null): string => {
+  const cleanWs = (workspaceSlug || '').trim();
+  if (!cleanWs) return path;
+  const [basePath, rawQuery = ''] = path.split('?');
+  const params = new URLSearchParams(rawQuery);
+  if (!params.has('workspace')) {
+    params.set('workspace', cleanWs);
+  }
+  const qs = params.toString();
+  return qs ? `${basePath}?${qs}` : basePath;
+};
+
 const RouteRedirect: React.FC<{ to: string; preserveReturnTo?: boolean }> = ({
   to,
   preserveReturnTo = false,
@@ -891,6 +964,10 @@ const RouteRedirect: React.FC<{ to: string; preserveReturnTo?: boolean }> = ({
   const location = useLocation();
 
   useEffect(() => {
+    const currentSearch =
+      location.search || (typeof window !== 'undefined' ? window.location.search : '') || '';
+    const currentWs = (new URLSearchParams(currentSearch).get('workspace') || '').trim();
+
     if (
       preserveReturnTo &&
       location.pathname &&
@@ -902,13 +979,13 @@ const RouteRedirect: React.FC<{ to: string; preserveReturnTo?: boolean }> = ({
       try {
         sessionStorage.setItem(
           POST_LOGIN_REDIRECT_KEY,
-          `${location.pathname}${location.search || ''}`
+          `${location.pathname}${currentSearch}`
         );
       } catch {
         // Ignore sessionStorage access errors
       }
     }
-    navigate(to, { replace: true });
+    navigate(appendWorkspaceParam(to, currentWs), { replace: true });
   }, [location.pathname, location.search, navigate, preserveReturnTo, to]);
 
   return null;
@@ -916,20 +993,107 @@ const RouteRedirect: React.FC<{ to: string; preserveReturnTo?: boolean }> = ({
 
 const PostLoginRedirect: React.FC = () => {
   const navigate = useNavigate();
+  const location = useLocation();
+  const { activeOrg } = useTesserakAuth();
 
   useEffect(() => {
     const target = consumePostLoginRedirect();
-    navigate(target, { replace: true });
-  }, [navigate]);
+    const currentSearch =
+      location.search || (typeof window !== 'undefined' ? window.location.search : '') || '';
+    const urlWs = (new URLSearchParams(currentSearch).get('workspace') || '').trim();
+    navigate(appendWorkspaceParam(target, urlWs || activeOrg?.slug), { replace: true });
+  }, [activeOrg?.slug, location.search, navigate]);
 
   return null;
 };
 
 const AppShell: React.FC = () => {
   const location = useLocation();
-  const { isAuthenticated, isLoading, userEmail, sessionKey, sessionUser, logout } =
-    useTesserakAuth();
-  const [authToast, setAuthToast] = useState<string | null>(null);
+  const navigate = useNavigate();
+  const {
+    isAuthenticated,
+    isLoading,
+    userEmail,
+    sessionKey,
+    sessionUser,
+    orgs,
+    activeOrg,
+    switchOrg,
+    logout,
+    registerRouterBridge,
+  } = useTesserakAuth();
+  const [appToast, setAppToast] = useState<{
+    message: string;
+    severity: 'success' | 'error';
+  } | null>(null);
+
+  const locationRef = useRef(location);
+  locationRef.current = location;
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
+  const prevLocationSearchRef = useRef<string>(location.search);
+
+  useLayoutEffect(() => {
+    registerRouterBridge?.({
+      getLocation: () => ({
+        pathname: locationRef.current.pathname,
+        search: locationRef.current.search,
+      }),
+      navigate: (to, options) => navigateRef.current(to, options),
+    });
+    return () => registerRouterBridge?.(null);
+  }, [registerRouterBridge]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !userEmail) {
+      prevLocationSearchRef.current = location.search;
+      return;
+    }
+
+    const prevSearch = prevLocationSearchRef.current;
+    prevLocationSearchRef.current = location.search;
+
+    const currentParams = new URLSearchParams(location.search);
+    const urlWs = (currentParams.get('workspace') || '').trim();
+
+    if (location.search !== prevSearch && urlWs && orgs.length > 0) {
+      const matched = orgs.find(
+        (o) =>
+          o.slug.toLowerCase() === urlWs.toLowerCase() ||
+          o.id.toLowerCase() === urlWs.toLowerCase()
+      );
+      if (matched && matched.id !== activeOrg?.id) {
+        switchOrg(matched.id);
+        return;
+      }
+    }
+
+    if (
+      location.pathname === '/' ||
+      location.pathname === '/dashboard' ||
+      location.pathname === '/login' ||
+      location.pathname === '/register' ||
+      location.pathname === '/signup'
+    ) {
+      return;
+    }
+
+    if (activeOrg?.slug && currentParams.get('workspace') !== activeOrg.slug) {
+      currentParams.set('workspace', activeOrg.slug);
+      const qs = currentParams.toString();
+      navigate(`${location.pathname}${qs ? `?${qs}` : ''}`, { replace: true });
+    }
+  }, [
+    isAuthenticated,
+    userEmail,
+    orgs,
+    activeOrg?.id,
+    activeOrg?.slug,
+    location.pathname,
+    location.search,
+    switchOrg,
+    navigate,
+  ]);
 
   if (isLoading) {
     return (
@@ -962,11 +1126,23 @@ const AppShell: React.FC = () => {
         <Routes>
           <Route
             path="/login"
-            element={<AuthPage onSuccessToast={(message) => setAuthToast(message)} />}
+            element={
+              <AuthPage
+                onSuccessToast={(message) =>
+                  setAppToast({ message, severity: 'success' })
+                }
+              />
+            }
           />
           <Route
             path="/register"
-            element={<AuthPage onSuccessToast={(message) => setAuthToast(message)} />}
+            element={
+              <AuthPage
+                onSuccessToast={(message) =>
+                  setAppToast({ message, severity: 'success' })
+                }
+              />
+            }
           />
           <Route path="/signup" element={<RouteRedirect to="/register" />} />
           <Route path="*" element={<RouteRedirect to="/login" preserveReturnTo />} />
@@ -992,7 +1168,14 @@ const AppShell: React.FC = () => {
     <ThemeProvider theme={obsidianBlueTheme}>
       <CssBaseline />
       <TerminalDockProvider key={workspaceKey} userEmail={userEmail} currentPathname={location.pathname}>
-        <Layout onLogout={logout} currentUser={userEmail} authProviderLabel={providerBadge}>
+        <Layout
+          onLogout={logout}
+          currentUser={userEmail}
+          authProviderLabel={providerBadge}
+          onToast={(message, severity = 'success') =>
+            setAppToast({ message, severity })
+          }
+        >
           <Routes key={workspaceKey}>
             <Route path="/overview" element={<Dashboard />} />
             <Route path="/dashboard" element={<RouteRedirect to="/overview" />} />
@@ -1021,18 +1204,18 @@ const AppShell: React.FC = () => {
         </Layout>
       </TerminalDockProvider>
       <Snackbar
-        open={Boolean(authToast)}
+        open={Boolean(appToast)}
         autoHideDuration={6500}
-        onClose={() => setAuthToast(null)}
+        onClose={() => setAppToast(null)}
         anchorOrigin={{ vertical: 'top', horizontal: 'center' }}
       >
         <Alert
-          severity="success"
+          severity={appToast?.severity || 'success'}
           variant="filled"
-          onClose={() => setAuthToast(null)}
+          onClose={() => setAppToast(null)}
           sx={{ width: '100%', fontWeight: 600 }}
         >
-          {authToast}
+          {appToast?.message}
         </Alert>
       </Snackbar>
     </ThemeProvider>

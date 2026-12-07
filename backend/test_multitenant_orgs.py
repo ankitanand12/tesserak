@@ -272,6 +272,7 @@ class MultiTenantOrgsTests(unittest.TestCase):
                 self.assertIn(["org_id", "cluster_name"], cs_uqs)
                 self.assertNotIn(["user_email", "cluster_name"], cs_uqs)
                 self.assertIn("org_id", {c["name"] for c in insp.get_columns("connector_terminal_sessions")})
+                self.assertIn("default_org_id", {c["name"] for c in insp.get_columns("users")})
 
                 with db.session_scope() as session:
                     orgs = session.query(OrganizationRecord).all()
@@ -1697,6 +1698,169 @@ class MultiTenantOrgsTests(unittest.TestCase):
                     session.query(OrgMembershipRecord).filter_by(user_email="github|888").count(),
                     0,
                 )
+
+            db.engine.dispose()
+
+    def test_default_workspace_persistence_resolution_deletion_and_sub_reconciliation(self):
+        from starlette.requests import Request
+
+        org_context.clear_reconciled_sub_cache()
+        self.addCleanup(org_context.clear_reconciled_sub_cache)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(f"sqlite:///{tmp}/default_org.db")
+            db.init_schema()
+
+            app = FastAPI()
+            app.include_router(org_context.router)
+            client = TestClient(app)
+
+            with patch.object(org_context, "get_db", return_value=db), \
+                 patch.object(ca, "get_db", return_value=db), \
+                 patch.object(auth, "_require_auth_dependency", None):
+
+                # 1. SSO user without a UserRecord yet creates orgs and sets second org as default
+                sso_hdr = {"X-User-Email": "sso-user@acme.io"}
+                initial = client.get("/api/orgs", headers=sso_hdr)
+                self.assertEqual(initial.status_code, 200)
+                personal_id = initial.json()["orgs"][0]["id"]
+                self.assertEqual(initial.json()["defaultOrgId"], personal_id)
+                self.assertTrue(initial.json()["orgs"][0]["isDefault"])
+
+                team_res = client.post(
+                    "/api/orgs",
+                    headers=sso_hdr,
+                    json={"name": "Acme Prod", "slug": "acme-prod", "accountType": "organization"},
+                )
+                self.assertEqual(team_res.status_code, 201)
+                team_id = team_res.json()["id"]
+
+                # Non-member PUT /api/orgs/{org_id}/default -> 403
+                outsider_res = client.put(
+                    f"/api/orgs/{team_id}/default",
+                    headers={"X-User-Email": "outsider@other.io"},
+                )
+                self.assertEqual(outsider_res.status_code, 403)
+
+                # Set Acme Prod as default -> upserts UserRecord.default_org_id & marks isDefault=True
+                set_def = client.put(f"/api/orgs/{team_id}/default", headers=sso_hdr)
+                self.assertEqual(set_def.status_code, 200, set_def.text)
+                self.assertEqual(set_def.json()["defaultOrgId"], team_id)
+                self.assertTrue(set_def.json()["org"]["isDefault"])
+                self.assertEqual(set_def.json()["org"]["id"], team_id)
+
+                # GET /api/orgs without X-Org-Id returns defaultOrgId and activeOrgId == team_id
+                after_list = client.get("/api/orgs", headers=sso_hdr)
+                self.assertEqual(after_list.status_code, 200)
+                body = after_list.json()
+                self.assertEqual(body["defaultOrgId"], team_id)
+                self.assertEqual(body["activeOrgId"], team_id)
+                flags = {o["id"]: o["isDefault"] for o in body["orgs"]}
+                self.assertEqual(flags, {personal_id: False, team_id: True})
+
+                # resolve_tenant_context and _resolve_connector_org_id without X-Org-Id pick team_id
+                req_no_hdr = Request({"type": "http", "method": "GET", "path": "/api/overview", "headers": [(b"x-user-email", b"sso-user@acme.io")]})
+                tenant = asyncio.run(org_context.resolve_tenant_context(req_no_hdr, db=db))
+                self.assertEqual(tenant.org_id, team_id)
+                conn_org_id = asyncio.run(ca._resolve_connector_org_id(req_no_hdr, "sso-user@acme.io"))
+                self.assertEqual(conn_org_id, team_id)
+
+                # Deleting the default org clears UserRecord.default_org_id and falls back to personal_id
+                del_res = client.delete(f"/api/orgs/{team_id}", headers=sso_hdr)
+                self.assertEqual(del_res.status_code, 200)
+                with db.session_scope() as session:
+                    user_row = session.get(UserRecord, "sso-user@acme.io")
+                    self.assertIsNotNone(user_row)
+                    self.assertIsNone(user_row.default_org_id)
+
+                fallback_list = client.get("/api/orgs", headers=sso_hdr)
+                self.assertEqual(fallback_list.json()["defaultOrgId"], personal_id)
+                self.assertEqual(fallback_list.json()["activeOrgId"], personal_id)
+                self.assertTrue(fallback_list.json()["orgs"][0]["isDefault"])
+                fallback_tenant = asyncio.run(org_context.resolve_tenant_context(req_no_hdr, db=db))
+                self.assertEqual(fallback_tenant.org_id, personal_id)
+
+                # 2. reconcile_legacy_sub_identity preserves/remaps default_org_id across Case B merge and UserRecord migration
+                sub_id = "github|445566"
+                target_email = "merged@acme.io"
+                with db.session_scope() as session:
+                    src_org = OrganizationRecord(
+                        id="org-def-src",
+                        slug="github-445566",
+                        name="Legacy Personal",
+                        account_type="personal",
+                        dek_enc=db.generate_wrapped_dek(),
+                        created_by=sub_id,
+                    )
+                    dst_org = OrganizationRecord(
+                        id="org-def-dst",
+                        slug="merged-personal",
+                        name="Email Personal",
+                        account_type="personal",
+                        dek_enc=db.generate_wrapped_dek(),
+                        created_by=target_email,
+                    )
+                    session.add_all([src_org, dst_org])
+                    session.flush()
+                    session.add_all([
+                        OrgMembershipRecord(org_id="org-def-src", user_email=sub_id, base_role="owner", invited_by=sub_id),
+                        OrgMembershipRecord(org_id="org-def-dst", user_email=target_email, base_role="owner", invited_by=target_email),
+                        UserRecord(
+                            email=sub_id,
+                            account_type="individual",
+                            organization="Legacy Personal",
+                            auth_provider="github",
+                            default_org_id="org-def-src",
+                            created_at=100,
+                        ),
+                    ])
+
+                self.assertTrue(org_context.reconcile_legacy_sub_identity(db, sub_id, target_email))
+                with db.session_scope() as session:
+                    migrated = session.get(UserRecord, target_email)
+                    self.assertIsNotNone(migrated)
+                    self.assertEqual(migrated.default_org_id, "org-def-dst")
+
+                # Case A preserves default_org_id when migrating legacy UserRecord without merging personal workspace
+                sub_case_a = "google-oauth2|991122"
+                case_a_email = "casea@acme.io"
+                with db.session_scope() as session:
+                    ca_personal = OrganizationRecord(
+                        id="org-ca-personal",
+                        slug="google-oauth2-991122",
+                        name="CA Personal",
+                        account_type="personal",
+                        dek_enc=db.generate_wrapped_dek(),
+                        created_by=sub_case_a,
+                    )
+                    ca_team = OrganizationRecord(
+                        id="org-ca-team",
+                        slug="ca-team",
+                        name="CA Team",
+                        account_type="organization",
+                        dek_enc=db.generate_wrapped_dek(),
+                        created_by=sub_case_a,
+                    )
+                    session.add_all([ca_personal, ca_team])
+                    session.flush()
+                    session.add_all([
+                        OrgMembershipRecord(org_id="org-ca-personal", user_email=sub_case_a, base_role="owner", invited_by=sub_case_a),
+                        OrgMembershipRecord(org_id="org-ca-team", user_email=sub_case_a, base_role="owner", invited_by=sub_case_a),
+                        UserRecord(
+                            email=sub_case_a,
+                            account_type="individual",
+                            organization="CA Personal",
+                            auth_provider="google-oauth2",
+                            default_org_id="org-ca-team",
+                            created_at=100,
+                        ),
+                    ])
+
+                self.assertTrue(org_context.reconcile_legacy_sub_identity(db, sub_case_a, case_a_email))
+                with db.session_scope() as session:
+                    migrated_a = session.get(UserRecord, case_a_email)
+                    self.assertIsNotNone(migrated_a)
+                    self.assertEqual(migrated_a.default_org_id, "org-ca-team")
 
             db.engine.dispose()
 

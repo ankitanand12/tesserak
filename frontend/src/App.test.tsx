@@ -4,10 +4,12 @@ import App from './App';
 import {
   clearSwrCache,
   getActiveSwrOrgId,
+  getActiveSwrOrgOwner,
   invalidateSwrCache,
   makeSwrKey,
   readSwrCache,
   setActiveSwrOrgId,
+  setActiveSwrOrgOwner,
   writeSwrCache,
 } from './utils/swrCache';
 
@@ -16,6 +18,7 @@ jest.setTimeout(60000);
 const mockUseAuth0 = jest.fn();
 let mockCurrentPathname = '/';
 let mockCurrentSearch = '';
+let mockCurrentParams: Record<string, string> = {};
 const mockRouteListeners = new Set<() => void>();
 const mockNavigate = jest.fn();
 
@@ -40,11 +43,39 @@ jest.mock(
       }, []);
       const childArray = mockReact.Children.toArray(children) as any[];
       const exactMatch = childArray.find((c) => c?.props?.path === mockCurrentPathname);
+      let paramMatch: any = null;
+      let matchedParams: Record<string, string> = {};
+      if (!exactMatch) {
+        for (const c of childArray) {
+          const pattern = c?.props?.path;
+          if (!pattern || pattern === '*' || !String(pattern).includes(':')) continue;
+          const patParts = String(pattern).split('/').filter(Boolean);
+          const curParts = String(mockCurrentPathname).split('/').filter(Boolean);
+          if (patParts.length !== curParts.length) continue;
+          const extracted: Record<string, string> = {};
+          let ok = true;
+          for (let i = 0; i < patParts.length; i += 1) {
+            if (patParts[i].startsWith(':')) {
+              extracted[patParts[i].slice(1)] = decodeURIComponent(curParts[i]);
+            } else if (patParts[i] !== curParts[i]) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) {
+            paramMatch = c;
+            matchedParams = extracted;
+            break;
+          }
+        }
+      }
+      mockCurrentParams = matchedParams;
       const wildcardMatch = childArray.find((c) => c?.props?.path === '*');
-      const match = exactMatch || wildcardMatch;
+      const match = exactMatch || paramMatch || wildcardMatch;
       return mockReact.createElement(mockReact.Fragment, null, match ? match.props.element : null);
     },
     Route: () => null,
+    useParams: () => mockCurrentParams,
     useNavigate: () => (to: string, options?: any) => {
       mockNavigate(to, options);
       const [nextPath, nextQuery = ''] = String(to).split('?');
@@ -73,8 +104,10 @@ beforeEach(() => {
   sessionStorage.clear();
   clearSwrCache();
   setActiveSwrOrgId('default');
+  setActiveSwrOrgOwner(null);
   mockCurrentPathname = '/';
   mockCurrentSearch = '';
+  mockCurrentParams = {};
   mockNavigate.mockClear();
   mockUseAuth0.mockReturnValue({
     isLoading: false,
@@ -1045,5 +1078,259 @@ test('useWorkspaceOrgs drops stale in-flight /api/orgs responses after logout vi
 
   expect(localStorage.getItem('tesserak_active_org_id')).toBeNull();
   expect(getActiveSwrOrgId()).toBe('default');
+});
+
+test('Auth0 null -> email hydration preserves active workspace on refresh and resets only when a different user signs in', async () => {
+  const origEnv = { ...process.env };
+  process.env.REACT_APP_AUTH0_DOMAIN = 'tesserak.us.auth0.com';
+  process.env.REACT_APP_AUTH0_CLIENT_ID = 'client-123';
+
+  try {
+    setActiveSwrOrgId('org-acme-2');
+    setActiveSwrOrgOwner('alice@acme.io');
+    mockCurrentPathname = '/overview';
+
+    // Phase 1: Auth0 initially renders with isLoading: true (effectiveEmail: null)
+    mockUseAuth0.mockReturnValue({
+      isLoading: true,
+      isAuthenticated: false,
+      user: undefined,
+      error: undefined,
+      loginWithRedirect: jest.fn(),
+      logout: jest.fn(),
+      getAccessTokenSilently: jest.fn(),
+    });
+
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/orgs')) {
+        return {
+          ok: true,
+          json: async () => ({
+            activeOrgId: 'org-personal-1',
+            defaultOrgId: 'org-personal-1',
+            orgs: [
+              {
+                id: 'org-personal-1',
+                slug: 'alice-personal',
+                name: 'Personal Workspace',
+                accountType: 'personal',
+                baseRole: 'owner',
+                isPersonal: true,
+                isDefault: true,
+              },
+              {
+                id: 'org-acme-2',
+                slug: 'acme-prod',
+                name: 'Acme Prod',
+                accountType: 'organization',
+                baseRole: 'owner',
+                isPersonal: false,
+                isDefault: false,
+              },
+            ],
+          }),
+        } as Response;
+      }
+      if (url.endsWith('/api/profile')) {
+        return {
+          ok: true,
+          json: async () => ({ email: 'alice@acme.io', firstName: 'Alice', lastName: 'Doe' }),
+        } as Response;
+      }
+      return { ok: true, json: async () => ({}) } as Response;
+    }) as any;
+
+    const { rerender, unmount } = render(<App />);
+    expect(localStorage.getItem('tesserak_active_org_id')).toBe('org-acme-2');
+
+    // Phase 2: Same user hydrates (null -> alice@acme.io) -> must NOT wipe tesserak_active_org_id
+    mockUseAuth0.mockReturnValue({
+      isLoading: false,
+      isAuthenticated: true,
+      user: { email: 'alice@acme.io', given_name: 'Alice', family_name: 'Doe' },
+      error: undefined,
+      loginWithRedirect: jest.fn(),
+      logout: jest.fn(),
+      getAccessTokenSilently: jest.fn(async () => 'jwt-alice'),
+    });
+    rerender(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('workspace-switcher')).toHaveTextContent('Acme Prod');
+      expect(localStorage.getItem('tesserak_active_org_id')).toBe('org-acme-2');
+      expect(getActiveSwrOrgOwner()).toBe('alice@acme.io');
+      expect(mockCurrentSearch).toBe('?workspace=acme-prod');
+    });
+    unmount();
+
+    // Phase 3: Different user (bob@other.io) signs in on same browser -> must reset alice's org ID
+    mockCurrentPathname = '/overview';
+    mockCurrentSearch = '';
+    mockUseAuth0.mockReturnValue({
+      isLoading: false,
+      isAuthenticated: true,
+      user: { email: 'bob@other.io', given_name: 'Bob', family_name: 'Lee' },
+      error: undefined,
+      loginWithRedirect: jest.fn(),
+      logout: jest.fn(),
+      getAccessTokenSilently: jest.fn(async () => 'jwt-bob'),
+    });
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/orgs')) {
+        return {
+          ok: true,
+          json: async () => ({
+            activeOrgId: 'org-bob-1',
+            defaultOrgId: 'org-bob-1',
+            orgs: [
+              {
+                id: 'org-bob-1',
+                slug: 'bob-personal',
+                name: 'Bob Personal',
+                accountType: 'personal',
+                baseRole: 'owner',
+                isPersonal: true,
+                isDefault: true,
+              },
+            ],
+          }),
+        } as Response;
+      }
+      return { ok: true, json: async () => ({}) } as Response;
+    }) as any;
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('workspace-switcher')).toHaveTextContent('Bob Personal');
+      expect(localStorage.getItem('tesserak_active_org_id')).toBe('org-bob-1');
+      expect(getActiveSwrOrgOwner()).toBe('bob@other.io');
+    });
+  } finally {
+    process.env = origEnv;
+  }
+});
+
+test('syncs ?workspace=<slug> on deep link, redirects, workspace switches, cluster paths, and sets default workspace from switcher', async () => {
+  localStorage.setItem('currentUser', 'dev@tesserak.dev');
+  localStorage.setItem('tesserakSessionToken', 'tesserak.dev.sig');
+  // Deep link to /dashboard?workspace=acme-prod while localStorage points elsewhere
+  localStorage.setItem('tesserak_active_org_id', 'org-personal-1');
+  mockCurrentPathname = '/dashboard';
+  mockCurrentSearch = '?workspace=acme-prod';
+
+  const putDefaultCalls: string[] = [];
+  let orgsState = [
+    {
+      id: 'org-personal-1',
+      slug: 'dev-personal',
+      name: 'Personal Workspace',
+      accountType: 'personal',
+      baseRole: 'owner',
+      isPersonal: true,
+      isDefault: true,
+    },
+    {
+      id: 'org-acme-2',
+      slug: 'acme-prod',
+      name: 'Acme Prod',
+      accountType: 'organization',
+      baseRole: 'owner',
+      isPersonal: false,
+      isDefault: false,
+    },
+  ];
+
+  global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = (init?.method || 'GET').toUpperCase();
+    if (url.endsWith('/api/orgs') && method === 'GET') {
+      const currentDefaultId = orgsState.find((o) => o.isDefault)?.id || 'org-personal-1';
+      return {
+        ok: true,
+        json: async () => ({
+          activeOrgId: currentDefaultId,
+          defaultOrgId: currentDefaultId,
+          orgs: orgsState,
+        }),
+      } as Response;
+    }
+    if (url.endsWith('/api/orgs/org-acme-2/default') && method === 'PUT') {
+      putDefaultCalls.push('org-acme-2');
+      orgsState = orgsState.map((o) => ({ ...o, isDefault: o.id === 'org-acme-2' }));
+      return {
+        ok: true,
+        json: async () => ({
+          defaultOrgId: 'org-acme-2',
+          org: orgsState[1],
+        }),
+      } as Response;
+    }
+    return { ok: true, json: async () => ({}) } as Response;
+  }) as any;
+
+  const { unmount } = render(<App />);
+
+  // /dashboard?workspace=acme-prod redirects to /overview?workspace=acme-prod and selects Acme Prod
+  await waitFor(() => {
+    expect(mockCurrentPathname).toBe('/overview');
+    expect(mockCurrentSearch).toBe('?workspace=acme-prod');
+    expect(screen.getByTestId('workspace-switcher')).toHaveTextContent('Acme Prod');
+    expect(localStorage.getItem('tesserak_active_org_id')).toBe('org-acme-2');
+  });
+
+  // Clicking star button in Workspace Switcher sets Acme Prod as default without switching away
+  fireEvent.click(screen.getByTestId('workspace-switcher'));
+  const setDefBtn = await screen.findByRole('button', {
+    name: /Set Acme Prod as default workspace/i,
+  });
+  fireEvent.click(setDefBtn);
+
+  await waitFor(() => {
+    expect(putDefaultCalls).toEqual(['org-acme-2']);
+    expect(screen.getByText('Acme Prod is now your default workspace.')).toBeInTheDocument();
+  });
+
+  // Switching to Personal Workspace updates URL to ?workspace=dev-personal
+  fireEvent.click(screen.getByText('Personal Workspace'));
+  await waitFor(() => {
+    expect(screen.getByTestId('workspace-switcher')).toHaveTextContent('Personal Workspace');
+    expect(mockCurrentSearch).toBe('?workspace=dev-personal');
+  });
+  unmount();
+
+  // Switching workspaces while on a cluster-specific path redirects safely to /clusters?workspace=<new-slug>
+  localStorage.setItem('tesserak_active_org_id', 'org-personal-1');
+  mockCurrentPathname = '/clusters/111122223333/us-east-1/prod-eks/browse';
+  mockCurrentSearch = '?ns=default&workspace=dev-personal';
+
+  const { unmount: unmount2 } = render(<App />);
+  await waitFor(() => {
+    expect(screen.getByTestId('workspace-switcher')).toHaveTextContent('Personal Workspace');
+  });
+
+  fireEvent.click(screen.getByTestId('workspace-switcher'));
+  fireEvent.click(await screen.findByText('Acme Prod'));
+
+  await waitFor(() => {
+    expect(mockCurrentPathname).toBe('/clusters');
+    expect(mockCurrentSearch).toBe('?workspace=acme-prod');
+    expect(screen.getByTestId('workspace-switcher')).toHaveTextContent('Acme Prod');
+  });
+  unmount2();
+
+  // Fresh tab opening '/' without ?workspace= or localStorage lands directly in server defaultOrgId (acme-prod)
+  localStorage.removeItem('tesserak_active_org_id');
+  localStorage.removeItem('tesserak_active_org_owner');
+  mockCurrentPathname = '/';
+  mockCurrentSearch = '';
+
+  render(<App />);
+  await waitFor(() => {
+    expect(mockCurrentPathname).toBe('/overview');
+    expect(mockCurrentSearch).toBe('?workspace=acme-prod');
+    expect(screen.getByTestId('workspace-switcher')).toHaveTextContent('Acme Prod');
+  });
 });
 
