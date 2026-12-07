@@ -1581,6 +1581,11 @@ async def create_org_invite(org_id: str, payload: InviteCreateRequest, request: 
     def _sync() -> Dict[str, Any]:
         with db_mgr.session_scope() as session:
             caller_mem, org = _require_org_membership(session, org_id, caller_email)
+            if org.account_type == "personal":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Personal workspaces are private to a single owner. Create an Organization workspace to invite teammates.",
+                )
             eff = resolve_effective_permissions(org_id, caller_email, db=db_mgr, session=session)
             if caller_mem.base_role != "owner":
                 require_platform_permission(eff, "members:manage")

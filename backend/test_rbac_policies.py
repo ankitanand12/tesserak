@@ -1741,6 +1741,57 @@ class RbacPoliciesPhase3Tests(unittest.TestCase):
 
             db.engine.dispose()
 
+    def test_personal_workspace_rejects_invites_while_organization_allows_invites(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(f"sqlite:///{tmp}/personal_invite_block.db")
+            db.init_schema()
+            mgr = connections.ConnectionManager(db=db)
+            sm = StateManager(db=db)
+            client = self._build_full_client(db, mgr, sm)
+
+            with patch.object(org_context, "get_db", return_value=db), \
+                 patch.object(rbac_policy, "get_db", return_value=db), \
+                 patch.object(auth, "_require_auth_dependency", None):
+                orgs_res = client.get("/api/orgs", headers={"X-User-Email": "solo@acme.io"})
+                self.assertEqual(orgs_res.status_code, 200)
+                personal_org_id = orgs_res.json()["activeOrgId"]
+
+                # Personal workspace invite must be blocked with HTTP 400
+                blocked_res = client.post(
+                    f"/api/orgs/{personal_org_id}/invites",
+                    headers={"X-User-Email": "solo@acme.io"},
+                    json={"email": "teammate@acme.io", "baseRole": "viewer"},
+                )
+                self.assertEqual(blocked_res.status_code, 400)
+                self.assertEqual(
+                    blocked_res.json()["detail"],
+                    "Personal workspaces are private to a single owner. Create an Organization workspace to invite teammates.",
+                )
+                with db.session_scope() as session:
+                    self.assertEqual(
+                        session.query(OrgInviteRecord).filter_by(org_id=personal_org_id).count(),
+                        0,
+                    )
+
+                # Team/organization workspace invite succeeds with HTTP 201
+                team_res = client.post(
+                    "/api/orgs",
+                    headers={"X-User-Email": "solo@acme.io"},
+                    json={"name": "Solo Team", "accountType": "organization"},
+                )
+                self.assertEqual(team_res.status_code, 201)
+                team_org_id = team_res.json()["id"]
+
+                allowed_res = client.post(
+                    f"/api/orgs/{team_org_id}/invites",
+                    headers={"X-User-Email": "solo@acme.io"},
+                    json={"email": "teammate@acme.io", "baseRole": "viewer"},
+                )
+                self.assertEqual(allowed_res.status_code, 201)
+                self.assertEqual(allowed_res.json()["invite"]["email"], "teammate@acme.io")
+
+            db.engine.dispose()
+
 
 if __name__ == "__main__":
     unittest.main()

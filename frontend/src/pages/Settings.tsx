@@ -5,6 +5,11 @@ import {
   Button,
   Checkbox,
   Chip,
+  CircularProgress,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
   Divider,
   FormControl,
   FormControlLabel,
@@ -359,8 +364,10 @@ export const Settings: React.FC = () => {
     userEmail,
     orgs,
     activeOrg,
+    orgsError,
     refreshOrgs,
     switchOrg,
+    createOrg,
     canPlatform,
     refreshAccess,
   } = useTesserakAuth();
@@ -370,6 +377,9 @@ export const Settings: React.FC = () => {
   const [backendAuthStatus, setBackendAuthStatus] = useState<{
     mode: string;
     auth0Configured: boolean;
+    domainConfigured?: boolean;
+    audienceConfigured?: boolean;
+    devHeaderAuthEnabled?: boolean;
     database?: string;
   } | null>(null);
   const [authStatusError, setAuthStatusError] = useState(false);
@@ -394,6 +404,11 @@ export const Settings: React.FC = () => {
   const [latestInviteToken, setLatestInviteToken] = useState<{ email: string; token: string } | null>(null);
   const [acceptingInviteId, setAcceptingInviteId] = useState<string | null>(null);
   const [updatingMemberEmail, setUpdatingMemberEmail] = useState<string | null>(null);
+  const [createOrgOpen, setCreateOrgOpen] = useState(false);
+  const [newOrgName, setNewOrgName] = useState('');
+  const [newOrgSlug, setNewOrgSlug] = useState('');
+  const [creatingOrg, setCreatingOrg] = useState(false);
+  const [createOrgError, setCreateOrgError] = useState<string | null>(null);
 
   // Groups tab state
   const [groupsFeedback, setGroupsFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -458,6 +473,7 @@ export const Settings: React.FC = () => {
   const canManageWorkspace = Boolean(
     activeOrg && (activeOrg.baseRole === 'owner' || activeOrg.baseRole === 'admin')
   );
+  const isPersonalWorkspace = Boolean(activeOrg?.isPersonal);
   const isWorkspaceOwner = activeOrg?.baseRole === 'owner';
   const canManageMembers = Boolean(canManageWorkspace || canPlatform('members:manage'));
   const canManageGroups = Boolean(canManageWorkspace || canPlatform('groups:manage'));
@@ -643,9 +659,37 @@ export const Settings: React.FC = () => {
   }, [policies]);
 
   // Members & Invites handlers
+  const handleCreateOrgSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newOrgName.trim()) {
+      setCreateOrgError('Organization name is required.');
+      return;
+    }
+    setCreatingOrg(true);
+    setCreateOrgError(null);
+    try {
+      const created = await createOrg({
+        name: newOrgName.trim(),
+        slug: newOrgSlug.trim() || undefined,
+        accountType: 'organization',
+      });
+      setCreateOrgOpen(false);
+      setNewOrgName('');
+      setNewOrgSlug('');
+      setMembersFeedback({
+        type: 'success',
+        text: `Created organization workspace "${created.name}". You can now invite teammates.`,
+      });
+    } catch (err) {
+      setCreateOrgError(err instanceof Error ? err.message : 'Failed to create organization');
+    } finally {
+      setCreatingOrg(false);
+    }
+  };
+
   const handleSendInvite = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeOrg?.id || !inviteEmail.trim()) return;
+    if (!activeOrg?.id || isPersonalWorkspace || !inviteEmail.trim()) return;
     setSendingInvite(true);
     setMembersFeedback(null);
     try {
@@ -1431,9 +1475,14 @@ export const Settings: React.FC = () => {
                       ? 'Backend Status Unreachable'
                       : backendAuthStatus === null
                       ? 'Checking Backend Auth...'
-                      : backendAuthStatus.auth0Configured
+                      : backendAuthStatus.auth0Configured && backendAuthStatus.audienceConfigured
                       ? 'Backend JWT Verification Active'
-                      : 'Backend: Open Dev Header Mode'
+                      : backendAuthStatus.auth0Configured
+                      ? 'Backend Auth0 Verification Active'
+                      : backendAuthStatus.devHeaderAuthEnabled ||
+                        backendAuthStatus.mode === 'dev-header'
+                      ? 'Backend: Dev Header Mode'
+                      : 'Backend Session Auth Active'
                   }
                   variant="outlined"
                   color={authStatusError ? 'warning' : 'default'}
@@ -1452,8 +1501,21 @@ export const Settings: React.FC = () => {
               </Box>
 
               <Alert severity="info" sx={{ mb: 2 }}>
-                Signed in as <strong>{sessionUser?.email}</strong> ({sessionUser?.authProvider || 'local'}).
-                Copy <code>frontend/.env.example</code> to <code>frontend/.env</code> with your Auth0 tenant domain and SPA Client ID to activate Universal Login redirects.
+                {isAuth0Configured ? (
+                  <>
+                    Signed in as <strong>{sessionUser?.email}</strong> via Auth0 Universal Login SSO.
+                  </>
+                ) : backendAuthStatus?.devHeaderAuthEnabled ||
+                  backendAuthStatus?.mode === 'dev-header' ? (
+                  <>
+                    Signed in as <strong>{sessionUser?.email}</strong> ({sessionUser?.authProvider || 'local'}).
+                    Copy <code>frontend/.env.example</code> to <code>frontend/.env</code> with your Auth0 tenant domain and SPA Client ID to activate Universal Login redirects.
+                  </>
+                ) : (
+                  <>
+                    Signed in as <strong>{sessionUser?.email}</strong> ({sessionUser?.authProvider || 'email'}). Signed session authentication is active.
+                  </>
+                )}
               </Alert>
             </Perspective3DCard>
           </Grid>
@@ -1624,7 +1686,11 @@ export const Settings: React.FC = () => {
                               <Select
                                 aria-label={`Role for ${member.userEmail}`}
                                 value={member.baseRole}
-                                disabled={!canManageMembers || updatingMemberEmail === member.userEmail}
+                                disabled={
+                                  isPersonalWorkspace ||
+                                  !canManageMembers ||
+                                  updatingMemberEmail === member.userEmail
+                                }
                                 onChange={(e) =>
                                   void handleUpdateMemberRole(
                                     member.userEmail,
@@ -1647,7 +1713,7 @@ export const Settings: React.FC = () => {
                                   aria-label={`Remove member ${member.userEmail}`}
                                   color="error"
                                   size="small"
-                                  disabled={!canManageMembers}
+                                  disabled={isPersonalWorkspace || !canManageMembers}
                                   onClick={() =>
                                     setRbacConfirm({ kind: 'member', email: member.userEmail })
                                   }
@@ -1676,6 +1742,27 @@ export const Settings: React.FC = () => {
                 </Typography>
               </Box>
 
+              {isPersonalWorkspace && (
+                <Alert severity="info" sx={{ mb: 2 }}>
+                  <Typography variant="body2" sx={{ mb: 1.25 }}>
+                    Personal workspaces are private to a single owner and cannot invite teammates directly.
+                  </Typography>
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    startIcon={<AddIcon />}
+                    onClick={() => {
+                      setCreateOrgError(null);
+                      setNewOrgName('');
+                      setNewOrgSlug('');
+                      setCreateOrgOpen(true);
+                    }}
+                  >
+                    Create Organization Workspace
+                  </Button>
+                </Alert>
+              )}
+
               <Box component="form" onSubmit={handleSendInvite} sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                 <TextField
                   label="Teammate Email"
@@ -1683,7 +1770,7 @@ export const Settings: React.FC = () => {
                   placeholder="engineer@company.io"
                   value={inviteEmail}
                   onChange={(e) => setInviteEmail(e.target.value)}
-                  disabled={!canManageMembers || sendingInvite}
+                  disabled={isPersonalWorkspace || !canManageMembers || sendingInvite}
                   required
                   fullWidth
                 />
@@ -1694,7 +1781,7 @@ export const Settings: React.FC = () => {
                     labelId="invite-base-role-label"
                     label="Base Role"
                     value={inviteRole}
-                    disabled={!canManageMembers || sendingInvite}
+                    disabled={isPersonalWorkspace || !canManageMembers || sendingInvite}
                     onChange={(e) => setInviteRole(e.target.value as OrgBaseRole)}
                   >
                     {BASE_ROLES.map((role) => (
@@ -1711,7 +1798,7 @@ export const Settings: React.FC = () => {
                     labelId="invite-groups-label"
                     multiple
                     value={inviteGroupIds}
-                    disabled={!canManageMembers || sendingInvite || groups.length === 0}
+                    disabled={isPersonalWorkspace || !canManageMembers || sendingInvite || groups.length === 0}
                     onChange={(e) => {
                       const val = e.target.value;
                       setInviteGroupIds(typeof val === 'string' ? val.split(',') : val);
@@ -1738,7 +1825,7 @@ export const Settings: React.FC = () => {
                   type="submit"
                   variant="contained"
                   startIcon={<PersonAddIcon />}
-                  disabled={!canManageMembers || sendingInvite || !inviteEmail.trim()}
+                  disabled={isPersonalWorkspace || !canManageMembers || sendingInvite || !inviteEmail.trim()}
                 >
                   {sendingInvite ? 'Sending Invite...' : 'Send Invite'}
                 </Button>
@@ -2728,9 +2815,29 @@ export const Settings: React.FC = () => {
               )}
 
               {!activeOrg ? (
-                <Alert severity="info">
-                  Workspace directory is unavailable. Ensure the backend `/api/orgs` endpoint is running.
-                </Alert>
+                orgsError ? (
+                  <Alert
+                    severity="error"
+                    action={
+                      <Button color="inherit" size="small" onClick={() => void refreshOrgs()}>
+                        Retry
+                      </Button>
+                    }
+                  >
+                    {orgsError}
+                  </Alert>
+                ) : (
+                  <Alert
+                    severity="info"
+                    action={
+                      <Button color="inherit" size="small" onClick={() => void refreshOrgs()}>
+                        Retry
+                      </Button>
+                    }
+                  >
+                    Workspace directory is unavailable. Ensure the backend <code>/api/orgs</code> endpoint is running.
+                  </Alert>
+                )
               ) : (
                 <Box component="form" onSubmit={handleSaveWorkspace} sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                   <Grid container spacing={2}>
@@ -2964,6 +3071,56 @@ export const Settings: React.FC = () => {
         onCancel={() => setRbacConfirm(null)}
         onConfirm={handleConfirmRbacDelete}
       />
+
+      <Dialog
+        open={createOrgOpen}
+        onClose={() => !creatingOrg && setCreateOrgOpen(false)}
+        maxWidth="xs"
+        fullWidth
+      >
+        <form onSubmit={handleCreateOrgSubmit}>
+          <DialogTitle sx={{ bgcolor: '#09090b', color: '#ffffff', fontWeight: 700 }}>
+            Create Organization Workspace
+          </DialogTitle>
+          <DialogContent sx={{ pt: '20px !important', display: 'flex', flexDirection: 'column', gap: 2 }}>
+            {createOrgError && <Alert severity="error">{createOrgError}</Alert>}
+            <TextField
+              label="Organization Name"
+              placeholder="e.g. Acme Platform Team"
+              value={newOrgName}
+              onChange={(e) => setNewOrgName(e.target.value)}
+              required
+              autoFocus
+              fullWidth
+            />
+            <TextField
+              label="Workspace Slug (optional)"
+              placeholder="e.g. acme-platform"
+              value={newOrgSlug}
+              onChange={(e) => setNewOrgSlug(e.target.value)}
+              helperText="Lowercase letters, numbers, and hyphens. Auto-generated if omitted."
+              fullWidth
+            />
+          </DialogContent>
+          <DialogActions sx={{ px: 3, pb: 2.5, bgcolor: '#f8fafc' }}>
+            <Button
+              onClick={() => setCreateOrgOpen(false)}
+              disabled={creatingOrg}
+              sx={{ color: '#475569' }}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              variant="contained"
+              disabled={creatingOrg || !newOrgName.trim()}
+              startIcon={creatingOrg ? <CircularProgress size={14} color="inherit" /> : undefined}
+            >
+              {creatingOrg ? 'Creating...' : 'Create Workspace'}
+            </Button>
+          </DialogActions>
+        </form>
+      </Dialog>
     </Box>
   );
 };

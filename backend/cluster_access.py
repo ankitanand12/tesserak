@@ -23,6 +23,7 @@ import http.client
 import httpx
 import inspect
 import json as jsonlib
+import logging
 import os
 import re
 import socket
@@ -61,6 +62,7 @@ from db import (
 from rbac_policy import can_k8s_permission, resolve_effective_permissions
 from state_manager import StateManager
 
+logger = logging.getLogger("tesserak.cluster_access")
 router = APIRouter()
 EMAIL_ISSUER = "urn:tesserak:email"
 _NAME = r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}"
@@ -159,9 +161,10 @@ async def _verified_principal(request: Request) -> _Principal:
     claims = await auth.require_auth_if_configured(request)
     if not isinstance(claims, Mapping):
         raise _unauthorized()
-    issuer = f"https://{auth.AUTH0_DOMAIN}/"
+    domain = auth.get_configured_auth0_domain()
+    issuer = f"https://{domain}/" if domain else ""
     sub, exp = claims.get("sub"), claims.get("exp")
-    if (claims.get("iss") != issuer or not _subject_string(sub) or sub.endswith("@clients")
+    if (not issuer or claims.get("iss") != issuer or not _subject_string(sub) or sub.endswith("@clients")
             or claims.get("gty") == "client-credentials" or "act" in claims or "cnf" in claims):
         raise _unauthorized()
     _live(exp)
@@ -626,7 +629,7 @@ async def resume_cluster_access(subject: str, account_id: str, region: str, clus
         if not os.getenv("SMTP_HOST", "").strip() or \
                 await asyncio.to_thread(_email_record_created_at, binding.principal_id) != binding.created_at:
             raise _denied()
-    elif not auth.auth0_verifier or binding.issuer != f"https://{auth.AUTH0_DOMAIN}/":
+    elif not auth.auth0_verifier or not auth.get_configured_auth0_domain() or binding.issuer != f"https://{auth.get_configured_auth0_domain()}/":
         raise _denied()
     return ClusterAccess(binding, expires_at)
 
@@ -696,7 +699,6 @@ async def _connector_identity(request: Request) -> tuple[str, int, str]:
     claims = await auth.require_auth_if_configured(request)
     auth_header = request.headers.get("authorization", "")
     token = auth_header.split(" ", 1)[1].strip() if auth_header.lower().startswith("bearer ") else ""
-    header_email = (request.headers.get("x-user-email") or "").strip().lower()
     claim_email = ""
     claim_sub = ""
     if isinstance(claims, Mapping):
@@ -711,10 +713,33 @@ async def _connector_identity(request: Request) -> tuple[str, int, str]:
     elif claim_email:
         # Verified Auth0 / JWT email claim cannot be overridden by X-User-Email
         user_email = claim_email
+    elif claim_sub:
+        user_email = claim_sub
+    elif auth.is_dev_header_auth_enabled():
+        user_email = (request.headers.get("x-user-email") or "").strip().lower()
     else:
-        user_email = header_email or claim_sub
+        user_email = ""
     if not user_email:
         raise _unauthorized()
+    if not token.startswith("tesserak.") and claim_sub and claim_email and "|" in claim_sub:
+        import org_context
+
+        reconcile_fn = getattr(org_context, "reconcile_legacy_sub_identity", None)
+        if callable(reconcile_fn):
+            try:
+                db_mgr = get_db()
+                await asyncio.to_thread(
+                    reconcile_fn,
+                    db_mgr,
+                    claim_sub,
+                    normalize_email(claim_email),
+                )
+            except (RuntimeError, SQLAlchemyError) as exc:
+                logger.warning(
+                    "Skipping legacy sub reconciliation for %s: %s",
+                    claim_sub,
+                    exc,
+                )
     user_email = normalize_email(user_email)
     exp = claims.get("exp") if isinstance(claims, Mapping) and isinstance(claims.get("exp"), int) else int(time.time()) + 3600
     issuer = str(claims.get("iss") or "urn:tesserak:connector") if isinstance(claims, Mapping) else "urn:tesserak:connector"

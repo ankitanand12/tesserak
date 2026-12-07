@@ -93,6 +93,7 @@ interface TesserakAuthContextValue {
   activeOrg: OrgSummary | null;
   activeOrgId: string;
   orgsLoading: boolean;
+  orgsError: string | null;
   effectivePermissions: EffectivePermissionsSummary | null;
   canPlatform: (scope: string) => boolean;
   refreshAccess: () => Promise<void>;
@@ -282,6 +283,7 @@ const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) =>
     return stored && stored !== 'default' ? stored : '';
   });
   const [orgsLoading, setOrgsLoading] = useState<boolean>(false);
+  const [orgsError, setOrgsError] = useState<string | null>(null);
 
   const activeOrgIdRef = useRef<string>(activeOrgId);
   activeOrgIdRef.current = activeOrgId;
@@ -292,6 +294,7 @@ const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) =>
     activeOrgIdRef.current = '';
     setActiveOrgId('');
     setOrgs([]);
+    setOrgsError(null);
   }, []);
 
   useLayoutEffect(() => {
@@ -313,9 +316,20 @@ const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) =>
       return [];
     }
     setOrgsLoading(true);
+    setOrgsError(null);
     try {
       const res = await fetch(apiUrl('/api/orgs'));
       if (!res || !res.ok) {
+        const errBody =
+          res && typeof res.json === 'function' ? await res.json().catch(() => null) : null;
+        const errMsg =
+          (typeof errBody?.detail === 'string' && errBody.detail.trim()) ||
+          (typeof errBody?.detail?.message === 'string' && errBody.detail.message.trim()) ||
+          (typeof errBody?.message === 'string' && errBody.message.trim()) ||
+          (res?.status
+            ? `Failed to load workspaces (HTTP ${res.status})`
+            : 'Failed to load workspaces');
+        setOrgsError(errMsg);
         return [];
       }
       const data = await res.json().catch(() => null);
@@ -343,8 +357,10 @@ const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) =>
       setActiveSwrOrgId(resolvedId || 'default');
       setActiveOrgId(resolvedId);
       setOrgs(nextOrgs);
+      setOrgsError(null);
       return nextOrgs;
-    } catch {
+    } catch (err) {
+      setOrgsError(err instanceof Error ? err.message : 'Failed to load workspaces');
       return [];
     } finally {
       setOrgsLoading(false);
@@ -367,13 +383,18 @@ const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) =>
           accountType: payload.accountType || 'organization',
         }),
       });
-      const body = await res.json().catch(() => ({}));
+      if (!res) {
+        throw new Error('Failed to create organization');
+      }
+      const body = typeof res.json === 'function' ? await res.json().catch(() => ({})) : {};
       if (!res.ok) {
         const msg =
           (typeof body?.detail === 'string' && body.detail) ||
           body?.detail?.message ||
           body?.message ||
-          'Failed to create organization';
+          (res.status
+            ? `Failed to create organization (HTTP ${res.status})`
+            : 'Failed to create organization');
         throw new Error(msg);
       }
       const rawOrg = body?.org || body;
@@ -385,6 +406,7 @@ const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) =>
         const filtered = prev.filter((o) => o.id !== created.id);
         return [...filtered, created];
       });
+      setOrgsError(null);
       switchOrg(created.id);
       return created;
     },
@@ -402,6 +424,7 @@ const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) =>
     activeOrgId,
     activeOrgIdRef,
     orgsLoading,
+    orgsError,
     switchOrg,
     refreshOrgs,
     createOrg,
@@ -733,6 +756,7 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
     activeOrgId,
     activeOrgIdRef,
     orgsLoading,
+    orgsError,
     switchOrg,
     refreshOrgs,
     createOrg,
@@ -755,9 +779,9 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
       async () => {
         if (auth0AuthedRef.current) {
           const { audience } = getRuntimeAuth0Config();
-          const token = await getTokenRef.current({
-            authorizationParams: audience ? { audience } : undefined,
-          });
+          const token = audience
+            ? await getTokenRef.current({ authorizationParams: { audience } })
+            : await getTokenRef.current();
           return token ?? null;
         }
         return localTokenRef.current;
@@ -940,6 +964,7 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
       activeOrg,
       activeOrgId,
       orgsLoading,
+      orgsError,
       effectivePermissions,
       canPlatform,
       refreshAccess,
@@ -963,6 +988,7 @@ const Auth0SdkBridge: React.FC<{ children: React.ReactNode }> = ({ children }) =
       activeOrg,
       activeOrgId,
       orgsLoading,
+      orgsError,
       effectivePermissions,
       canPlatform,
       refreshAccess,
@@ -1015,6 +1041,7 @@ const FallbackAuthBridge: React.FC<{ children: React.ReactNode }> = ({ children 
     activeOrgId,
     activeOrgIdRef,
     orgsLoading,
+    orgsError,
     switchOrg,
     refreshOrgs,
     createOrg,
@@ -1108,6 +1135,7 @@ const FallbackAuthBridge: React.FC<{ children: React.ReactNode }> = ({ children 
       activeOrg,
       activeOrgId,
       orgsLoading,
+      orgsError,
       effectivePermissions,
       canPlatform,
       refreshAccess,
@@ -1129,6 +1157,7 @@ const FallbackAuthBridge: React.FC<{ children: React.ReactNode }> = ({ children 
       activeOrg,
       activeOrgId,
       orgsLoading,
+      orgsError,
       effectivePermissions,
       canPlatform,
       refreshAccess,

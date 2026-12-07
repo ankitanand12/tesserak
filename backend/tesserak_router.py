@@ -11,7 +11,10 @@ from pydantic import BaseModel, Field
 
 from auth import (
     authenticate_email_user,
+    get_configured_auth0_audience,
+    get_configured_auth0_domain,
     get_user_profile,
+    is_dev_header_auth_enabled,
     register_email_user,
     require_auth_if_configured,
     resend_email_registration_otp,
@@ -500,17 +503,26 @@ class ProfileUpdateRequest(BaseModel):
 
 @public_router.get("/api/auth/status")
 async def get_auth_config_status():
-    domain = os.getenv("AUTH0_DOMAIN", "").strip()
-    audience = os.getenv("AUTH0_AUDIENCE", "").strip()
+    domain = get_configured_auth0_domain()
+    audience = get_configured_auth0_audience()
+    dev_header_enabled = is_dev_header_auth_enabled()
+    mode = (
+        "auth0"
+        if domain
+        else "dev-header"
+        if dev_header_enabled
+        else "email-session"
+    )
     return {
         "auth0Configured": bool(domain),
         "domainConfigured": bool(domain),
         "audienceConfigured": bool(audience),
+        "devHeaderAuthEnabled": dev_header_enabled,
         "emailAuthEnabled": True,
         "emailOtpVerification": True,
         "smtpConfigured": bool(os.getenv("SMTP_HOST", "").strip()),
         "database": "postgresql",
-        "mode": "auth0" if domain else "local-fallback",
+        "mode": mode,
     }
 
 

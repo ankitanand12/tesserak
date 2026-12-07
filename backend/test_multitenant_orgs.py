@@ -32,10 +32,18 @@ from db import (
     DatabaseManager,
     GuardrailRuleRecord,
     IntegrationRecord,
+    OrgAccessPolicyRecord,
+    OrgGroupMemberRecord,
+    OrgGroupRecord,
+    OrgInviteRecord,
     OrgMembershipRecord,
+    OrgPolicyBindingRecord,
     OrganizationRecord,
     PendingResourceRecord,
     PipelineRecord,
+    UserRecord,
+    _slugify_org_label,
+    ensure_user_workspace,
 )
 import main as backend_main
 import org_context
@@ -1015,6 +1023,498 @@ class MultiTenantOrgsTests(unittest.TestCase):
 
         cm.invalidate_cache("AKIA_SHARED_STS")
         self.assertFalse(any(k[0] == "AKIA_SHARED_STS" for k in cm._sts_cache))
+
+    def test_reconcile_legacy_sub_identity_case_a_inplace_upgrade_and_custom_slug(self):
+        org_context.clear_reconciled_sub_cache()
+        self.addCleanup(org_context.clear_reconciled_sub_cache)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(f"sqlite:///{tmp}/reconcile_case_a.db")
+            db.init_schema()
+            with patch.object(tc, "get_db", return_value=db):
+                tc._INITIALIZED_ENGINE_ID = None
+                tc._ensure_tables()
+
+            # 1. github|123456 with auto-generated sub slug (collision-suffixed) -> upgraded in place
+            sub_gh = "github|123456"
+            sub_prefix = _slugify_org_label(sub_gh)[:40]
+            with db.session_scope() as session:
+                gh_org = OrganizationRecord(
+                    id="org-gh-legacy",
+                    slug=f"{sub_prefix}-ab12cd",
+                    name="Personal Workspace",
+                    account_type="personal",
+                    dek_enc=db.generate_wrapped_dek(),
+                    created_by=sub_gh,
+                )
+                session.add(gh_org)
+                session.flush()
+                session.add(OrgMembershipRecord(
+                    org_id="org-gh-legacy", user_email=sub_gh, base_role="owner", invited_by=sub_gh
+                ))
+                session.add(UserRecord(
+                    email=sub_gh, first_name="Octo", last_name="Cat",
+                    account_type="individual", organization="Personal Workspace",
+                    auth_provider="github", created_at=100,
+                ))
+
+            with db.session_scope() as session:
+                session.add(AwsConnectionRecord(
+                    id="conn-gh-1", org_id="org-gh-legacy", user_email=sub_gh,
+                    account_name="GH AWS", access_key="AKIAGH1",
+                    secret_key_enc=db.encrypt_org_str("org-gh-legacy", "gh-secret-val"),
+                    region="us-east-1", type="aws", status="connected",
+                    created_at="2026-01-01T00:00:00Z", last_updated="2026-01-01T00:00:00Z",
+                ))
+                session.add(ClusterStateRecord(
+                    org_id="org-gh-legacy", user_email=sub_gh, cluster_name="gh-eks",
+                    last_updated="2026-01-01T00:00:00Z", state_json={"status": "ok"},
+                ))
+                session.add(IntegrationRecord(
+                    id="int-gh-1", org_id="org-gh-legacy", user_email=sub_gh,
+                    name="GH", provider="github", category="scm",
+                    last_checked_at="2026-01-01T00:00:00Z",
+                    secret_payload_enc=db.encrypt_org_json("org-gh-legacy", {"token": "ghp_abc"}),
+                ))
+                session.add(GuardrailRuleRecord(
+                    org_id="org-gh-legacy", id="gr-1", user_email=sub_gh,
+                    name="Rule", updated_at="2026-01-01T00:00:00Z",
+                ))
+                session.add(PendingResourceRecord(
+                    id="pend-gh-1", org_id="org-gh-legacy", user_email=sub_gh,
+                    payload_json={"id": "pend-gh-1"}, created_at="2026-01-01T00:00:00Z",
+                ))
+                session.add(ApprovalRecord(
+                    id="apr-gh-1", org_id="org-gh-legacy", user_email=sub_gh,
+                    resource_id="pend-gh-1", resource_name="db", resource_kind="RDS",
+                    environment="dev", requested_by=sub_gh, triggered_rule="gr-1",
+                    reason="test", created_at="2026-01-01T00:00:00Z",
+                ))
+                session.add(PipelineRecord(
+                    id="pip-gh-1", org_id="org-gh-legacy", user_email=sub_gh,
+                    name="deploy", repository_url="https://github.com/a/b.git",
+                    target_cluster="gh-eks", triggered_by=sub_gh,
+                    last_run_at="2026-01-01T00:00:00Z",
+                ))
+
+            with db.session_scope() as session:
+                session.add(tc.ConnectorSessionRecord(
+                    id="ts-gh-1", org_id="org-gh-legacy", user_email=sub_gh,
+                    issuer="urn:tesserak:connector", account_id="111122223333",
+                    region="us-east-1", cluster_name="gh-eks", cluster_arn="arn",
+                    image="ubuntu", pod_name="p", sa_name="s", crb_name="c",
+                    created_at=1.0, last_activity=1.0, hard_deadline=100.0,
+                ))
+
+            # Non-sub or identical identity returns False
+            self.assertFalse(org_context.reconcile_legacy_sub_identity(db, "plain-user", "dev@example.com"))
+            self.assertFalse(org_context.reconcile_legacy_sub_identity(db, "dev@example.com", "dev@example.com"))
+
+            changed = org_context.reconcile_legacy_sub_identity(db, "GitHub|123456", "Dev@Example.com")
+            self.assertTrue(changed)
+            # Repeat call hits memoized cache and returns False
+            self.assertFalse(org_context.reconcile_legacy_sub_identity(db, "github|123456", "dev@example.com"))
+
+            with db.session_scope() as session:
+                org = session.get(OrganizationRecord, "org-gh-legacy")
+                self.assertIsNotNone(org)
+                self.assertEqual(org.created_by, "dev@example.com")
+                self.assertTrue(org.slug.startswith("dev-personal"))
+                mem = session.query(OrgMembershipRecord).filter_by(org_id="org-gh-legacy", user_email="dev@example.com").one()
+                self.assertEqual(mem.invited_by, "dev@example.com")
+                self.assertIsNone(session.query(OrgMembershipRecord).filter_by(org_id="org-gh-legacy", user_email=sub_gh).first())
+                self.assertIsNone(session.get(UserRecord, sub_gh))
+                migrated_user = session.get(UserRecord, "dev@example.com")
+                self.assertIsNotNone(migrated_user)
+                self.assertEqual(migrated_user.first_name, "Octo")
+
+                conn_row = session.get(AwsConnectionRecord, "conn-gh-1")
+                self.assertEqual(conn_row.user_email, "dev@example.com")
+                self.assertEqual(db.decrypt_org_str("org-gh-legacy", conn_row.secret_key_enc), "gh-secret-val")
+                self.assertEqual(session.get(ApprovalRecord, "apr-gh-1").requested_by, "dev@example.com")
+                self.assertEqual(session.get(PipelineRecord, "pip-gh-1").triggered_by, "dev@example.com")
+
+            with db.engine.connect() as conn:
+                ts_email = conn.execute(
+                    text("SELECT user_email FROM connector_terminal_sessions WHERE id='ts-gh-1'")
+                ).scalar()
+                self.assertEqual(ts_email, "dev@example.com")
+
+            # 2. google-oauth2|998877 with user-edited custom slug -> preserves custom slug
+            sub_ggl = "google-oauth2|998877"
+            with db.session_scope() as session:
+                session.add(OrganizationRecord(
+                    id="org-ggl-custom",
+                    slug="my-custom-workspace",
+                    name="My Custom Workspace",
+                    account_type="personal",
+                    dek_enc=db.generate_wrapped_dek(),
+                    created_by=sub_ggl,
+                ))
+                session.flush()
+                session.add(OrgMembershipRecord(
+                    org_id="org-ggl-custom", user_email=sub_ggl, base_role="owner", invited_by=sub_ggl
+                ))
+
+            self.assertTrue(org_context.reconcile_legacy_sub_identity(db, sub_ggl, "custom@example.com"))
+            with db.session_scope() as session:
+                custom_org = session.get(OrganizationRecord, "org-ggl-custom")
+                self.assertEqual(custom_org.slug, "my-custom-workspace")
+                self.assertEqual(custom_org.created_by, "custom@example.com")
+
+            tc._INITIALIZED_ENGINE_ID = None
+            db.engine.dispose()
+
+    def test_reconcile_legacy_sub_identity_case_b_merge_dek_reencryption_and_shared_org_dedup(self):
+        org_context.clear_reconciled_sub_cache()
+        self.addCleanup(org_context.clear_reconciled_sub_cache)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(f"sqlite:///{tmp}/reconcile_case_b.db")
+            db.init_schema()
+            with patch.object(tc, "get_db", return_value=db):
+                tc._INITIALIZED_ENGINE_ID = None
+                tc._ensure_tables()
+
+            sub_id = "google-oauth2|1122334455"
+            clean_email = "alice@acme.io"
+
+            with db.session_scope() as session:
+                src_org = OrganizationRecord(
+                    id="org-src-personal",
+                    slug="google-oauth2-1122334455",
+                    name="Personal Workspace",
+                    account_type="personal",
+                    dek_enc=db.generate_wrapped_dek(),
+                    created_by=sub_id,
+                )
+                dst_org = OrganizationRecord(
+                    id="org-dst-personal",
+                    slug="alice-personal",
+                    name="Personal Workspace",
+                    account_type="personal",
+                    dek_enc=db.generate_wrapped_dek(),
+                    created_by=clean_email,
+                )
+                shared_org = OrganizationRecord(
+                    id="org-shared-team",
+                    slug="acme-shared",
+                    name="Acme Shared",
+                    account_type="organization",
+                    dek_enc=db.generate_wrapped_dek(),
+                    created_by=sub_id,
+                )
+                session.add_all([src_org, dst_org, shared_org])
+                session.flush()
+
+                session.add_all([
+                    OrgMembershipRecord(org_id="org-src-personal", user_email=sub_id, base_role="owner", invited_by=sub_id),
+                    OrgMembershipRecord(org_id="org-dst-personal", user_email=clean_email, base_role="owner", invited_by=clean_email),
+                    OrgMembershipRecord(org_id="org-shared-team", user_email=sub_id, base_role="owner", invited_by=sub_id),
+                    OrgMembershipRecord(org_id="org-shared-team", user_email=clean_email, base_role="viewer", invited_by=sub_id),
+                ])
+
+                # Shared-org RBAC groups & policy bindings
+                grp_dup = OrgGroupRecord(id="grp-dup", org_id="org-shared-team", name="shared-grp")
+                grp_only = OrgGroupRecord(id="grp-only", org_id="org-shared-team", name="legacy-only-grp")
+                grp_src = OrgGroupRecord(id="grp-src-p", org_id="org-src-personal", name="src-p-grp")
+                pol_dup = OrgAccessPolicyRecord(id="pol-dup", org_id="org-shared-team", name="pol-dup", rules_json=[])
+                pol_only = OrgAccessPolicyRecord(id="pol-only", org_id="org-shared-team", name="pol-only", rules_json=[])
+                pol_src = OrgAccessPolicyRecord(id="pol-src-p", org_id="org-src-personal", name="src-p-pol", rules_json=[])
+                session.add_all([grp_dup, grp_only, grp_src, pol_dup, pol_only, pol_src])
+                session.flush()
+
+                session.add_all([
+                    OrgGroupMemberRecord(group_id="grp-dup", user_email=sub_id),
+                    OrgGroupMemberRecord(group_id="grp-dup", user_email=clean_email),
+                    OrgGroupMemberRecord(group_id="grp-only", user_email=sub_id),
+                    OrgGroupMemberRecord(group_id="grp-src-p", user_email=sub_id),
+                    OrgPolicyBindingRecord(id="b-dup-sub", org_id="org-shared-team", policy_id="pol-dup", subject_type="user", subject_id=sub_id),
+                    OrgPolicyBindingRecord(id="b-dup-em", org_id="org-shared-team", policy_id="pol-dup", subject_type="user", subject_id=clean_email),
+                    OrgPolicyBindingRecord(id="b-only-sub", org_id="org-shared-team", policy_id="pol-only", subject_type="user", subject_id=sub_id),
+                    OrgPolicyBindingRecord(id="b-src-p", org_id="org-src-personal", policy_id="pol-src-p", subject_type="user", subject_id=sub_id),
+                    OrgInviteRecord(
+                        id="inv-shared-1", org_id="org-shared-team", email=sub_id, base_role="operator",
+                        group_ids_json=[], token_hash="tok-hash-1", status="pending",
+                        invited_by=sub_id, expires_at=datetime_future(),
+                    ),
+                    OrgInviteRecord(
+                        id="inv-src-p", org_id="org-src-personal", email="teammate@acme.io", base_role="viewer",
+                        group_ids_json=[], token_hash="tok-hash-2", status="pending",
+                        invited_by=sub_id, expires_at=datetime_future(),
+                    ),
+                ])
+
+                # Users (backfill empty fields on email_user)
+                session.add_all([
+                    UserRecord(
+                        email=sub_id, first_name="Alice", last_name="Smith",
+                        account_type="individual", organization="Personal Workspace",
+                        auth_provider="google-oauth2", mobile_country_code="+44",
+                        mobile_number="7700900123", avatar_url="https://img.example/alice.png",
+                        created_at=100,
+                    ),
+                    UserRecord(
+                        email=clean_email, first_name="", last_name="Existing",
+                        account_type="individual", organization="Personal Workspace",
+                        auth_provider="email", mobile_country_code="+1",
+                        mobile_number="", avatar_url="", created_at=200,
+                    ),
+                ])
+
+                # Tenant rows in target & source orgs (commit orgs first so DEKs are visible to get_org_fernet)
+            src_fernet = db.get_org_fernet("org-src-personal")
+            with db.session_scope() as session:
+                session.add_all([
+                    AwsConnectionRecord(
+                        id="conn-dst-shared", org_id="org-dst-personal", user_email=clean_email,
+                        account_name="Shared Dst", access_key="AKIASHARED",
+                        secret_key_enc=db.encrypt_org_str("org-dst-personal", "target-wins-secret"),
+                        region="us-east-1", type="aws", status="connected",
+                        created_at="2026-01-01T00:00:00Z", last_updated="2026-01-01T00:00:00Z",
+                    ),
+                    AwsConnectionRecord(
+                        id="conn-src-dup", org_id="org-src-personal", user_email=sub_id,
+                        account_name="Shared Src Dup", access_key="AKIASHARED",
+                        secret_key_enc=db.encrypt_org_str("org-src-personal", "dup-loses-secret"),
+                        region="us-east-1", type="aws", status="connected",
+                        created_at="2026-01-01T00:00:00Z", last_updated="2026-01-01T00:00:00Z",
+                    ),
+                    AwsConnectionRecord(
+                        id="conn-src-uniq", org_id="org-src-personal", user_email=sub_id,
+                        account_name="Legacy Unique", access_key="AKIALEGACYUNIQ",
+                        secret_key_enc=db.encrypt_org_str("org-src-personal", "legacy-unique-secret"),
+                        external_id_enc=db.encrypt_org_str("org-src-personal", "legacy-ext-id"),
+                        auth_method="iam_role",
+                        role_arn="arn:aws:iam::111122223333:role/TesserakRole",
+                        region="us-west-2", type="aws", status="connected",
+                        created_at="2026-01-01T00:00:00Z", last_updated="2026-01-01T00:00:00Z",
+                    ),
+                    ClusterStateRecord(
+                        org_id="org-dst-personal", user_email=clean_email, cluster_name="shared-eks",
+                        last_updated="2026-01-01T00:00:00Z", state_json={"owner": "dst"},
+                    ),
+                    ClusterStateRecord(
+                        org_id="org-src-personal", user_email=sub_id, cluster_name="shared-eks",
+                        last_updated="2026-01-01T00:00:00Z", state_json={"owner": "src"},
+                    ),
+                    ClusterStateRecord(
+                        org_id="org-src-personal", user_email=sub_id, cluster_name="legacy-eks",
+                        last_updated="2026-01-01T00:00:00Z", state_json={"owner": "src-uniq"},
+                    ),
+                    IntegrationRecord(
+                        id="int-src-uniq", org_id="org-src-personal", user_email=sub_id,
+                        name="Legacy GH", provider="github", category="scm",
+                        last_checked_at="2026-01-01T00:00:00Z",
+                        secret_payload_enc=db.encrypt_org_json("org-src-personal", {"token": "ghp_reencrypted"}),
+                    ),
+                    GuardrailRuleRecord(
+                        org_id="org-dst-personal", id="gr-cost-ceiling", user_email=clean_email,
+                        name="Target Ceiling", updated_at="2026-01-01T00:00:00Z",
+                    ),
+                    GuardrailRuleRecord(
+                        org_id="org-src-personal", id="gr-cost-ceiling", user_email=sub_id,
+                        name="Legacy Dup Ceiling", updated_at="2026-01-01T00:00:00Z",
+                    ),
+                    GuardrailRuleRecord(
+                        org_id="org-src-personal", id="gr-legacy-only", user_email=sub_id,
+                        name="Legacy Only Rule", updated_at="2026-01-01T00:00:00Z",
+                    ),
+                    PendingResourceRecord(
+                        id="pend-src-uniq", org_id="org-src-personal", user_email=sub_id,
+                        payload_json={"id": "pend-src-uniq"}, created_at="2026-01-01T00:00:00Z",
+                    ),
+                    ApprovalRecord(
+                        id="apr-src-uniq", org_id="org-src-personal", user_email=sub_id,
+                        resource_id="pend-src-uniq", resource_name="s3-leg", resource_kind="S3",
+                        environment="staging", requested_by=sub_id, triggered_rule="gr-legacy-only",
+                        reason="check", created_at="2026-01-01T00:00:00Z",
+                    ),
+                    PipelineRecord(
+                        id="pip-src-uniq", org_id="org-src-personal", user_email=sub_id,
+                        name="leg-pipe", repository_url="https://github.com/a/b.git",
+                        target_cluster="legacy-eks", triggered_by=sub_id,
+                        last_run_at="2026-01-01T00:00:00Z",
+                    ),
+                ])
+
+            with db.session_scope() as session:
+                session.add(tc.ConnectorSessionRecord(
+                    id="ts-src-1", org_id="org-src-personal", user_email=sub_id,
+                    issuer="urn:tesserak:connector", account_id="111122223333",
+                    region="us-east-1", cluster_name="legacy-eks", cluster_arn="arn",
+                    image="ubuntu", pod_name="p", sa_name="s", crb_name="c",
+                    created_at=1.0, last_activity=1.0, hard_deadline=100.0,
+                ))
+
+            # Seed caches to verify invalidation
+            connections._ACCOUNT_CONN_CACHE[(id(db.engine), "org-src-personal", "111122223333")] = (time.monotonic() + 30.0, MagicMock())
+            connections._ACCOUNT_CONN_CACHE[(id(db.engine), "org-dst-personal", "111122223333")] = (time.monotonic() + 30.0, MagicMock())
+            resources_service._DISCOVERY_CACHE["org-src-personal::us-east-1"] = (time.monotonic() + 30.0, {})
+            resources_service._DISCOVERY_CACHE["org-dst-personal::us-east-1"] = (time.monotonic() + 30.0, {})
+
+            changed = org_context.reconcile_legacy_sub_identity(db, sub_id, clean_email)
+            self.assertTrue(changed)
+
+            # Caches invalidated and source DEK evicted
+            self.assertNotIn((id(db.engine), "org-src-personal", "111122223333"), connections._ACCOUNT_CONN_CACHE)
+            self.assertNotIn((id(db.engine), "org-dst-personal", "111122223333"), connections._ACCOUNT_CONN_CACHE)
+            self.assertNotIn("org-src-personal::us-east-1", resources_service._DISCOVERY_CACHE)
+            self.assertNotIn("org-dst-personal::us-east-1", resources_service._DISCOVERY_CACHE)
+            from db import _ORG_DEK_CACHE
+            self.assertNotIn((id(db.engine), "org-src-personal"), _ORG_DEK_CACHE)
+
+            with db.session_scope() as session:
+                # Source personal org and its RBAC rows removed
+                self.assertIsNone(session.get(OrganizationRecord, "org-src-personal"))
+                self.assertEqual(session.query(OrgMembershipRecord).filter_by(org_id="org-src-personal").count(), 0)
+                self.assertEqual(session.query(OrgGroupRecord).filter_by(org_id="org-src-personal").count(), 0)
+                self.assertEqual(session.query(OrgAccessPolicyRecord).filter_by(org_id="org-src-personal").count(), 0)
+                self.assertEqual(session.query(OrgInviteRecord).filter_by(org_id="org-src-personal").count(), 0)
+
+                # AWS connections deduplicated and secrets re-encrypted under target DEK
+                conns = {c.id: c for c in session.query(AwsConnectionRecord).filter_by(org_id="org-dst-personal").all()}
+                self.assertEqual(set(conns.keys()), {"conn-dst-shared", "conn-src-uniq"})
+                self.assertEqual(db.decrypt_org_str("org-dst-personal", conns["conn-dst-shared"].secret_key_enc), "target-wins-secret")
+                self.assertEqual(conns["conn-src-uniq"].user_email, clean_email)
+                self.assertTrue(conns["conn-src-uniq"].secret_key_enc.startswith("enc:v2:"))
+                self.assertEqual(db.decrypt_org_str("org-dst-personal", conns["conn-src-uniq"].secret_key_enc), "legacy-unique-secret")
+                self.assertEqual(db.decrypt_org_str("org-dst-personal", conns["conn-src-uniq"].external_id_enc), "legacy-ext-id")
+                from cryptography.fernet import InvalidToken
+                with self.assertRaises(InvalidToken):
+                    src_fernet.decrypt(conns["conn-src-uniq"].secret_key_enc[len("enc:v2:"):].encode("ascii"))
+
+                # Cluster states deduplicated
+                cs_rows = {c.cluster_name: c for c in session.query(ClusterStateRecord).filter_by(org_id="org-dst-personal").all()}
+                self.assertEqual(set(cs_rows.keys()), {"shared-eks", "legacy-eks"})
+                self.assertEqual(cs_rows["shared-eks"].state_json, {"owner": "dst"})
+                self.assertEqual(cs_rows["legacy-eks"].user_email, clean_email)
+
+                # Integration migrated & re-encrypted under target DEK
+                int_row = session.get(IntegrationRecord, "int-src-uniq")
+                self.assertEqual(int_row.org_id, "org-dst-personal")
+                self.assertEqual(int_row.user_email, clean_email)
+                self.assertEqual(db.decrypt_org_json("org-dst-personal", int_row.secret_payload_enc), {"token": "ghp_reencrypted"})
+
+                # Guardrails deduplicated
+                gr_rows = {g.id: g for g in session.query(GuardrailRuleRecord).filter_by(org_id="org-dst-personal").all()}
+                self.assertEqual(set(gr_rows.keys()), {"gr-cost-ceiling", "gr-legacy-only"})
+                self.assertEqual(gr_rows["gr-cost-ceiling"].name, "Target Ceiling")
+                self.assertEqual(gr_rows["gr-legacy-only"].user_email, clean_email)
+
+                # Approvals, pending resources, pipelines migrated
+                apr = session.get(ApprovalRecord, "apr-src-uniq")
+                self.assertEqual(apr.org_id, "org-dst-personal")
+                self.assertEqual(apr.user_email, clean_email)
+                self.assertEqual(apr.requested_by, clean_email)
+                self.assertEqual(session.get(PendingResourceRecord, "pend-src-uniq").org_id, "org-dst-personal")
+                pip = session.get(PipelineRecord, "pip-src-uniq")
+                self.assertEqual(pip.org_id, "org-dst-personal")
+                self.assertEqual(pip.triggered_by, clean_email)
+
+                # Shared-org membership upgraded from viewer -> owner & deduplicated
+                shared_mems = session.query(OrgMembershipRecord).filter_by(org_id="org-shared-team").all()
+                self.assertEqual(len(shared_mems), 1)
+                self.assertEqual(shared_mems[0].user_email, clean_email)
+                self.assertEqual(shared_mems[0].base_role, "owner")
+                self.assertEqual(shared_mems[0].invited_by, clean_email)
+                self.assertEqual(session.get(OrganizationRecord, "org-shared-team").created_by, clean_email)
+
+                # Group memberships, policy bindings, invites deduplicated/re-keyed
+                self.assertEqual(session.query(OrgGroupMemberRecord).filter_by(group_id="grp-dup").count(), 1)
+                self.assertEqual(session.query(OrgGroupMemberRecord).filter_by(group_id="grp-only", user_email=clean_email).count(), 1)
+                self.assertEqual(session.query(OrgPolicyBindingRecord).filter_by(org_id="org-shared-team", policy_id="pol-dup").count(), 1)
+                self.assertEqual(session.query(OrgPolicyBindingRecord).filter_by(org_id="org-shared-team", policy_id="pol-only", subject_id=clean_email).count(), 1)
+                inv = session.get(OrgInviteRecord, "inv-shared-1")
+                self.assertEqual(inv.email, clean_email)
+                self.assertEqual(inv.invited_by, clean_email)
+
+                # UserRecord backfilled & legacy user deleted
+                self.assertIsNone(session.get(UserRecord, sub_id))
+                u = session.get(UserRecord, clean_email)
+                self.assertEqual(u.first_name, "Alice")
+                self.assertEqual(u.last_name, "Existing")
+                self.assertEqual(u.avatar_url, "https://img.example/alice.png")
+                self.assertEqual(u.mobile_number, "7700900123")
+                self.assertEqual(u.mobile_country_code, "+44")
+
+            with db.engine.connect() as conn:
+                row = conn.execute(
+                    text("SELECT org_id, user_email FROM connector_terminal_sessions WHERE id='ts-src-1'")
+                ).one()
+                self.assertEqual((row[0], row[1]), ("org-dst-personal", clean_email))
+
+            tc._INITIALIZED_ENGINE_ID = None
+            db.engine.dispose()
+
+    def test_reconcile_legacy_sub_identity_concurrency_and_resolve_caller_email_resilience(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from sqlalchemy.exc import OperationalError
+        from starlette.requests import Request
+
+        org_context.clear_reconciled_sub_cache()
+        self.addCleanup(org_context.clear_reconciled_sub_cache)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(f"sqlite:///{tmp}/reconcile_conc.db")
+            db.init_schema()
+            with db.session_scope() as session:
+                ensure_user_workspace("github|777", account_type="personal", db=db, session=session)
+                ensure_user_workspace("github|888", account_type="personal", db=db, session=session)
+
+            # Concurrent callers for the same identity serialize cleanly; only one mutates
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                futures = [
+                    pool.submit(org_context.reconcile_legacy_sub_identity, db, "github|777", "multi@acme.io")
+                    for _ in range(6)
+                ]
+                results = [f.result() for f in futures]
+            self.assertEqual(sum(1 for r in results if r), 1)
+            self.assertEqual(len(results), 6)
+
+            # resolve_caller_email resilience when DB is unavailable (RuntimeError or SQLAlchemyError)
+            async def fake_auth0(_req):
+                return {"email": "octo@acme.io", "sub": "github|888", "exp": 9999999999, "iss": "https://acme.auth0.com/"}
+
+            req = Request({
+                "type": "http",
+                "method": "GET",
+                "path": "/api/orgs",
+                "headers": [(b"authorization", b"Bearer header.payload.sig")],
+            })
+
+            with patch.object(auth, "_require_auth_dependency", fake_auth0):
+                with patch.object(org_context, "get_db", side_effect=RuntimeError("no db configured")):
+                    self.assertEqual(asyncio.run(org_context.resolve_caller_email(req)), "octo@acme.io")
+                self.assertEqual(len(org_context._RECONCILED_SUB_IDENTITIES), 1)
+
+                broken_db = MagicMock()
+                broken_db.database_url = f"sqlite:///{tmp}/reconcile_conc.db"
+                broken_db.engine = db.engine
+                broken_db.session_scope.side_effect = OperationalError("stmt", {}, Exception("db down"))
+                with patch.object(org_context, "get_db", return_value=broken_db):
+                    self.assertEqual(asyncio.run(org_context.resolve_caller_email(req)), "octo@acme.io")
+
+                # Once DB recovers, reconciliation runs and upgrades github|888 -> octo@acme.io
+                with patch.object(org_context, "get_db", return_value=db):
+                    self.assertEqual(asyncio.run(org_context.resolve_caller_email(req)), "octo@acme.io")
+
+            with db.session_scope() as session:
+                self.assertEqual(
+                    session.query(OrgMembershipRecord).filter_by(user_email="octo@acme.io").count(),
+                    1,
+                )
+                self.assertEqual(
+                    session.query(OrgMembershipRecord).filter_by(user_email="github|888").count(),
+                    0,
+                )
+
+            db.engine.dispose()
+
+
+def datetime_future():
+    from datetime import datetime, timedelta, timezone
+    return datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=7)
 
 
 if __name__ == "__main__":

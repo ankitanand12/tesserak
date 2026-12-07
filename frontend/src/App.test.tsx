@@ -831,3 +831,75 @@ test('supports Workspace Backup export validation and import inside Settings', a
     expect(screen.getByText(/Imported workspace "Core Infra Restored" successfully/i)).toBeInTheDocument();
   });
 });
+
+test('Auth0 fetch interceptor omits authorizationParams when audience is empty and passes it when configured', async () => {
+  const origEnv = { ...process.env };
+
+  try {
+    // 1. Audience empty -> getAccessTokenSilently() called with no arguments
+    process.env.REACT_APP_AUTH0_DOMAIN = 'tesserak.us.auth0.com';
+    process.env.REACT_APP_AUTH0_CLIENT_ID = 'client-123';
+    delete process.env.REACT_APP_AUTH0_AUDIENCE;
+    mockCurrentPathname = '/overview';
+
+    const getAccessTokenNoAud = jest.fn(async () => 'opaque-userinfo-token');
+    mockUseAuth0.mockReturnValue({
+      isLoading: false,
+      isAuthenticated: true,
+      user: {
+        email: 'audless@tesserak.dev',
+        given_name: 'Aud',
+        family_name: 'Less',
+      },
+      error: undefined,
+      loginWithRedirect: jest.fn(),
+      logout: jest.fn(),
+      getAccessTokenSilently: getAccessTokenNoAud,
+    });
+
+    const recordedAuthHeaders: Array<string | null> = [];
+    global.fetch = jest.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      recordedAuthHeaders.push(headers.get('Authorization'));
+      return { ok: true, json: async () => ({}) } as Response;
+    }) as any;
+
+    const { unmount } = render(<App />);
+
+    await waitFor(() => {
+      expect(getAccessTokenNoAud).toHaveBeenCalled();
+      expect(recordedAuthHeaders).toContain('Bearer opaque-userinfo-token');
+    });
+    expect(getAccessTokenNoAud).toHaveBeenCalledWith();
+    unmount();
+
+    // 2. Audience configured -> getAccessTokenSilently({ authorizationParams: { audience } })
+    process.env.REACT_APP_AUTH0_AUDIENCE = 'https://api.tesserak.local';
+    const getAccessTokenWithAud = jest.fn(async () => 'rs256-jwt-token');
+    mockUseAuth0.mockReturnValue({
+      isLoading: false,
+      isAuthenticated: true,
+      user: {
+        email: 'audfull@tesserak.dev',
+        given_name: 'Aud',
+        family_name: 'Full',
+      },
+      error: undefined,
+      loginWithRedirect: jest.fn(),
+      logout: jest.fn(),
+      getAccessTokenSilently: getAccessTokenWithAud,
+    });
+
+    recordedAuthHeaders.length = 0;
+    render(<App />);
+
+    await waitFor(() => {
+      expect(getAccessTokenWithAud).toHaveBeenCalledWith({
+        authorizationParams: { audience: 'https://api.tesserak.local' },
+      });
+      expect(recordedAuthHeaders).toContain('Bearer rs256-jwt-token');
+    });
+  } finally {
+    process.env = origEnv;
+  }
+});

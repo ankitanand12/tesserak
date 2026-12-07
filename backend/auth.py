@@ -34,14 +34,47 @@ logger = logging.getLogger("tesserak.auth")
 
 load_dotenv()
 
-AUTH0_DOMAIN = os.getenv("AUTH0_DOMAIN", "").strip()
-AUTH0_AUDIENCE = os.getenv("AUTH0_AUDIENCE", "").strip()
+def _normalize_auth0_domain(raw: Optional[str]) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    lower = val.lower()
+    if lower.startswith("https://"):
+        val = val[8:]
+    elif lower.startswith("http://"):
+        val = val[7:]
+    val = val.rstrip("/").strip()
+    if not val or "your-tenant" in val.lower():
+        return ""
+    return val
 
-is_auth0_enabled = bool(
-    AUTH0_DOMAIN
-    and AUTH0_AUDIENCE
-    and "your-tenant" not in AUTH0_DOMAIN
+
+AUTH0_DOMAIN = _normalize_auth0_domain(os.getenv("AUTH0_DOMAIN")) or _normalize_auth0_domain(
+    os.getenv("TESSERAK_AUTH0_DOMAIN")
 )
+AUTH0_AUDIENCE = (os.getenv("AUTH0_AUDIENCE") or "").strip() or (
+    os.getenv("TESSERAK_AUTH0_AUDIENCE") or ""
+).strip()
+_INITIAL_AUTH0_DOMAIN = AUTH0_DOMAIN
+_INITIAL_AUTH0_AUDIENCE = AUTH0_AUDIENCE
+
+is_auth0_enabled = bool(AUTH0_DOMAIN and AUTH0_AUDIENCE)
+
+
+def get_configured_auth0_domain() -> str:
+    if AUTH0_DOMAIN != _INITIAL_AUTH0_DOMAIN:
+        return _normalize_auth0_domain(AUTH0_DOMAIN)
+    return _normalize_auth0_domain(os.getenv("AUTH0_DOMAIN")) or _normalize_auth0_domain(
+        os.getenv("TESSERAK_AUTH0_DOMAIN")
+    )
+
+
+def get_configured_auth0_audience() -> str:
+    if AUTH0_AUDIENCE != _INITIAL_AUTH0_AUDIENCE:
+        return (AUTH0_AUDIENCE or "").strip()
+    return (os.getenv("AUTH0_AUDIENCE") or "").strip() or (
+        os.getenv("TESSERAK_AUTH0_AUDIENCE") or ""
+    ).strip()
 
 class _LongLivedAuth0Cache(CacheAdapter):
     """Floor OIDC discovery/JWKS cache TTL so short upstream Cache-Control headers do not stampede every 15s."""
@@ -656,9 +689,105 @@ _VERIFIED_JWT_CACHE: "OrderedDict[tuple[int, str], tuple[float, Dict[str, Any]]]
 _VERIFIED_JWT_TTL_CAP = 180.0
 _VERIFIED_JWT_MAX_ENTRIES = 512
 
+_USERINFO_CACHE: "OrderedDict[tuple[str, str], tuple[float, Dict[str, Any]]]" = OrderedDict()
+_USERINFO_CACHE_TTL = 180.0
+_USERINFO_CACHE_MAX_ENTRIES = 512
+_USERINFO_FETCH_LOCKS: Dict[tuple[int, str, str], asyncio.Lock] = {}
+
+
+async def _fetch_auth0_userinfo(domain: str, token: str) -> Optional[Dict[str, Any]]:
+    clean_domain = _normalize_auth0_domain(domain)
+    if not clean_domain or not token:
+        return None
+    token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    cache_key = (clean_domain, token_digest)
+    cached = _USERINFO_CACHE.get(cache_key)
+    if cached is not None:
+        mono_deadline, payload = cached
+        if time.monotonic() < mono_deadline:
+            _USERINFO_CACHE.move_to_end(cache_key)
+            return dict(payload)
+        _USERINFO_CACHE.pop(cache_key, None)
+
+    loop = asyncio.get_running_loop()
+    lid = id(loop)
+    lock_key = (lid, clean_domain, token_digest)
+    lock = _USERINFO_FETCH_LOCKS.get(lock_key)
+    if lock is None:
+        if len(_USERINFO_FETCH_LOCKS) > 1024:
+            stale_keys = [k for k, v in _USERINFO_FETCH_LOCKS.items() if not v.locked()]
+            for sk in stale_keys:
+                _USERINFO_FETCH_LOCKS.pop(sk, None)
+        lock = asyncio.Lock()
+        _USERINFO_FETCH_LOCKS[lock_key] = lock
+
+    async with lock:
+        cached = _USERINFO_CACHE.get(cache_key)
+        if cached is not None:
+            mono_deadline, payload = cached
+            if time.monotonic() < mono_deadline:
+                _USERINFO_CACHE.move_to_end(cache_key)
+                return dict(payload)
+            _USERINFO_CACHE.pop(cache_key, None)
+
+        client = _AUTH0_HTTP_CLIENTS.get(lid)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient(
+                timeout=httpx.Timeout(10.0, connect=5.0),
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+            )
+            _AUTH0_HTTP_CLIENTS[lid] = client
+
+        try:
+            resp = await client.get(
+                f"https://{clean_domain}/userinfo",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict):
+                    _USERINFO_CACHE[cache_key] = (
+                        time.monotonic() + _USERINFO_CACHE_TTL,
+                        dict(data),
+                    )
+                    _USERINFO_CACHE.move_to_end(cache_key)
+                    while len(_USERINFO_CACHE) > _USERINFO_CACHE_MAX_ENTRIES:
+                        _USERINFO_CACHE.popitem(last=False)
+                    return dict(data)
+            else:
+                logger.debug(
+                    "Auth0 /userinfo returned HTTP %s for domain %s",
+                    resp.status_code,
+                    clean_domain,
+                )
+        except Exception as exc:
+            logger.warning(
+                "Auth0 /userinfo lookup failed for domain %s: %s",
+                clean_domain,
+                type(exc).__name__,
+            )
+        return None
+
+
+def _email_from_userinfo(userinfo: Dict[str, Any]) -> str:
+    if not isinstance(userinfo, dict):
+        return ""
+    raw_email = str(userinfo.get("email") or "").strip()
+    if raw_email and userinfo.get("email_verified") is not False:
+        candidate = normalize_email(raw_email)
+        if _is_valid_email_syntax(candidate):
+            return candidate
+    sub = str(userinfo.get("sub") or "").strip()
+    nickname = str(userinfo.get("nickname") or "").strip()
+    if sub.lower().startswith("github|") and nickname:
+        sanitized = re.sub(r"[^a-z0-9._-]", "", nickname.lower())
+        if sanitized:
+            return f"{sanitized}@users.noreply.github.com"
+    return ""
+
 
 async def require_auth_if_configured(request: Request) -> Dict[str, Any]:
-    """Accept either a verified Auth0 RS256 JWT or a backend-signed Email session token."""
+    """Accept an Auth0 RS256 JWT, Auth0 /userinfo-verified token, or backend-signed Email session token."""
     global _auth0_warmed
     auth_header = request.headers.get("authorization", "")
     token = ""
@@ -668,47 +797,83 @@ async def require_auth_if_configured(request: Request) -> Dict[str, Any]:
             return verify_email_session_token(token)
 
     dep = _require_auth_dependency
-    if dep is None:
-        if is_dev_header_auth_enabled():
-            return {}
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required. Sign in or set TESSERAK_ALLOW_DEV_HEADER_AUTH=true for local header-only development.",
-        )
+    domain = get_configured_auth0_domain()
 
-    cache_key: Optional[tuple[int, str]] = None
-    if token:
-        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        cache_key = (id(dep), digest)
-        cached = _VERIFIED_JWT_CACHE.get(cache_key)
-        if cached:
-            mono_deadline, claims = cached
-            now_mono = time.monotonic()
+    if dep is not None:
+        cache_key: Optional[tuple[int, str]] = None
+        if token:
+            digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            cache_key = (id(dep), digest)
+            cached = _VERIFIED_JWT_CACHE.get(cache_key)
+            if cached:
+                mono_deadline, claims = cached
+                now_mono = time.monotonic()
+                exp = claims.get("exp")
+                if now_mono < mono_deadline and isinstance(exp, (int, float)) and time.time() < float(exp):
+                    _VERIFIED_JWT_CACHE.move_to_end(cache_key)
+                    return dict(claims)
+                _VERIFIED_JWT_CACHE.pop(cache_key, None)
+
+        if not _auth0_warmed:
+            async with _auth0_warmup_lock:
+                if not _auth0_warmed:
+                    result = await dep(request)
+                    _auth0_warmed = True
+                else:
+                    result = await dep(request)
+        else:
+            result = await dep(request)
+
+        claims = dict(result) if isinstance(result, dict) else result
+        enrichment_failed = False
+        if (
+            isinstance(claims, dict)
+            and not str(claims.get("email") or "").strip()
+            and domain
+            and token
+            and claims.get("iss") == f"https://{domain}/"
+        ):
+            userinfo = await _fetch_auth0_userinfo(domain, token)
+            enrichment_failed = userinfo is None
+            if userinfo:
+                enriched_email = _email_from_userinfo(userinfo)
+                if enriched_email:
+                    claims["email"] = enriched_email
+
+        if cache_key and isinstance(claims, dict) and not enrichment_failed:
             exp = claims.get("exp")
-            if now_mono < mono_deadline and isinstance(exp, (int, float)) and time.time() < float(exp):
-                _VERIFIED_JWT_CACHE.move_to_end(cache_key)
-                return dict(claims)
-            _VERIFIED_JWT_CACHE.pop(cache_key, None)
+            if isinstance(exp, (int, float)):
+                remaining = float(exp) - time.time()
+                if remaining > 2:
+                    ttl = min(_VERIFIED_JWT_TTL_CAP, remaining - 1)
+                    _VERIFIED_JWT_CACHE[cache_key] = (time.monotonic() + ttl, dict(claims))
+                    _VERIFIED_JWT_CACHE.move_to_end(cache_key)
+                    while len(_VERIFIED_JWT_CACHE) > _VERIFIED_JWT_MAX_ENTRIES:
+                        _VERIFIED_JWT_CACHE.popitem(last=False)
 
-    if not _auth0_warmed:
-        async with _auth0_warmup_lock:
-            if not _auth0_warmed:
-                result = await dep(request)
-                _auth0_warmed = True
-            else:
-                result = await dep(request)
-    else:
-        result = await dep(request)
+        return claims
 
-    if cache_key and isinstance(result, dict):
-        exp = result.get("exp")
-        if isinstance(exp, (int, float)):
-            remaining = float(exp) - time.time()
-            if remaining > 2:
-                ttl = min(_VERIFIED_JWT_TTL_CAP, remaining - 1)
-                _VERIFIED_JWT_CACHE[cache_key] = (time.monotonic() + ttl, dict(result))
-                _VERIFIED_JWT_CACHE.move_to_end(cache_key)
-                while len(_VERIFIED_JWT_CACHE) > _VERIFIED_JWT_MAX_ENTRIES:
-                    _VERIFIED_JWT_CACHE.popitem(last=False)
+    if domain and token:
+        userinfo = await _fetch_auth0_userinfo(domain, token)
+        sub = str((userinfo or {}).get("sub") or "").strip()
+        if not userinfo or not sub:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or expired authentication token.",
+            )
+        email = _email_from_userinfo(userinfo)
+        claims = {
+            "sub": sub,
+            "iss": f"https://{domain}/",
+            "exp": int(time.time()) + int(_USERINFO_CACHE_TTL),
+        }
+        if email:
+            claims["email"] = email
+        return claims
 
-    return result
+    if is_dev_header_auth_enabled():
+        return {}
+    raise HTTPException(
+        status_code=401,
+        detail="Authentication required. Please sign in to continue.",
+    )

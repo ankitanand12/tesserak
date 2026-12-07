@@ -6,7 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **2026-12-07** — Auth0 `/userinfo` Verification Parity, Email Enrichment & `sub`-Keyed Workspace Reconciliation (`docker-compose.yml`, `.env.docker.example`, `backend/auth.py`, `backend/org_context.py`, `backend/cluster_access.py`, `backend/tesserak_router.py`, `backend/test_auth_userinfo_parity.py`, `backend/test_multitenant_orgs.py`):
+  - Cross-wired `AUTH0_DOMAIN`/`TESSERAK_AUTH0_DOMAIN` and `AUTH0_AUDIENCE`/`TESSERAK_AUTH0_AUDIENCE` in `docker-compose.yml` (`backend` and `frontend` services), documented unified Auth0 configuration in `.env.docker.example`, and exposed `_normalize_auth0_domain`, `get_configured_auth0_domain()`, and `get_configured_auth0_audience()` in `backend/auth.py`.
+  - Added bounded TTL/LRU-cached, single-flight Auth0 `/userinfo` verification and email enrichment (`_fetch_auth0_userinfo`, `_USERINFO_CACHE` max `512` entries / `180s` TTL, `_USERINFO_FETCH_LOCKS`, `_email_from_userinfo`) in `backend/auth.py` to verify audience-less Bearer tokens against `https://{domain}/userinfo` and enrich JWKS RS256 claims missing `email` (deriving `{sanitized_nickname}@users.noreply.github.com` only from Auth0-verified `github|` + `nickname` fields, and skipping `_VERIFIED_JWT_CACHE` when `/userinfo` returns `None`).
+  - Added `reconcile_legacy_sub_identity` (`_reencrypt_org_secret`, `clear_reconciled_sub_cache`) in `backend/org_context.py`, invoked by `resolve_caller_email` and `cluster_access._connector_identity` when verified tokens contain both `<provider>|...` `sub` and `email`, upgrading `sub`-keyed personal workspaces in place or merging them into existing email personal workspaces with `enc:v2:` DEK re-encryption and shared-org/group/policy/user deduplication.
+  - Updated `GET /api/auth/status` (`get_auth_config_status` in `backend/tesserak_router.py`) to read `get_configured_auth0_domain()` / `get_configured_auth0_audience()` and report `devHeaderAuthEnabled` alongside accurate `mode` values (`"auth0"`, `"dev-header"`, or `"email-session"`), verified in `backend/test_auth_userinfo_parity.py` (`13` tests including `EndToEndAuthWorkspaceParityTests` FastAPI `TestClient` acceptance coverage) and `backend/test_multitenant_orgs.py` (`13` tests; `151` total backend tests passing).
+
+### Changed
+- **2026-12-07** — Personal Workspace Privacy & Settings Auth/Workspace UX (`backend/rbac_policy.py`, `backend/test_rbac_policies.py`, `frontend/src/auth/AuthContext.tsx`, `frontend/src/pages/Settings.tsx`, `frontend/src/pages/Settings.test.tsx`):
+  - Blocked `create_org_invite` (`POST /api/orgs/{org_id}/invites`) in `backend/rbac_policy.py` with `HTTP 400` (`"Personal workspaces are private to a single owner. Create an Organization workspace to invite teammates."`) when `org.account_type == "personal"`, keeping `organization` workspace invites at `HTTP 201` (`backend/test_rbac_policies.py`).
+  - Updated `frontend/src/pages/Settings.tsx` `General & Auth0` status chips (`Backend JWT Verification Active`, `Backend Auth0 Verification Active`, `Backend Session Auth Active`, `Backend: Dev Header Mode`) and identity alerts to reflect live `/api/auth/status` without displaying dev setup hints in Auth0 or session modes; disabled invites and owner role/removal actions on personal workspaces in `Members & Invites` while adding an inline **Create Organization Workspace** dialog (`createOrg`); and surfaced `orgsError` (from `useWorkspaceOrgs` in `frontend/src/auth/AuthContext.tsx`) with a **Retry** (`refreshOrgs`) button in `Workspace & Backup` (`frontend/src/pages/Settings.test.tsx`).
+- **2026-12-07** — Documentation Sync (`README.md`, `PROJECT_CONTEXT.md`, `docs/FEATURES.md`, `CHANGELOG.md`):
+  - Removed outdated default `tesserak123` PostgreSQL connection strings and documented fail-closed auth (`TESSERAK_ALLOW_DEV_HEADER_AUTH`), required `DATABASE_URL`/`POSTGRES_PASSWORD`, and non-root Nginx port `8080` across docs.
+
+### Fixed
+- **2026-12-07** — Audience-Less Auth0 Token Requests & Production-Safe `401` Messages (`frontend/src/auth/AuthContext.tsx`, `backend/auth.py`, `frontend/src/App.test.tsx`):
+  - Updated the fetch interceptor in `frontend/src/auth/AuthContext.tsx` to omit `authorizationParams` from `getAccessTokenSilently` when `audience` is empty (`frontend/src/App.test.tsx`).
+  - Updated unauthenticated `HTTP 401` responses in `require_auth_if_configured` (`backend/auth.py`) to return `"Authentication required. Please sign in to continue."` without exposing `TESSERAK_ALLOW_DEV_HEADER_AUTH` configuration hints.
+
 ### Security
+- **2026-12-07** — Connector Identity Header Gating (`backend/cluster_access.py`, `backend/test_auth_userinfo_parity.py`):
+  - Updated `_connector_identity` in `backend/cluster_access.py` so `X-User-Email` is ignored unless `auth.is_dev_header_auth_enabled()` is `True`, and updated `_verified_principal` and `resume_cluster_access` to use `auth.get_configured_auth0_domain()`.
 - **2026-12-07** — Fail-Closed Authentication & Database Secret Hardening (`backend/auth.py`, `backend/org_context.py`, `backend/db.py`, `docker-compose.yml`, `docker-compose.prod.yml`, `.env.docker.example`, `backend/.env.example`, `backend/test_multitenant_orgs.py`, `backend/test_rbac_policies.py`, `backend/test_aws_auth_methods.py`):
   - Enforced fail-closed token authentication by default via `is_dev_header_auth_enabled()` (`backend/auth.py`): `require_auth_if_configured` now raises `HTTP 401` unless a valid Auth0/Tesserak token is verified or `TESSERAK_ALLOW_DEV_HEADER_AUTH=true` is explicitly set; pinned `TESSERAK_ALLOW_DEV_HEADER_AUTH: "false"` in `docker-compose.prod.yml`.
   - Removed the `X-User-Email` fallback in `resolve_caller_email` (`backend/org_context.py`) when a verified JWT lacks an `email` claim, and gated dev-header/default email resolution behind `auth.is_dev_header_auth_enabled()`.
@@ -20,10 +41,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Added `--ignore-scripts` to `npm ci` and migrated `frontend/Dockerfile` to non-root `nginxinc/nginx-unprivileged:1.27-alpine` (`USER 101`, port `8080`), updating `frontend/nginx.conf`, `docker-compose.yml`, and `Caddyfile` accordingly.
 - **2026-12-07** — Frontend Security, Regex & Async Hygiene (`frontend/src/config/api.ts`, `frontend/src/components/Clusters/AddOnDetailsDialog.tsx`, `frontend/src/components/Auth/AuthPage.tsx`, `frontend/src/components/ClusterWorkspace/ResourceExplorer.tsx`, `frontend/src/components/ClusterWorkspace/TerminalDockContext.tsx`, `frontend/src/components/Connectors/{ConnectorForm,ConnectorList}.tsx`, `frontend/src/auth/AuthContext.tsx`, `frontend/src/components/Clusters/{NodeGroupDetailsDialog,PodDetailsDialog,NodeDetailsDialog}.tsx`, `frontend/src/components/CreateCluster/{ClusterEnvironment,ClusterBasicDetails,ClusterAddons}.tsx`, `frontend/src/pages/ClusterDetails.tsx`, `frontend/src/reportWebVitals.ts`):
   - Replaced backtracking regexes (`normalizeBaseUrl` in `api.ts`, `stripChartVersionSuffix` in `AddOnDetailsDialog.tsx`), added explicit regex grouping in `TerminalDockContext.tsx`, switched `namespaceOptions` in `ResourceExplorer.tsx` to `localeCompare`, switched offline fallback OTP generation in `AuthPage.tsx` (`generateSixDigitOtp`) to unbiased `globalThis.crypto.getRandomValues`, and marked/handled floating promises across UI components (`void` / `.catch`).
-
-### Changed
-- **2026-12-07** — Documentation Sync (`README.md`, `PROJECT_CONTEXT.md`, `docs/FEATURES.md`, `CHANGELOG.md`):
-  - Removed outdated default `tesserak123` PostgreSQL connection strings and documented fail-closed auth (`TESSERAK_ALLOW_DEV_HEADER_AUTH`), required `DATABASE_URL`/`POSTGRES_PASSWORD`, and non-root Nginx port `8080` across docs.
 
 ## [v1.4.0] - 2026-12-06
 

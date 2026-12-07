@@ -6,17 +6,11 @@ import { clearSwrCache, setActiveSwrOrgId } from '../utils/swrCache';
 
 jest.setTimeout(90000);
 
+const mockUseAuth0 = jest.fn();
+
 jest.mock('@auth0/auth0-react', () => ({
   Auth0Provider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
-  useAuth0: () => ({
-    isLoading: false,
-    isAuthenticated: false,
-    user: undefined,
-    error: undefined,
-    loginWithRedirect: jest.fn(),
-    logout: jest.fn(),
-    getAccessTokenSilently: jest.fn(),
-  }),
+  useAuth0: () => mockUseAuth0(),
 }));
 
 jest.mock(
@@ -405,6 +399,15 @@ beforeEach(() => {
   sessionStorage.clear();
   clearSwrCache();
   setActiveSwrOrgId('default');
+  mockUseAuth0.mockReturnValue({
+    isLoading: false,
+    isAuthenticated: false,
+    user: undefined,
+    error: undefined,
+    loginWithRedirect: jest.fn(),
+    logout: jest.fn(),
+    getAccessTokenSilently: jest.fn(),
+  });
 });
 
 afterEach(() => {
@@ -709,5 +712,393 @@ test('supports Effective Access Preview and Workspace & Backup tab integration',
       state.calls.some((c) => c.url === `/api/orgs/${ORG_ID}/export` && c.method === 'POST')
     ).toBe(true);
     expect(screen.getByText(/Redacted workspace bundle exported/i)).toBeInTheDocument();
+  });
+});
+
+test('enforces Personal Workspace privacy in Members & Invites and supports inline Create Organization Workspace dialog', async () => {
+  const state = seedState();
+  const personalOrg = {
+    id: 'org-personal-1',
+    slug: 'owner-personal',
+    name: 'Personal Workspace',
+    accountType: 'personal',
+    baseRole: 'owner',
+    isPersonal: true,
+  };
+  state.orgs = [personalOrg];
+  state.members = [
+    {
+      orgId: 'org-personal-1',
+      userEmail: 'owner@tesserak.dev',
+      baseRole: 'owner',
+      groupIds: [],
+      groupNames: [],
+    },
+  ];
+  state.invites = [];
+  state.groups = [];
+  state.policies = [];
+
+  localStorage.setItem('currentUser', 'owner@tesserak.dev');
+  localStorage.setItem('tesserakSessionToken', 'tesserak.owner.sig');
+  localStorage.setItem('tesserak_active_org_id', 'org-personal-1');
+
+  global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const rawUrl = typeof input === 'string' ? input : input.toString();
+    const url = rawUrl.replace(/^https?:\/\/[^/]+/, '');
+    const method = (init?.method || 'GET').toUpperCase();
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    state.calls.push({ method, url, body });
+
+    if (url === '/api/auth/status') {
+      return {
+        ok: true,
+        json: async () => ({
+          mode: 'email-session',
+          auth0Configured: false,
+          devHeaderAuthEnabled: false,
+          database: 'postgresql',
+        }),
+      } as Response;
+    }
+    if (url === '/api/orgs' && method === 'GET') {
+      return {
+        ok: true,
+        json: async () => ({ activeOrgId: state.orgs[0].id, orgs: state.orgs }),
+      } as Response;
+    }
+    if (url === '/api/orgs' && method === 'POST') {
+      const createdOrg = {
+        id: 'org-new-team-1',
+        slug: body.slug || 'platform-eng',
+        name: body.name,
+        accountType: body.accountType || 'organization',
+        baseRole: 'owner',
+        isPersonal: false,
+      };
+      state.orgs.push(createdOrg);
+      return {
+        ok: true,
+        status: 201,
+        json: async () => ({ org: createdOrg }),
+      } as Response;
+    }
+    if (url === '/api/orgs/org-personal-1/members' && method === 'GET') {
+      return { ok: true, json: async () => ({ members: state.members }) } as Response;
+    }
+    if (url === '/api/orgs/org-new-team-1/members' && method === 'GET') {
+      return {
+        ok: true,
+        json: async () => ({
+          members: [
+            {
+              orgId: 'org-new-team-1',
+              userEmail: 'owner@tesserak.dev',
+              baseRole: 'owner',
+              groupIds: [],
+              groupNames: [],
+            },
+          ],
+        }),
+      } as Response;
+    }
+    if (url.endsWith('/access/me')) {
+      return {
+        ok: true,
+        json: async () => ({
+          orgId: 'org-personal-1',
+          userEmail: 'owner@tesserak.dev',
+          baseRole: 'owner',
+          platformScopes: ['*'],
+          allowRules: [],
+          denyRules: [],
+          policyFingerprint: 'fp-personal',
+          isClusterAdmin: true,
+        }),
+      } as Response;
+    }
+    return { ok: true, json: async () => ({}) } as Response;
+  }) as any;
+
+  render(
+    <TesserakAuthProvider>
+      <Settings />
+    </TesserakAuthProvider>
+  );
+
+  await waitFor(() => {
+    expect(screen.getByRole('tab', { name: /Members & Invites/i })).toBeInTheDocument();
+  });
+  fireEvent.click(screen.getByRole('tab', { name: /Members & Invites/i }));
+
+  await waitFor(() => {
+    expect(
+      screen.getByText(/Personal workspaces are private to a single owner/i)
+    ).toBeInTheDocument();
+  });
+
+  // Owner role select and remove button are disabled in personal workspace
+  const ownerRoleSelect = screen.getByLabelText('Role for owner@tesserak.dev');
+  expect(within(ownerRoleSelect).getByRole('combobox')).toHaveAttribute('aria-disabled', 'true');
+  expect(screen.getByRole('button', { name: 'Remove member owner@tesserak.dev' })).toBeDisabled();
+
+  // Invite form controls are disabled in personal workspace
+  expect(screen.getByLabelText(/Teammate Email/i)).toBeDisabled();
+  expect(screen.getByRole('button', { name: /Send Invite/i })).toBeDisabled();
+
+  // Inline Create Organization Workspace flow
+  fireEvent.click(screen.getByRole('button', { name: /Create Organization Workspace/i }));
+  const dialog = await screen.findByRole('dialog');
+  fireEvent.change(within(dialog).getByLabelText(/Organization Name/i), {
+    target: { value: 'Platform Eng' },
+  });
+  fireEvent.change(within(dialog).getByLabelText(/Workspace Slug/i), {
+    target: { value: 'platform-eng' },
+  });
+  fireEvent.click(within(dialog).getByRole('button', { name: /Create Workspace/i }));
+
+  await waitFor(() => {
+    expect(
+      state.calls.some(
+        (c) =>
+          c.url === '/api/orgs' &&
+          c.method === 'POST' &&
+          c.body?.name === 'Platform Eng' &&
+          c.body?.slug === 'platform-eng' &&
+          c.body?.accountType === 'organization'
+      )
+    ).toBe(true);
+    expect(
+      screen.getByText(/Created organization workspace "Platform Eng"/i)
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText(/Teammate Email/i)).not.toBeDisabled();
+  });
+});
+
+test('renders accurate General & Auth0 status chips and identity alert across Auth0, session, and dev-header modes', async () => {
+  const origEnv = { ...process.env };
+
+  try {
+    // 1. Auth0 JWT verification mode (domain + audience)
+    process.env.REACT_APP_AUTH0_DOMAIN = 'tesserak.us.auth0.com';
+    process.env.REACT_APP_AUTH0_CLIENT_ID = 'client-123';
+    mockUseAuth0.mockReturnValue({
+      isLoading: false,
+      isAuthenticated: true,
+      user: { email: 'sso@acme.io', given_name: 'Sam', family_name: 'Lee' },
+      error: undefined,
+      loginWithRedirect: jest.fn(),
+      logout: jest.fn(),
+      getAccessTokenSilently: jest.fn(async () => 'jwt-token'),
+    });
+
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/auth/status')) {
+        return {
+          ok: true,
+          json: async () => ({
+            mode: 'auth0',
+            auth0Configured: true,
+            domainConfigured: true,
+            audienceConfigured: true,
+            devHeaderAuthEnabled: false,
+            database: 'postgresql',
+          }),
+        } as Response;
+      }
+      return { ok: true, json: async () => ({}) } as Response;
+    }) as any;
+
+    const { unmount } = render(
+      <TesserakAuthProvider>
+        <Settings />
+      </TesserakAuthProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Frontend Auth0 Active')).toBeInTheDocument();
+      expect(screen.getByText('Backend JWT Verification Active')).toBeInTheDocument();
+      expect(screen.getByText(/via Auth0 Universal Login SSO/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/frontend\/\.env\.example/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Backend: Open Dev Header Mode/i)).not.toBeInTheDocument();
+    unmount();
+
+    // 2. Auth0 /userinfo verification mode (domain only, audienceConfigured: false)
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/auth/status')) {
+        return {
+          ok: true,
+          json: async () => ({
+            mode: 'auth0',
+            auth0Configured: true,
+            domainConfigured: true,
+            audienceConfigured: false,
+            devHeaderAuthEnabled: false,
+            database: 'postgresql',
+          }),
+        } as Response;
+      }
+      return { ok: true, json: async () => ({}) } as Response;
+    }) as any;
+
+    const { unmount: unmount2 } = render(
+      <TesserakAuthProvider>
+        <Settings />
+      </TesserakAuthProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Backend Auth0 Verification Active')).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/frontend\/\.env\.example/i)).not.toBeInTheDocument();
+    unmount2();
+
+    // 3. Email-session mode (no Auth0, devHeaderAuthEnabled: false)
+    delete process.env.REACT_APP_AUTH0_DOMAIN;
+    delete process.env.REACT_APP_AUTH0_CLIENT_ID;
+    mockUseAuth0.mockReturnValue({
+      isLoading: false,
+      isAuthenticated: false,
+      user: undefined,
+      error: undefined,
+      loginWithRedirect: jest.fn(),
+      logout: jest.fn(),
+      getAccessTokenSilently: jest.fn(),
+    });
+    localStorage.setItem('currentUser', 'owner@tesserak.dev');
+    localStorage.setItem('authProvider', 'email');
+    localStorage.setItem('tesserakSessionToken', 'tesserak.owner.sig');
+
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/auth/status')) {
+        return {
+          ok: true,
+          json: async () => ({
+            mode: 'email-session',
+            auth0Configured: false,
+            devHeaderAuthEnabled: false,
+            database: 'postgresql',
+          }),
+        } as Response;
+      }
+      return { ok: true, json: async () => ({}) } as Response;
+    }) as any;
+
+    const { unmount: unmount3 } = render(
+      <TesserakAuthProvider>
+        <Settings />
+      </TesserakAuthProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Backend Session Auth Active')).toBeInTheDocument();
+      expect(screen.getByText(/Signed session authentication is active/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/frontend\/\.env\.example/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Backend: Open Dev Header Mode/i)).not.toBeInTheDocument();
+    unmount3();
+
+    // 4. Dev-header mode (no Auth0, devHeaderAuthEnabled: true)
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/auth/status')) {
+        return {
+          ok: true,
+          json: async () => ({
+            mode: 'dev-header',
+            auth0Configured: false,
+            devHeaderAuthEnabled: true,
+            database: 'postgresql',
+          }),
+        } as Response;
+      }
+      return { ok: true, json: async () => ({}) } as Response;
+    }) as any;
+
+    render(
+      <TesserakAuthProvider>
+        <Settings />
+      </TesserakAuthProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Backend: Dev Header Mode')).toBeInTheDocument();
+      expect(screen.getByText(/frontend\/\.env\.example/i)).toBeInTheDocument();
+    });
+  } finally {
+    process.env = origEnv;
+  }
+});
+
+test('displays orgsError with Retry button in Workspace & Backup when /api/orgs fails and recovers on retry', async () => {
+  localStorage.setItem('currentUser', 'owner@tesserak.dev');
+  localStorage.setItem('tesserakSessionToken', 'tesserak.owner.sig');
+
+  let failOrgs = true;
+  let orgsAttempts = 0;
+
+  global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+    const rawUrl = typeof input === 'string' ? input : input.toString();
+    const url = rawUrl.replace(/^https?:\/\/[^/]+/, '');
+    if (url === '/api/auth/status') {
+      return {
+        ok: true,
+        json: async () => ({ mode: 'email-session', auth0Configured: false, devHeaderAuthEnabled: false }),
+      } as Response;
+    }
+    if (url === '/api/orgs') {
+      orgsAttempts += 1;
+      if (failOrgs) {
+        return {
+          ok: false,
+          status: 500,
+          json: async () => ({ detail: 'PostgreSQL workspace directory unreachable' }),
+        } as Response;
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          activeOrgId: ORG_ID,
+          orgs: [
+            {
+              id: ORG_ID,
+              slug: 'acme-cloud',
+              name: 'Acme Cloud',
+              accountType: 'organization',
+              baseRole: 'owner',
+              isPersonal: false,
+            },
+          ],
+        }),
+      } as Response;
+    }
+    return { ok: true, json: async () => ({}) } as Response;
+  }) as any;
+
+  render(
+    <TesserakAuthProvider>
+      <Settings />
+    </TesserakAuthProvider>
+  );
+
+  await waitFor(() => {
+    expect(screen.getByRole('tab', { name: /Workspace & Backup/i })).toBeInTheDocument();
+  });
+  fireEvent.click(screen.getByRole('tab', { name: /Workspace & Backup/i }));
+
+  await waitFor(() => {
+    expect(screen.getByText('PostgreSQL workspace directory unreachable')).toBeInTheDocument();
+  });
+
+  failOrgs = false;
+  fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
+
+  await waitFor(() => {
+    expect(orgsAttempts).toBeGreaterThanOrEqual(2);
+    expect(screen.getByLabelText(/^Workspace Name/i)).toHaveValue('Acme Cloud');
   });
 });
