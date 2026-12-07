@@ -925,15 +925,15 @@ test('renders accurate General & Auth0 status chips and identity alert across Au
     expect(screen.queryByText(/Backend: Open Dev Header Mode/i)).not.toBeInTheDocument();
     unmount();
 
-    // 2. Auth0 /userinfo verification mode (domain only, audienceConfigured: false)
+    // 2. Auth0 domain configured without audience -> shows missing audience warning chip
     global.fetch = jest.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url.endsWith('/api/auth/status')) {
         return {
           ok: true,
           json: async () => ({
-            mode: 'auth0',
-            auth0Configured: true,
+            mode: 'email-session',
+            auth0Configured: false,
             domainConfigured: true,
             audienceConfigured: false,
             devHeaderAuthEnabled: false,
@@ -951,7 +951,7 @@ test('renders accurate General & Auth0 status chips and identity alert across Au
     );
 
     await waitFor(() => {
-      expect(screen.getByText('Backend Auth0 Verification Active')).toBeInTheDocument();
+      expect(screen.getByText('Backend Auth0 Audience Missing')).toBeInTheDocument();
     });
     expect(screen.queryByText(/frontend\/\.env\.example/i)).not.toBeInTheDocument();
     unmount2();

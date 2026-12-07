@@ -169,6 +169,17 @@ class UserRecord(Base):
     updated_at = Column(DateTime, nullable=False, default=_utcnow_naive, onupdate=_utcnow_naive)
 
 
+class UserIdentityLinkRecord(Base):
+    __tablename__ = "user_identity_links"
+
+    subject = Column(String(255), primary_key=True)
+    user_email = Column(String(255), nullable=False, index=True)
+    issuer = Column(String(512), nullable=False, default="")
+    verified_at = Column(Float, nullable=False, default=0.0)
+    created_at = Column(DateTime, nullable=False, default=_utcnow_naive)
+    updated_at = Column(DateTime, nullable=False, default=_utcnow_naive, onupdate=_utcnow_naive)
+
+
 class EmailVerificationRecord(Base):
     __tablename__ = "email_verifications"
 

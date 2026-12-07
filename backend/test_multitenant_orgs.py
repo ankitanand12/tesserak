@@ -1162,6 +1162,49 @@ class MultiTenantOrgsTests(unittest.TestCase):
                 self.assertEqual(custom_org.slug, "my-custom-workspace")
                 self.assertEqual(custom_org.created_by, "custom@example.com")
 
+            # 3. Custom slugs starting with sub_prefix (e.g. github-321-production or github-321-2024) are NOT overwritten
+            sub_prefixed = "github|321"
+            with db.session_scope() as session:
+                session.add(OrganizationRecord(
+                    id="org-gh-custom-prefix",
+                    slug="github-321-production",
+                    name="Production Personal",
+                    account_type="personal",
+                    dek_enc=db.generate_wrapped_dek(),
+                    created_by=sub_prefixed,
+                ))
+                session.flush()
+                session.add(OrgMembershipRecord(
+                    org_id="org-gh-custom-prefix", user_email=sub_prefixed, base_role="owner", invited_by=sub_prefixed
+                ))
+
+            self.assertTrue(org_context.reconcile_legacy_sub_identity(db, sub_prefixed, "produser@example.com"))
+            with db.session_scope() as session:
+                pref_org = session.get(OrganizationRecord, "org-gh-custom-prefix")
+                self.assertEqual(pref_org.slug, "github-321-production")
+                self.assertEqual(pref_org.created_by, "produser@example.com")
+
+            sub_numeric_custom = "github|654"
+            with db.session_scope() as session:
+                session.add(OrganizationRecord(
+                    id="org-gh-custom-year",
+                    slug="github-654-2024",
+                    name="2024 Personal",
+                    account_type="personal",
+                    dek_enc=db.generate_wrapped_dek(),
+                    created_by=sub_numeric_custom,
+                ))
+                session.flush()
+                session.add(OrgMembershipRecord(
+                    org_id="org-gh-custom-year", user_email=sub_numeric_custom, base_role="owner", invited_by=sub_numeric_custom
+                ))
+
+            self.assertTrue(org_context.reconcile_legacy_sub_identity(db, sub_numeric_custom, "yearuser@example.com"))
+            with db.session_scope() as session:
+                year_org = session.get(OrganizationRecord, "org-gh-custom-year")
+                self.assertEqual(year_org.slug, "github-654-2024")
+                self.assertEqual(year_org.created_by, "yearuser@example.com")
+
             tc._INITIALIZED_ENGINE_ID = None
             db.engine.dispose()
 
@@ -1290,6 +1333,16 @@ class MultiTenantOrgsTests(unittest.TestCase):
                         region="us-west-2", type="aws", status="connected",
                         created_at="2026-01-01T00:00:00Z", last_updated="2026-01-01T00:00:00Z",
                     ),
+                    AwsConnectionRecord(
+                        id="conn-src-oidc", org_id="org-src-personal", user_email=sub_id,
+                        account_name="Legacy OIDC", access_key="oidc:444455556666:abcd",
+                        secret_key_enc="",
+                        auth_method="oidc_role",
+                        role_arn="arn:aws:iam::444455556666:role/TesserakRole-oidc",
+                        account_id="444455556666",
+                        region="us-east-1", type="aws", status="connected",
+                        created_at="2026-01-01T00:00:00Z", last_updated="2026-01-01T00:00:00Z",
+                    ),
                     ClusterStateRecord(
                         org_id="org-dst-personal", user_email=clean_email, cluster_name="shared-eks",
                         last_updated="2026-01-01T00:00:00Z", state_json={"owner": "dst"},
@@ -1372,14 +1425,17 @@ class MultiTenantOrgsTests(unittest.TestCase):
                 self.assertEqual(session.query(OrgAccessPolicyRecord).filter_by(org_id="org-src-personal").count(), 0)
                 self.assertEqual(session.query(OrgInviteRecord).filter_by(org_id="org-src-personal").count(), 0)
 
-                # AWS connections deduplicated and secrets re-encrypted under target DEK
+                # AWS connections deduplicated and secrets re-encrypted under target DEK; oidc_role invalidated
                 conns = {c.id: c for c in session.query(AwsConnectionRecord).filter_by(org_id="org-dst-personal").all()}
-                self.assertEqual(set(conns.keys()), {"conn-dst-shared", "conn-src-uniq"})
+                self.assertEqual(set(conns.keys()), {"conn-dst-shared", "conn-src-uniq", "conn-src-oidc"})
                 self.assertEqual(db.decrypt_org_str("org-dst-personal", conns["conn-dst-shared"].secret_key_enc), "target-wins-secret")
                 self.assertEqual(conns["conn-src-uniq"].user_email, clean_email)
+                self.assertEqual(conns["conn-src-uniq"].status, "connected")
                 self.assertTrue(conns["conn-src-uniq"].secret_key_enc.startswith("enc:v2:"))
                 self.assertEqual(db.decrypt_org_str("org-dst-personal", conns["conn-src-uniq"].secret_key_enc), "legacy-unique-secret")
                 self.assertEqual(db.decrypt_org_str("org-dst-personal", conns["conn-src-uniq"].external_id_enc), "legacy-ext-id")
+                self.assertEqual(conns["conn-src-oidc"].user_email, clean_email)
+                self.assertEqual(conns["conn-src-oidc"].status, "needs_credentials")
                 from cryptography.fernet import InvalidToken
                 with self.assertRaises(InvalidToken):
                     src_fernet.decrypt(conns["conn-src-uniq"].secret_key_enc[len("enc:v2:"):].encode("ascii"))
@@ -1445,6 +1501,139 @@ class MultiTenantOrgsTests(unittest.TestCase):
                 self.assertEqual((row[0], row[1]), ("org-dst-personal", clean_email))
 
             tc._INITIALIZED_ENGINE_ID = None
+            db.engine.dispose()
+
+    def test_reconcile_legacy_sub_identity_does_not_touch_non_owner_personal_workspace(self):
+        org_context.clear_reconciled_sub_cache()
+        self.addCleanup(org_context.clear_reconciled_sub_cache)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(f"sqlite:///{tmp}/reconcile_non_owner.db")
+            db.init_schema()
+            legacy_sub = "github|40404"
+            clean_email = "guest@acme.io"
+            owner_email = "realowner@acme.io"
+
+            with db.session_scope() as session:
+                other_personal = OrganizationRecord(
+                    id="org-other-personal",
+                    slug="realowner-personal",
+                    name="Real Owner Personal",
+                    account_type="personal",
+                    dek_enc=db.generate_wrapped_dek(),
+                    created_by=owner_email,
+                )
+                own_personal = OrganizationRecord(
+                    id="org-own-personal",
+                    slug="guest-personal",
+                    name="Guest Personal",
+                    account_type="personal",
+                    dek_enc=db.generate_wrapped_dek(),
+                    created_by=clean_email,
+                )
+                session.add_all([other_personal, own_personal])
+                session.flush()
+                session.add_all([
+                    OrgMembershipRecord(
+                        org_id="org-other-personal",
+                        user_email=owner_email,
+                        base_role="owner",
+                        invited_by=owner_email,
+                    ),
+                    # Non-owner membership for legacy_sub on someone else's personal workspace
+                    OrgMembershipRecord(
+                        org_id="org-other-personal",
+                        user_email=legacy_sub,
+                        base_role="viewer",
+                        invited_by=owner_email,
+                    ),
+                    OrgMembershipRecord(
+                        org_id="org-own-personal",
+                        user_email=clean_email,
+                        base_role="owner",
+                        invited_by=clean_email,
+                    ),
+                ])
+
+            changed = org_context.reconcile_legacy_sub_identity(db, legacy_sub, clean_email)
+            self.assertTrue(changed)
+
+            with db.session_scope() as session:
+                # Other owner's personal workspace was NOT upgraded, reassigned, merged, or deleted
+                preserved = session.get(OrganizationRecord, "org-other-personal")
+                self.assertIsNotNone(preserved)
+                self.assertEqual(preserved.created_by, owner_email)
+                self.assertEqual(preserved.slug, "realowner-personal")
+
+                # Own personal workspace intact
+                self.assertIsNotNone(session.get(OrganizationRecord, "org-own-personal"))
+
+                # Non-owner membership migrated cleanly to clean_email without privilege escalation
+                migrated_mem = (
+                    session.query(OrgMembershipRecord)
+                    .filter_by(org_id="org-other-personal", user_email=clean_email)
+                    .one()
+                )
+                self.assertEqual(migrated_mem.base_role, "viewer")
+                self.assertIsNone(
+                    session.query(OrgMembershipRecord)
+                    .filter_by(org_id="org-other-personal", user_email=legacy_sub)
+                    .first()
+                )
+
+            db.engine.dispose()
+
+    def test_admin_reconcile_legacy_email_recovers_noreply_workspace(self):
+        org_context.clear_reconciled_sub_cache()
+        self.addCleanup(org_context.clear_reconciled_sub_cache)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(f"sqlite:///{tmp}/recover_noreply.db")
+            db.init_schema()
+            legacy_noreply = "octocat@users.noreply.github.com"
+            verified_email = "octo.real@acme.io"
+            raw_sub = "github|778899"
+
+            with db.session_scope() as session:
+                ensure_user_workspace(legacy_noreply, account_type="personal", db=db, session=session)
+
+            # First admin recovery without raw_sub moves workspace
+            self.assertTrue(
+                org_context.admin_reconcile_legacy_email(
+                    db, legacy_noreply, verified_email
+                )
+            )
+            # Second admin recovery with raw_sub still persists the link despite memoized workspace recovery
+            self.assertFalse(
+                org_context.admin_reconcile_legacy_email(
+                    db, legacy_noreply, verified_email, raw_sub=raw_sub
+                )
+            )
+            with db.session_scope() as session:
+                self.assertEqual(
+                    session.query(OrgMembershipRecord).filter_by(user_email=legacy_noreply).count(),
+                    0,
+                )
+                self.assertEqual(
+                    session.query(OrgMembershipRecord).filter_by(user_email=verified_email).count(),
+                    1,
+                )
+            self.assertEqual(org_context.lookup_linked_email_for_subject(db, raw_sub), verified_email)
+
+            # A stale token for raw_sub claiming a different email cannot hijack/move an un-reconciled sub workspace
+            with db.session_scope() as session:
+                ensure_user_workspace(raw_sub, account_type="personal", db=db, session=session)
+            self.assertFalse(
+                org_context.reconcile_legacy_sub_identity(
+                    db, raw_sub, "stale-hijack@acme.io", verified_at=100.0
+                )
+            )
+            with db.session_scope() as session:
+                self.assertEqual(
+                    session.query(OrgMembershipRecord).filter_by(user_email="stale-hijack@acme.io").count(),
+                    0,
+                )
+            self.assertEqual(org_context.lookup_linked_email_for_subject(db, raw_sub), verified_email)
             db.engine.dispose()
 
     def test_reconcile_legacy_sub_identity_concurrency_and_resolve_caller_email_resilience(self):

@@ -49,11 +49,11 @@ def _normalize_auth0_domain(raw: Optional[str]) -> str:
     return val
 
 
-AUTH0_DOMAIN = _normalize_auth0_domain(os.getenv("AUTH0_DOMAIN")) or _normalize_auth0_domain(
-    os.getenv("TESSERAK_AUTH0_DOMAIN")
+AUTH0_DOMAIN = _normalize_auth0_domain(os.getenv("TESSERAK_AUTH0_DOMAIN")) or _normalize_auth0_domain(
+    os.getenv("AUTH0_DOMAIN")
 )
-AUTH0_AUDIENCE = (os.getenv("AUTH0_AUDIENCE") or "").strip() or (
-    os.getenv("TESSERAK_AUTH0_AUDIENCE") or ""
+AUTH0_AUDIENCE = (os.getenv("TESSERAK_AUTH0_AUDIENCE") or "").strip() or (
+    os.getenv("AUTH0_AUDIENCE") or ""
 ).strip()
 _INITIAL_AUTH0_DOMAIN = AUTH0_DOMAIN
 _INITIAL_AUTH0_AUDIENCE = AUTH0_AUDIENCE
@@ -64,16 +64,16 @@ is_auth0_enabled = bool(AUTH0_DOMAIN and AUTH0_AUDIENCE)
 def get_configured_auth0_domain() -> str:
     if AUTH0_DOMAIN != _INITIAL_AUTH0_DOMAIN:
         return _normalize_auth0_domain(AUTH0_DOMAIN)
-    return _normalize_auth0_domain(os.getenv("AUTH0_DOMAIN")) or _normalize_auth0_domain(
-        os.getenv("TESSERAK_AUTH0_DOMAIN")
+    return _normalize_auth0_domain(os.getenv("TESSERAK_AUTH0_DOMAIN")) or _normalize_auth0_domain(
+        os.getenv("AUTH0_DOMAIN")
     )
 
 
 def get_configured_auth0_audience() -> str:
     if AUTH0_AUDIENCE != _INITIAL_AUTH0_AUDIENCE:
         return (AUTH0_AUDIENCE or "").strip()
-    return (os.getenv("AUTH0_AUDIENCE") or "").strip() or (
-        os.getenv("TESSERAK_AUTH0_AUDIENCE") or ""
+    return (os.getenv("TESSERAK_AUTH0_AUDIENCE") or "").strip() or (
+        os.getenv("AUTH0_AUDIENCE") or ""
     ).strip()
 
 class _LongLivedAuth0Cache(CacheAdapter):
@@ -695,19 +695,34 @@ _USERINFO_CACHE_MAX_ENTRIES = 512
 _USERINFO_FETCH_LOCKS: Dict[tuple[int, str, str], asyncio.Lock] = {}
 
 
-async def _fetch_auth0_userinfo(domain: str, token: str) -> Optional[Dict[str, Any]]:
+async def _fetch_auth0_userinfo(
+    domain: str,
+    token: str,
+    max_ttl_seconds: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
     clean_domain = _normalize_auth0_domain(domain)
     if not clean_domain or not token:
         return None
+    start_mono = time.monotonic()
+    expiry_cap_deadline: Optional[float] = (
+        start_mono + float(max_ttl_seconds) if max_ttl_seconds is not None else None
+    )
+    skip_cache = expiry_cap_deadline is not None and expiry_cap_deadline <= start_mono
+
     token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
     cache_key = (clean_domain, token_digest)
-    cached = _USERINFO_CACHE.get(cache_key)
-    if cached is not None:
-        mono_deadline, payload = cached
-        if time.monotonic() < mono_deadline:
-            _USERINFO_CACHE.move_to_end(cache_key)
-            return dict(payload)
+    if skip_cache:
         _USERINFO_CACHE.pop(cache_key, None)
+    else:
+        cached = _USERINFO_CACHE.get(cache_key)
+        if cached is not None:
+            mono_deadline, payload = cached
+            if start_mono < mono_deadline:
+                if expiry_cap_deadline is not None and mono_deadline > expiry_cap_deadline:
+                    _USERINFO_CACHE[cache_key] = (expiry_cap_deadline, dict(payload))
+                _USERINFO_CACHE.move_to_end(cache_key)
+                return dict(payload)
+            _USERINFO_CACHE.pop(cache_key, None)
 
     loop = asyncio.get_running_loop()
     lid = id(loop)
@@ -722,13 +737,21 @@ async def _fetch_auth0_userinfo(domain: str, token: str) -> Optional[Dict[str, A
         _USERINFO_FETCH_LOCKS[lock_key] = lock
 
     async with lock:
-        cached = _USERINFO_CACHE.get(cache_key)
-        if cached is not None:
-            mono_deadline, payload = cached
-            if time.monotonic() < mono_deadline:
-                _USERINFO_CACHE.move_to_end(cache_key)
-                return dict(payload)
+        now_mono = time.monotonic()
+        if expiry_cap_deadline is not None and now_mono >= expiry_cap_deadline:
+            skip_cache = True
+        if skip_cache:
             _USERINFO_CACHE.pop(cache_key, None)
+        else:
+            cached = _USERINFO_CACHE.get(cache_key)
+            if cached is not None:
+                mono_deadline, payload = cached
+                if now_mono < mono_deadline:
+                    if expiry_cap_deadline is not None and mono_deadline > expiry_cap_deadline:
+                        _USERINFO_CACHE[cache_key] = (expiry_cap_deadline, dict(payload))
+                    _USERINFO_CACHE.move_to_end(cache_key)
+                    return dict(payload)
+                _USERINFO_CACHE.pop(cache_key, None)
 
         client = _AUTH0_HTTP_CLIENTS.get(lid)
         if client is None or client.is_closed:
@@ -746,13 +769,18 @@ async def _fetch_auth0_userinfo(domain: str, token: str) -> Optional[Dict[str, A
             if resp.status_code == 200:
                 data = resp.json()
                 if isinstance(data, dict):
-                    _USERINFO_CACHE[cache_key] = (
-                        time.monotonic() + _USERINFO_CACHE_TTL,
-                        dict(data),
-                    )
-                    _USERINFO_CACHE.move_to_end(cache_key)
-                    while len(_USERINFO_CACHE) > _USERINFO_CACHE_MAX_ENTRIES:
-                        _USERINFO_CACHE.popitem(last=False)
+                    done_mono = time.monotonic()
+                    write_deadline = done_mono + _USERINFO_CACHE_TTL
+                    if expiry_cap_deadline is not None:
+                        write_deadline = min(write_deadline, expiry_cap_deadline)
+                    if not skip_cache and write_deadline > done_mono:
+                        _USERINFO_CACHE[cache_key] = (
+                            write_deadline,
+                            dict(data),
+                        )
+                        _USERINFO_CACHE.move_to_end(cache_key)
+                        while len(_USERINFO_CACHE) > _USERINFO_CACHE_MAX_ENTRIES:
+                            _USERINFO_CACHE.popitem(last=False)
                     return dict(data)
             else:
                 logger.debug(
@@ -773,21 +801,15 @@ def _email_from_userinfo(userinfo: Dict[str, Any]) -> str:
     if not isinstance(userinfo, dict):
         return ""
     raw_email = str(userinfo.get("email") or "").strip()
-    if raw_email and userinfo.get("email_verified") is not False:
+    if raw_email and userinfo.get("email_verified") is True:
         candidate = normalize_email(raw_email)
         if _is_valid_email_syntax(candidate):
             return candidate
-    sub = str(userinfo.get("sub") or "").strip()
-    nickname = str(userinfo.get("nickname") or "").strip()
-    if sub.lower().startswith("github|") and nickname:
-        sanitized = re.sub(r"[^a-z0-9._-]", "", nickname.lower())
-        if sanitized:
-            return f"{sanitized}@users.noreply.github.com"
     return ""
 
 
 async def require_auth_if_configured(request: Request) -> Dict[str, Any]:
-    """Accept an Auth0 RS256 JWT, Auth0 /userinfo-verified token, or backend-signed Email session token."""
+    """Accept a verified Auth0 RS256 JWT (with /userinfo email enrichment) or signed Email session token."""
     global _auth0_warmed
     auth_header = request.headers.get("authorization", "")
     token = ""
@@ -833,7 +855,17 @@ async def require_auth_if_configured(request: Request) -> Dict[str, Any]:
             and token
             and claims.get("iss") == f"https://{domain}/"
         ):
-            userinfo = await _fetch_auth0_userinfo(domain, token)
+            jwt_exp = claims.get("exp")
+            userinfo_max_ttl: Optional[float] = (
+                float(jwt_exp) - time.time() - 1.0
+                if isinstance(jwt_exp, (int, float))
+                else None
+            )
+            userinfo = await _fetch_auth0_userinfo(
+                domain,
+                token,
+                max_ttl_seconds=userinfo_max_ttl,
+            )
             enrichment_failed = userinfo is None
             if userinfo:
                 enriched_email = _email_from_userinfo(userinfo)
@@ -853,25 +885,12 @@ async def require_auth_if_configured(request: Request) -> Dict[str, Any]:
 
         return claims
 
-    if domain and token:
-        userinfo = await _fetch_auth0_userinfo(domain, token)
-        sub = str((userinfo or {}).get("sub") or "").strip()
-        if not userinfo or not sub:
+    if is_dev_header_auth_enabled():
+        if token:
             raise HTTPException(
                 status_code=401,
                 detail="Invalid or expired authentication token.",
             )
-        email = _email_from_userinfo(userinfo)
-        claims = {
-            "sub": sub,
-            "iss": f"https://{domain}/",
-            "exp": int(time.time()) + int(_USERINFO_CACHE_TTL),
-        }
-        if email:
-            claims["email"] = email
-        return claims
-
-    if is_dev_header_auth_enabled():
         return {}
     raise HTTPException(
         status_code=401,

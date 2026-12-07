@@ -714,32 +714,70 @@ async def _connector_identity(request: Request) -> tuple[str, int, str]:
         # Verified Auth0 / JWT email claim cannot be overridden by X-User-Email
         user_email = claim_email
     elif claim_sub:
-        user_email = claim_sub
+        import org_context
+
+        linked_email: Optional[str] = None
+        lookup_fn = getattr(org_context, "lookup_linked_email_for_subject", None)
+        if callable(lookup_fn):
+            try:
+                db_mgr = get_db()
+                linked_email = await asyncio.to_thread(lookup_fn, db_mgr, claim_sub)
+            except (RuntimeError, SQLAlchemyError) as exc:
+                logger.warning(
+                    "Skipping linked email lookup for %s: %s",
+                    claim_sub,
+                    exc,
+                )
+        user_email = linked_email or claim_sub
     elif auth.is_dev_header_auth_enabled():
         user_email = (request.headers.get("x-user-email") or "").strip().lower()
     else:
         user_email = ""
     if not user_email:
         raise _unauthorized()
-    if not token.startswith("tesserak.") and claim_sub and claim_email and "|" in claim_sub:
+    if not token.startswith("tesserak.") and claim_sub and claim_email:
         import org_context
 
         reconcile_fn = getattr(org_context, "reconcile_legacy_sub_identity", None)
-        if callable(reconcile_fn):
-            try:
-                db_mgr = get_db()
+        link_fn = getattr(org_context, "record_verified_subject_link", None)
+        clean_claim_email = normalize_email(claim_email)
+        claim_issuer = str(claims.get("iss") or "").strip() if isinstance(claims, Mapping) else ""
+        raw_iat = claims.get("iat") if isinstance(claims, Mapping) else None
+        has_iat = isinstance(raw_iat, (int, float))
+        verified_at = float(raw_iat) if has_iat else time.time()
+        try:
+            db_mgr = get_db()
+            if "|" in claim_sub and callable(reconcile_fn):
+                if has_iat:
+                    await asyncio.to_thread(
+                        reconcile_fn,
+                        db_mgr,
+                        claim_sub,
+                        clean_claim_email,
+                        verified_at,
+                    )
+                else:
+                    await asyncio.to_thread(
+                        reconcile_fn,
+                        db_mgr,
+                        claim_sub,
+                        clean_claim_email,
+                    )
+            if callable(link_fn):
                 await asyncio.to_thread(
-                    reconcile_fn,
+                    link_fn,
                     db_mgr,
                     claim_sub,
-                    normalize_email(claim_email),
+                    clean_claim_email,
+                    claim_issuer,
+                    verified_at,
                 )
-            except (RuntimeError, SQLAlchemyError) as exc:
-                logger.warning(
-                    "Skipping legacy sub reconciliation for %s: %s",
-                    claim_sub,
-                    exc,
-                )
+        except (RuntimeError, SQLAlchemyError) as exc:
+            logger.warning(
+                "Skipping legacy sub reconciliation for %s: %s",
+                claim_sub,
+                exc,
+            )
     user_email = normalize_email(user_email)
     exp = claims.get("exp") if isinstance(claims, Mapping) and isinstance(claims.get("exp"), int) else int(time.time()) + 3600
     issuer = str(claims.get("iss") or "urn:tesserak:connector") if isinstance(claims, Mapping) else "urn:tesserak:connector"

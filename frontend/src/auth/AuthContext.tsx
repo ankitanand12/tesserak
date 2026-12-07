@@ -288,13 +288,18 @@ const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) =>
   const activeOrgIdRef = useRef<string>(activeOrgId);
   activeOrgIdRef.current = activeOrgId;
   const prevEmailRef = useRef<string | null>(normalizedEmail);
+  const refreshGenRef = useRef<number>(0);
+  const inflightRefreshRef = useRef<{ gen: number; promise: Promise<OrgSummary[]> } | null>(null);
 
   const resetOrgs = useCallback(() => {
+    refreshGenRef.current += 1;
+    inflightRefreshRef.current = null;
     setActiveSwrOrgId('default');
     activeOrgIdRef.current = '';
     setActiveOrgId('');
     setOrgs([]);
     setOrgsError(null);
+    setOrgsLoading(false);
   }, []);
 
   useLayoutEffect(() => {
@@ -315,56 +320,100 @@ const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) =>
     if (!isAuthenticated || !normalizedEmail) {
       return [];
     }
+    const reqGen = ++refreshGenRef.current;
     setOrgsLoading(true);
     setOrgsError(null);
-    try {
-      const res = await fetch(apiUrl('/api/orgs'));
-      if (!res || !res.ok) {
-        const errBody =
-          res && typeof res.json === 'function' ? await res.json().catch(() => null) : null;
-        const errMsg =
-          (typeof errBody?.detail === 'string' && errBody.detail.trim()) ||
-          (typeof errBody?.detail?.message === 'string' && errBody.detail.message.trim()) ||
-          (typeof errBody?.message === 'string' && errBody.message.trim()) ||
-          (res?.status
-            ? `Failed to load workspaces (HTTP ${res.status})`
-            : 'Failed to load workspaces');
-        setOrgsError(errMsg);
-        return [];
-      }
-      const data = await res.json().catch(() => null);
-      if (!data || !Array.isArray(data.orgs)) {
-        return [];
-      }
-      const nextOrgs = normalizeOrgList(data.orgs);
-      const currentStored = getActiveSwrOrgId();
-      const preferredId =
-        activeOrgIdRef.current || (currentStored !== 'default' ? currentStored : '');
 
-      let resolvedId = '';
-      if (preferredId && nextOrgs.some((o) => o.id === preferredId)) {
-        resolvedId = preferredId;
-      } else if (
-        typeof data.activeOrgId === 'string' &&
-        nextOrgs.some((o) => o.id === data.activeOrgId)
-      ) {
-        resolvedId = data.activeOrgId;
-      } else if (nextOrgs.length > 0) {
-        resolvedId = nextOrgs[0].id;
+    const resolveIfSuperseded = async (): Promise<OrgSummary[] | null> => {
+      if (reqGen === refreshGenRef.current) {
+        return null;
       }
-
-      activeOrgIdRef.current = resolvedId;
-      setActiveSwrOrgId(resolvedId || 'default');
-      setActiveOrgId(resolvedId);
-      setOrgs(nextOrgs);
-      setOrgsError(null);
-      return nextOrgs;
-    } catch (err) {
-      setOrgsError(err instanceof Error ? err.message : 'Failed to load workspaces');
+      const latest = inflightRefreshRef.current;
+      if (latest && latest.gen > reqGen) {
+        return await latest.promise;
+      }
       return [];
-    } finally {
-      setOrgsLoading(false);
-    }
+    };
+
+    const runPromise: Promise<OrgSummary[]> = (async () => {
+      try {
+        const res = await fetch(apiUrl('/api/orgs'));
+        const supersededAfterFetch = await resolveIfSuperseded();
+        if (supersededAfterFetch !== null) {
+          return supersededAfterFetch;
+        }
+        if (!res || !res.ok) {
+          const errBody =
+            res && typeof res.json === 'function' ? await res.json().catch(() => null) : null;
+          const supersededAfterErrJson = await resolveIfSuperseded();
+          if (supersededAfterErrJson !== null) {
+            return supersededAfterErrJson;
+          }
+          const errMsg =
+            (typeof errBody?.detail === 'string' && errBody.detail.trim()) ||
+            (typeof errBody?.detail?.message === 'string' && errBody.detail.message.trim()) ||
+            (typeof errBody?.message === 'string' && errBody.message.trim()) ||
+            (res?.status
+              ? `Failed to load workspaces (HTTP ${res.status})`
+              : 'Failed to load workspaces');
+          setOrgsError(errMsg);
+          return [];
+        }
+        const data = await res.json().catch(() => null);
+        const supersededAfterJson = await resolveIfSuperseded();
+        if (supersededAfterJson !== null) {
+          return supersededAfterJson;
+        }
+        if (!data || !Array.isArray(data.orgs)) {
+          setOrgsError('Failed to load workspaces: invalid response from server');
+          return [];
+        }
+        const nextOrgs = normalizeOrgList(data.orgs);
+        const currentStored = getActiveSwrOrgId();
+        const preferredId =
+          activeOrgIdRef.current || (currentStored !== 'default' ? currentStored : '');
+
+        let resolvedId = '';
+        if (preferredId && nextOrgs.some((o) => o.id === preferredId)) {
+          resolvedId = preferredId;
+        } else if (
+          typeof data.activeOrgId === 'string' &&
+          nextOrgs.some((o) => o.id === data.activeOrgId)
+        ) {
+          resolvedId = data.activeOrgId;
+        } else if (nextOrgs.length > 0) {
+          resolvedId = nextOrgs[0].id;
+        }
+
+        const supersededBeforeCommit = await resolveIfSuperseded();
+        if (supersededBeforeCommit !== null) {
+          return supersededBeforeCommit;
+        }
+        activeOrgIdRef.current = resolvedId;
+        setActiveSwrOrgId(resolvedId || 'default');
+        setActiveOrgId(resolvedId);
+        setOrgs(nextOrgs);
+        setOrgsError(null);
+        return nextOrgs;
+      } catch (err) {
+        const supersededOnErr = await resolveIfSuperseded();
+        if (supersededOnErr !== null) {
+          return supersededOnErr;
+        }
+        setOrgsError(err instanceof Error ? err.message : 'Failed to load workspaces');
+        return [];
+      } finally {
+        if (reqGen === refreshGenRef.current) {
+          if (inflightRefreshRef.current?.gen === reqGen) {
+            inflightRefreshRef.current = null;
+          }
+          setOrgsLoading(false);
+        }
+      }
+    })();
+
+    inflightRefreshRef.current = { gen: reqGen, promise: runPromise };
+    return await runPromise;
   }, [isAuthenticated, normalizedEmail]);
 
   useEffect(() => {
@@ -406,7 +455,6 @@ const useWorkspaceOrgs = (isAuthenticated: boolean, userEmail: string | null) =>
         const filtered = prev.filter((o) => o.id !== created.id);
         return [...filtered, created];
       });
-      setOrgsError(null);
       switchOrg(created.id);
       return created;
     },

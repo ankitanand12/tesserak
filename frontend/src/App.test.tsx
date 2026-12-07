@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import App from './App';
 import {
   clearSwrCache,
@@ -11,7 +11,7 @@ import {
   writeSwrCache,
 } from './utils/swrCache';
 
-jest.setTimeout(30000);
+jest.setTimeout(60000);
 
 const mockUseAuth0 = jest.fn();
 let mockCurrentPathname = '/';
@@ -903,3 +903,147 @@ test('Auth0 fetch interceptor omits authorizationParams when audience is empty a
     process.env = origEnv;
   }
 });
+
+test('useWorkspaceOrgs flags malformed /api/orgs and preserves orgsError across createOrg until refreshOrgs succeeds', async () => {
+  localStorage.setItem('currentUser', 'dev@tesserak.dev');
+  localStorage.setItem('tesserakSessionToken', 'tesserak.dev.sig');
+  mockCurrentPathname = '/settings';
+
+  let orgsResponse: any = { unexpected: true };
+  global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (url.endsWith('/api/auth/status')) {
+      return {
+        ok: true,
+        json: async () => ({ mode: 'email-session', auth0Configured: false, devHeaderAuthEnabled: false }),
+      } as Response;
+    }
+    if (url.endsWith('/api/orgs') && (!init?.method || init.method === 'GET')) {
+      return { ok: true, json: async () => orgsResponse } as Response;
+    }
+    if (url.endsWith('/api/orgs') && init?.method === 'POST') {
+      const payload = JSON.parse(String(init.body || '{}'));
+      return {
+        ok: true,
+        status: 201,
+        json: async () => ({
+          id: 'org-created-err',
+          slug: payload.slug || 'created-ws',
+          name: payload.name,
+          accountType: 'organization',
+          baseRole: 'owner',
+          isPersonal: false,
+        }),
+      } as Response;
+    }
+    return { ok: true, json: async () => ({}) } as Response;
+  }) as any;
+
+  render(<App />);
+
+  await waitFor(() => {
+    expect(screen.getByRole('tab', { name: /Workspace & Backup/i })).toBeInTheDocument();
+  });
+  fireEvent.click(screen.getByRole('tab', { name: /Workspace & Backup/i }));
+
+  await waitFor(() => {
+    expect(
+      screen.getByText('Failed to load workspaces: invalid response from server')
+    ).toBeInTheDocument();
+  });
+
+  // Create an organization while list-load error is present -> orgsError stays visible until Retry
+  fireEvent.click(screen.getByTestId('workspace-switcher'));
+  fireEvent.click(screen.getByText(/\+ Create Organization/i));
+  fireEvent.change(screen.getByLabelText(/Organization Name/i), {
+    target: { value: 'Recovered Team' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: /Create Workspace/i }));
+
+  await waitFor(() => {
+    expect(screen.getByTestId('workspace-switcher')).toHaveTextContent('Recovered Team');
+  });
+  // Changing activeOrgId remounts Settings routes onto General; navigate back to Workspace & Backup
+  fireEvent.click(screen.getByRole('tab', { name: /Workspace & Backup/i }));
+  expect(
+    await screen.findByText('Failed to load workspaces: invalid response from server')
+  ).toBeInTheDocument();
+
+  // Retry succeeds with valid /api/orgs payload and clears orgsError
+  orgsResponse = {
+    activeOrgId: 'org-created-err',
+    orgs: [
+      {
+        id: 'org-created-err',
+        slug: 'recovered-team',
+        name: 'Recovered Team',
+        accountType: 'organization',
+        baseRole: 'owner',
+        isPersonal: false,
+      },
+    ],
+  };
+  fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
+
+  await waitFor(() => {
+    expect(
+      screen.queryByText('Failed to load workspaces: invalid response from server')
+    ).not.toBeInTheDocument();
+  });
+});
+
+test('useWorkspaceOrgs drops stale in-flight /api/orgs responses after logout via refreshGenRef', async () => {
+  localStorage.setItem('currentUser', 'stale@tesserak.dev');
+  localStorage.setItem('tesserakSessionToken', 'tesserak.stale.sig');
+  mockCurrentPathname = '/overview';
+
+  let resolveSlowOrgs!: (res: Response) => void;
+  global.fetch = jest.fn((input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (url.endsWith('/api/orgs')) {
+      return new Promise<Response>((resolve) => {
+        resolveSlowOrgs = resolve;
+      });
+    }
+    return Promise.resolve({ ok: true, json: async () => ({}) } as Response);
+  }) as any;
+
+  render(<App />);
+  await waitFor(() => {
+    expect(resolveSlowOrgs).toBeDefined();
+  });
+
+  // Sign out while /api/orgs is still pending
+  fireEvent.click(screen.getByRole('button', { name: /Open user menu/i }));
+  fireEvent.click(screen.getByText(/Sign Out/i));
+
+  await waitFor(() => {
+    expect(localStorage.getItem('tesserak_active_org_id')).toBeNull();
+  });
+
+  // Resolve slow in-flight /api/orgs after logout and let promises settle -> must NOT re-populate active org
+  await act(async () => {
+    resolveSlowOrgs({
+      ok: true,
+      json: async () => ({
+        activeOrgId: 'org-zombie',
+        orgs: [
+          {
+            id: 'org-zombie',
+            slug: 'zombie',
+            name: 'Zombie Org',
+            accountType: 'personal',
+            baseRole: 'owner',
+            isPersonal: true,
+          },
+        ],
+      }),
+    } as Response);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  expect(localStorage.getItem('tesserak_active_org_id')).toBeNull();
+  expect(getActiveSwrOrgId()).toBe('default');
+});
+

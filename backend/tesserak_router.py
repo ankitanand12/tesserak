@@ -506,15 +506,16 @@ async def get_auth_config_status():
     domain = get_configured_auth0_domain()
     audience = get_configured_auth0_audience()
     dev_header_enabled = is_dev_header_auth_enabled()
+    auth0_configured = bool(domain and audience)
     mode = (
         "auth0"
-        if domain
+        if auth0_configured
         else "dev-header"
         if dev_header_enabled
         else "email-session"
     )
     return {
-        "auth0Configured": bool(domain),
+        "auth0Configured": auth0_configured,
         "domainConfigured": bool(domain),
         "audienceConfigured": bool(audience),
         "devHeaderAuthEnabled": dev_header_enabled,

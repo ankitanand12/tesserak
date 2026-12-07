@@ -1332,8 +1332,8 @@ export const Settings: React.FC = () => {
           // Ignore sessionStorage errors
         }
       }
-      await refreshOrgs();
-      if (importedOrg?.id) {
+      const refreshedOrgs = await refreshOrgs();
+      if (importedOrg?.id && refreshedOrgs.some((o) => o.id === importedOrg.id)) {
         switchOrg(importedOrg.id);
       }
 
@@ -1475,19 +1475,34 @@ export const Settings: React.FC = () => {
                       ? 'Backend Status Unreachable'
                       : backendAuthStatus === null
                       ? 'Checking Backend Auth...'
-                      : backendAuthStatus.auth0Configured && backendAuthStatus.audienceConfigured
-                      ? 'Backend JWT Verification Active'
                       : backendAuthStatus.auth0Configured
-                      ? 'Backend Auth0 Verification Active'
+                      ? 'Backend JWT Verification Active'
+                      : backendAuthStatus.domainConfigured && !backendAuthStatus.audienceConfigured
+                      ? 'Backend Auth0 Audience Missing'
                       : backendAuthStatus.devHeaderAuthEnabled ||
                         backendAuthStatus.mode === 'dev-header'
                       ? 'Backend: Dev Header Mode'
                       : 'Backend Session Auth Active'
                   }
                   variant="outlined"
-                  color={authStatusError ? 'warning' : 'default'}
+                  color={
+                    authStatusError ||
+                    (backendAuthStatus !== null &&
+                      !backendAuthStatus.auth0Configured &&
+                      Boolean(backendAuthStatus.domainConfigured) &&
+                      !backendAuthStatus.audienceConfigured)
+                      ? 'warning'
+                      : 'default'
+                  }
                   sx={{
-                    borderColor: authStatusError ? '#f59e0b' : '#2563eb',
+                    borderColor:
+                      authStatusError ||
+                      (backendAuthStatus !== null &&
+                        !backendAuthStatus.auth0Configured &&
+                        Boolean(backendAuthStatus.domainConfigured) &&
+                        !backendAuthStatus.audienceConfigured)
+                        ? '#f59e0b'
+                        : '#2563eb',
                     color: '#09090b',
                     fontWeight: 600,
                   }}
@@ -2814,19 +2829,22 @@ export const Settings: React.FC = () => {
                 </Alert>
               )}
 
+              {orgsError && (
+                <Alert
+                  severity="error"
+                  sx={{ mb: 2 }}
+                  action={
+                    <Button color="inherit" size="small" onClick={() => void refreshOrgs()}>
+                      Retry
+                    </Button>
+                  }
+                >
+                  {orgsError}
+                </Alert>
+              )}
+
               {!activeOrg ? (
-                orgsError ? (
-                  <Alert
-                    severity="error"
-                    action={
-                      <Button color="inherit" size="small" onClick={() => void refreshOrgs()}>
-                        Retry
-                      </Button>
-                    }
-                  >
-                    {orgsError}
-                  </Alert>
-                ) : (
+                !orgsError ? (
                   <Alert
                     severity="info"
                     action={
@@ -2837,7 +2855,7 @@ export const Settings: React.FC = () => {
                   >
                     Workspace directory is unavailable. Ensure the backend <code>/api/orgs</code> endpoint is running.
                   </Alert>
-                )
+                ) : null
               ) : (
                 <Box component="form" onSubmit={handleSaveWorkspace} sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                   <Grid container spacing={2}>
