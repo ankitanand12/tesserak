@@ -1449,11 +1449,20 @@ def eks_access_policy_levels() -> dict:
 
 def _resolve_principal_arn(connection: Any) -> str:
     """Resolve the IAM principal the connector authenticates the EKS API as."""
-    role_arn = str(getattr(connection, "role_arn", None) or "").strip()
+    raw_role_arn = getattr(connection, "roleArn", None)
+    if not isinstance(raw_role_arn, str) or not raw_role_arn.strip():
+        raw_role_arn = getattr(connection, "role_arn", None)
+    role_arn = raw_role_arn.strip() if isinstance(raw_role_arn, str) else ""
     if role_arn:
-        return normalize_principal_arn(role_arn)
-    if str(getattr(connection, "auth_method", "") or "") == "access_key":
-        creds = _resolve_connector_credentials(connection, str(getattr(connection, "region", "") or "us-east-1"))
+        return normalize_principal_arn(role_arn) or ""
+    raw_auth_method = getattr(connection, "authMethod", None)
+    if not isinstance(raw_auth_method, str) or not raw_auth_method.strip():
+        raw_auth_method = getattr(connection, "auth_method", None)
+    auth_method = raw_auth_method.strip() if isinstance(raw_auth_method, str) else ""
+    if auth_method == "access_key":
+        raw_region = getattr(connection, "region", None)
+        region_val = raw_region.strip() if isinstance(raw_region, str) and raw_region.strip() else "us-east-1"
+        creds = _resolve_connector_credentials(connection, region_val)
         sts = get_boto_client(
             "sts",
             access_key=creds.access_key,

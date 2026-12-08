@@ -50,6 +50,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Removed outdated default `tesserak123` PostgreSQL connection strings and documented fail-closed auth (`TESSERAK_ALLOW_DEV_HEADER_AUTH`), required `DATABASE_URL`/`POSTGRES_PASSWORD`, and non-root Nginx port `8080` across docs.
 
 ### Fixed
+- **2026-12-09** — Connector Principal ARN Resolution (`backend/cluster_access.py`, `backend/test_cluster_access.py`):
+  - Updated `_resolve_principal_arn` in `backend/cluster_access.py` to read both camelCase (`roleArn`, `authMethod`) from Pydantic `Connection` models and snake_case (`role_arn`, `auth_method`), fixing `422 This connector exposes no IAM role ARN` during `POST .../grant-access` on OIDC/IAM Role connectors (`test_camelcase_connection_model_attributes_resolve_principal_arn`).
 - **2026-12-07** — Audience-Less Auth0 Token Requests & Production-Safe `401` Messages (`frontend/src/auth/AuthContext.tsx`, `backend/auth.py`, `frontend/src/App.test.tsx`):
   - Updated the fetch interceptor in `frontend/src/auth/AuthContext.tsx` to omit `authorizationParams` from `getAccessTokenSilently` when `audience` is empty (`frontend/src/App.test.tsx`).
   - Updated unauthenticated `HTTP 401` responses in `require_auth_if_configured` (`backend/auth.py`) to return `"Authentication required. Please sign in to continue."` without exposing `TESSERAK_ALLOW_DEV_HEADER_AUTH` configuration hints.

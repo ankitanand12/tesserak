@@ -551,6 +551,22 @@ class GrantAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["revoked"])
         self.eks.delete_access_entry.assert_not_called()
 
+    async def test_camelcase_connection_model_attributes_resolve_principal_arn(self):
+        from types import SimpleNamespace
+        camel_conn = SimpleNamespace(
+            id="conn-oidc-1",
+            authMethod="oidc_role",
+            roleArn=ROLE_ARN,
+            region=REGION,
+            accountId=ACCOUNT,
+        )
+        with patch.object(ca, "_CONNECTOR_MANAGER", MagicMock(
+                get_connection_for_account=AsyncMock(return_value=camel_conn))):
+            result = await self.grant("cluster_admin")
+        self.assertTrue(result["granted"])
+        self.assertEqual(result["principalArn"], ROLE_ARN)
+        self.assertEqual(result["policyLevel"], "cluster_admin")
+
 
 
 
