@@ -58,6 +58,46 @@ describe('ConnectorForm submit lock, multi-method onboarding, and ConnectorList'
     jest.clearAllMocks();
   });
 
+  test('new connections default to OIDC Keyless (Recommended) with auth-method buttons ordered OIDC -> IAM Role -> Access Keys', async () => {
+    global.fetch = jest.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/connections/onboarding-config')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => DEFAULT_ONBOARDING_CONFIG,
+        } as Response;
+      }
+      return { ok: false, status: 404, json: async () => ({}) } as Response;
+    });
+
+    render(<ConnectorForm onSubmit={jest.fn()} />);
+
+    // OIDC Keyless is the default selected method for new connections
+    const oidcBtn = screen.getByRole('button', { name: /OIDC Keyless \(Recommended\)/i });
+    expect(oidcBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(
+      screen.getByRole('button', { name: /IAM Role \(Recommended\)/i })
+    ).toHaveAttribute('aria-pressed', 'false');
+    expect(
+      screen.getByRole('button', { name: /Access Keys \(Direct\)/i })
+    ).toHaveAttribute('aria-pressed', 'false');
+
+    // DOM order: OIDC Keyless -> IAM Role -> Access Keys (host_role hidden by default)
+    const toggleGroup = oidcBtn.closest('[role="group"]') as HTMLElement;
+    const toggleButtons = Array.from(
+      toggleGroup.querySelectorAll('[role="button"], button')
+    ).filter((btn) => /OIDC Keyless|IAM Role|Access Keys|Host \/ EC2/.test(btn.textContent || ''));
+    expect(toggleButtons.map((btn) => btn.textContent)).toEqual([
+      expect.stringContaining('OIDC Keyless (Recommended)'),
+      expect.stringContaining('IAM Role (Recommended)'),
+      expect.stringContaining('Access Keys (Direct)'),
+    ]);
+    expect(
+      screen.queryByRole('button', { name: /Host \/ EC2 Instance Profile/i })
+    ).not.toBeInTheDocument();
+  });
+
   test('prevents duplicate submissions on rapid multiple clicks while saving (Access Keys)', async () => {
     global.fetch = jest.fn().mockImplementation(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -85,7 +125,7 @@ describe('ConnectorForm submit lock, multi-method onboarding, and ConnectorList'
 
     render(<ConnectorForm onSubmit={onSubmit} />);
 
-    // Default is IAM Role; switch to Access Keys (Direct) and verify no Session Token field exists
+    // Default is OIDC Keyless; switch to Access Keys (Direct) and verify no Session Token field exists
     fireEvent.click(screen.getByRole('button', { name: /Access Keys \(Direct\)/i }));
     expect(screen.queryByLabelText(/Session Token/i)).not.toBeInTheDocument();
 
@@ -219,6 +259,9 @@ describe('ConnectorForm submit lock, multi-method onboarding, and ConnectorList'
     const onSubmit = jest.fn().mockResolvedValue(undefined);
     render(<ConnectorForm onSubmit={onSubmit} />);
 
+    // Default is OIDC Keyless; switch to IAM Role (Recommended) for guided CFN onboarding
+    fireEvent.click(screen.getByRole('button', { name: /IAM Role \(Recommended\)/i }));
+
     // Wait for onboarding-config hydration
     expect(await screen.findByText(/ID: ab12cd34ef56/i)).toBeInTheDocument();
     expect(screen.getByText(/ExternalId: tsrk-0011223344556677/i)).toBeInTheDocument();
@@ -319,6 +362,9 @@ describe('ConnectorForm submit lock, multi-method onboarding, and ConnectorList'
 
     render(<ConnectorForm onSubmit={jest.fn()} />);
     expect(await screen.findByText(/ID: ab12cd34ef56/i)).toBeInTheDocument();
+
+    // Default is OIDC Keyless; switch to IAM Role (Recommended) for the CFN Quick-Create flow
+    fireEvent.click(screen.getByRole('button', { name: /IAM Role \(Recommended\)/i }));
 
     fireEvent.click(screen.getByRole('button', { name: /Launch CloudFormation Stack/i }));
 
@@ -610,6 +656,9 @@ describe('ConnectorForm submit lock, multi-method onboarding, and ConnectorList'
     const onSubmit = jest.fn().mockResolvedValue(undefined);
     render(<ConnectorForm onSubmit={onSubmit} />);
 
+    // Default is OIDC Keyless; switch to IAM Role (Recommended) to exercise the role-ARN flow
+    fireEvent.click(screen.getByRole('button', { name: /IAM Role \(Recommended\)/i }));
+
     expect(
       await screen.findByText(/No AWS credentials configured for control plane/i)
     ).toBeInTheDocument();
@@ -694,6 +743,9 @@ describe('ConnectorForm submit lock, multi-method onboarding, and ConnectorList'
 
     const { unmount } = render(<ConnectorForm onSubmit={jest.fn()} />);
     expect(await screen.findByText(/ID: ab12cd34ef56/i)).toBeInTheDocument();
+
+    // Default is OIDC Keyless; switch to IAM Role (Recommended) for the CFN polling flow
+    fireEvent.click(screen.getByRole('button', { name: /IAM Role \(Recommended\)/i }));
 
     fireEvent.change(screen.getByLabelText(/AWS Account ID/i), {
       target: { value: '123456789012' },

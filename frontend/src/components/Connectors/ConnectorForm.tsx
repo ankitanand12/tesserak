@@ -125,7 +125,7 @@ const ConnectorForm: React.FC<ConnectorFormProps> = ({
   const isEditMode = Boolean(existingConnector);
   const initialAuthMethod: AwsAuthMethod = existingConnector
     ? existingConnector.authMethod || 'access_key'
-    : 'iam_role';
+    : 'oidc_role';
 
   const [authMethod, setAuthMethod] = useState<AwsAuthMethod>(initialAuthMethod);
   const [permissionTier, setPermissionTier] = useState<PermissionTier>(
@@ -829,8 +829,8 @@ const ConnectorForm: React.FC<ConnectorFormProps> = ({
         {isEditMode ? 'Refresh / Edit AWS Connection' : 'Add AWS Connection'}
       </Typography>
       <Typography variant="body2" sx={{ color: '#475569', mb: 2 }}>
-        Choose a cross-account IAM Role (recommended), Keyless OIDC federation, or direct IAM Access
-        Keys. Every connection is verified live with AWS STS before saving.
+        Choose Keyless OIDC federation (recommended), a cross-account IAM Role (recommended), or
+        direct IAM Access Keys. Every connection is verified live with AWS STS before saving.
       </Typography>
 
       {/* Authentication Method Selector */}
@@ -878,6 +878,20 @@ const ConnectorForm: React.FC<ConnectorFormProps> = ({
           },
         }}
       >
+        <ToggleButton value="oidc_role">
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+            <VerifiedUserIcon fontSize="small" />
+            <Box>
+              <Typography variant="body2" sx={{ fontWeight: 700, lineHeight: 1.2 }}>
+                OIDC Keyless (Recommended)
+              </Typography>
+              <Typography variant="caption" sx={{ color: '#475569', display: 'block' }}>
+                Web Identity Federation
+              </Typography>
+            </Box>
+          </Box>
+        </ToggleButton>
+
         <ToggleButton value="iam_role">
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
             <SecurityIcon fontSize="small" />
@@ -921,20 +935,6 @@ const ConnectorForm: React.FC<ConnectorFormProps> = ({
             </Box>
           </ToggleButton>
         )}
-
-        <ToggleButton value="oidc_role">
-          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-            <VerifiedUserIcon fontSize="small" />
-            <Box>
-              <Typography variant="body2" sx={{ fontWeight: 700, lineHeight: 1.2 }}>
-                OIDC Keyless
-              </Typography>
-              <Typography variant="caption" sx={{ color: '#475569', display: 'block' }}>
-                Web Identity Federation
-              </Typography>
-            </Box>
-          </Box>
-        </ToggleButton>
       </ToggleButtonGroup>
 
       {/* Common Account Name + Region / Account ID */}

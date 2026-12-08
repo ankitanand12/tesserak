@@ -34,7 +34,7 @@ Tesserak is a full-stack Kubernetes and AWS cloud internal developer platform (I
 
 ### 5. Guardrails, Integrations & Safety Confirmations
 - **Guardrails (`/guardrails`)**: Policy rule management and resource approval workflows (`tesserak_router.py`).
-- **Integrations (`/integrations`)**: Multi-method AWS connectors (`IAM Role` cross-account `sts:AssumeRole` with CloudFormation stack onboarding via `tesserak-aws-role.yml`, `OIDC Keyless` RS256 web-identity federation, direct `Access Keys`, and opt-in `Host / EC2 Instance Profile`) plus third-party tool connections stored in PostgreSQL (`AwsConnectionRecord`, `IntegrationRecord`) with per-org DEK Fernet encryption and `ConnectionPublic` secret redaction.
+- **Integrations (`/integrations`)**: Multi-method AWS connectors (`OIDC Keyless` RS256 web-identity federation — recommended and selected by default for new connections, `IAM Role` cross-account `sts:AssumeRole` with CloudFormation stack onboarding via `tesserak-aws-role.yml`, direct `Access Keys`, and opt-in `Host / EC2 Instance Profile`) plus third-party tool connections stored in PostgreSQL (`AwsConnectionRecord`, `IntegrationRecord`) with per-org DEK Fernet encryption and `ConnectionPublic` secret redaction.
 - **Safe Destructive Actions (`ConfirmDeleteDialog`)**: Consistent confirmation dialog across cluster, nodegroup, pipeline, resource, connector, and integration deletions.
 - **Authentication & Clean URLs**: Auth0 SSO integration (`@auth0/auth0-react` / `auth0-fastapi-api`) plus individual/organization email workspace sign-in, routed cleanly with React Router `BrowserRouter`.
 
