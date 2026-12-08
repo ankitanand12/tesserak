@@ -1,6 +1,7 @@
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+from fastapi import HTTPException
 from pydantic import BaseModel
 from datetime import datetime, timezone
 import asyncio
@@ -1246,6 +1247,124 @@ class ConnectionManager:
             ),
         }
 
+    def _find_account_conflict_sync(
+        self,
+        account_id: Optional[str],
+        org_id: Optional[str] = None,
+        user_email: Optional[str] = None,
+        *,
+        connection_type: str = "aws",
+        exclude_connection_id: Optional[str] = None,
+        self_access_key: Optional[str] = None,
+    ) -> Optional[Dict[str, Optional[str]]]:
+        """Locate a connector already bound to `account_id` anywhere in Tesserak.
+
+        `TesserakRole-*` grants account-wide EKS permissions, so letting a second workspace
+        connect the same AWS account would expose the first workspace's clusters (and their
+        access entries) to cross-tenant read/write. Uniqueness is enforced here in the
+        application layer rather than with a DB unique index so duplicate rows written
+        before this check still let Tesserak start and serve reads.
+
+        Returns None when the account is free, otherwise the conflicting connector's scope
+        (`same_workspace` | `other_workspace`), id and owning workspace.
+        """
+        clean_acct = (account_id or "").strip()
+        if not clean_acct:
+            return None
+        clean_type = (connection_type or "aws").strip() or "aws"
+        clean_org = (org_id or "").strip() or None
+        clean_email = normalize_email(user_email) if user_email else None
+        clean_key = (self_access_key or "").strip() or None
+        clean_exclude = (exclude_connection_id or "").strip() or None
+
+        with self.db.session_scope() as session:
+            rows = (
+                session.query(
+                    AwsConnectionRecord.id,
+                    AwsConnectionRecord.org_id,
+                    AwsConnectionRecord.user_email,
+                    AwsConnectionRecord.access_key,
+                )
+                .filter(AwsConnectionRecord.account_id == clean_acct)
+                .filter(AwsConnectionRecord.type == clean_type)
+                .all()
+            )
+
+        for row_id, row_org, row_email, row_key in rows:
+            row_id = row_id or ""
+            if clean_exclude and row_id == clean_exclude:
+                continue
+            row_org = (row_org or "").strip() or None
+            same_scope = row_org == clean_org if clean_org else (row_email or "") == (clean_email or "")
+            # Re-saving the identical credential identity in the same scope is an in-place
+            # update of that connector, not a second connector for the account.
+            if clean_key and same_scope and (row_key or "") == (clean_key or ""):
+                continue
+            return {
+                "scope": "same_workspace" if same_scope else "other_workspace",
+                "connectionId": row_id,
+                "orgId": row_org,
+            }
+        return None
+
+    async def find_account_conflict(
+        self,
+        account_id: Optional[str],
+        org_id: Optional[str] = None,
+        user_email: Optional[str] = None,
+        *,
+        connection_type: str = "aws",
+        exclude_connection_id: Optional[str] = None,
+        self_access_key: Optional[str] = None,
+    ) -> Optional[Dict[str, Optional[str]]]:
+        """Async wrapper around :meth:`_find_account_conflict_sync` for request handlers."""
+        return await asyncio.to_thread(
+            self._find_account_conflict_sync,
+            account_id,
+            org_id,
+            user_email,
+            connection_type=connection_type,
+            exclude_connection_id=exclude_connection_id,
+            self_access_key=self_access_key,
+        )
+
+    @staticmethod
+    def account_conflict_message(conflict: Dict[str, Optional[str]]) -> str:
+        """Non-leaking conflict notice: never names the workspace or member that holds it."""
+        account_id = (conflict.get("accountId") or "").strip()
+        if conflict.get("scope") == "same_workspace":
+            return (
+                f"AWS account {account_id} is already connected in this workspace. "
+                "Edit or remove the existing connector first."
+            )
+        return (
+            f"AWS account {account_id} is already connected to another Tesserak workspace. "
+            "Disconnect it there first before connecting it here."
+        )
+
+    def _raise_account_conflict(
+        self,
+        account_id: Optional[str],
+        org_id: Optional[str] = None,
+        user_email: Optional[str] = None,
+        *,
+        connection_type: str = "aws",
+        exclude_connection_id: Optional[str] = None,
+        self_access_key: Optional[str] = None,
+    ) -> None:
+        conflict = self._find_account_conflict_sync(
+            account_id,
+            org_id,
+            user_email,
+            connection_type=connection_type,
+            exclude_connection_id=exclude_connection_id,
+            self_access_key=self_access_key,
+        )
+        if not conflict:
+            return
+        conflict["accountId"] = (account_id or "").strip()
+        raise HTTPException(status_code=409, detail=self.account_conflict_message(conflict))
+
     def _upsert_connection_sync(
         self,
         connection: ConnectionBase,
@@ -1539,6 +1658,27 @@ class ConnectionManager:
                 }
             )
 
+        # One connector per AWS account globally: the account-wide TesserakRole grants would
+        # otherwise let this connector reach clusters connected from any other workspace.
+        resolved_account = (verified_account_id or "").strip() or (
+            getattr(connection, "accountId", None) or ""
+        ).strip() or (
+            extract_account_id_from_role_arn((getattr(connection, "roleArn", None) or "").strip() or None)
+            or ""
+        ).strip()
+        self._raise_account_conflict(
+            resolved_account or None,
+            effective_org,
+            user_email,
+            connection_type=getattr(connection, "type", "aws") or "aws",
+            self_access_key=build_synthetic_access_key(
+                (getattr(connection, "authMethod", "access_key") or "access_key").strip(),
+                account_id=resolved_account or None,
+                role_arn=(getattr(connection, "roleArn", None) or "").strip() or None,
+                access_key=getattr(connection, "accessKey", ""),
+            ),
+        )
+
         now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
         async with self._create_lock:
             return await asyncio.to_thread(
@@ -1644,6 +1784,18 @@ class ConnectionManager:
                         "nodeRoleArn": d_node,
                     }
                 )
+
+        # One connector per AWS account globally; exclude self so an in-place edit of this
+        # connector never conflicts with itself.
+        self._raise_account_conflict(
+            (verified_account_id or "").strip()
+            or (getattr(merged, "accountId", None) or "").strip()
+            or None,
+            effective_org,
+            existing.createdBy,
+            connection_type=getattr(existing, "type", "aws") or "aws",
+            exclude_connection_id=connection_id,
+        )
 
         now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
         async with self._create_lock:

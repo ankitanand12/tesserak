@@ -79,6 +79,11 @@ interface TestSuccessDetails {
   credentialHint?: string;
 }
 
+interface AccountConflict {
+  scope: 'same_workspace' | 'other_workspace' | null;
+  message: string;
+}
+
 const ROLE_ARN_PATTERN =
   /^arn:aws(?:-[a-z-]+)?:iam::(\d{12}):role\/(?:[A-Za-z0-9+=,.@_-]+\/)*[A-Za-z0-9+=,.@_-]+$/;
 const OIDC_PROVIDER_ARN_PATTERN =
@@ -161,6 +166,8 @@ const ConnectorForm: React.FC<ConnectorFormProps> = ({
   const [testStatus, setTestStatus] = useState<'none' | 'success' | 'error'>('none');
   const [errorMessage, setErrorMessage] = useState('');
   const [successDetails, setSuccessDetails] = useState<TestSuccessDetails | null>(null);
+  // Set when the tested AWS account already backs another connector (global uniqueness).
+  const [accountConflict, setAccountConflict] = useState<AccountConflict | null>(null);
 
   const [isPolling, setIsPolling] = useState(false);
   const [pollAttempts, setPollAttempts] = useState(0);
@@ -195,6 +202,7 @@ const ConnectorForm: React.FC<ConnectorFormProps> = ({
     setTestStatus('none');
     setErrorMessage('');
     setSuccessDetails(null);
+    setAccountConflict(null);
     setIsPolling(false);
   }, [existingConnector]);
 
@@ -379,7 +387,10 @@ const ConnectorForm: React.FC<ConnectorFormProps> = ({
 
   const executeConnectionTest = useCallback(
     async (silentOnFail: boolean = false): Promise<boolean> => {
-      const response = await fetch(apiUrl('/api/connections/test'), {
+      // connectionId lets the backend ignore this connector's own row when checking whether
+      // the AWS account is already connected (one connector per AWS account is global).
+      const query = existingConnector?.id ? `?connectionId=${encodeURIComponent(existingConnector.id)}` : '';
+      const response = await fetch(apiUrl(`/api/connections/test${query}`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -403,6 +414,14 @@ const ConnectorForm: React.FC<ConnectorFormProps> = ({
 
       setTestStatus('success');
       setErrorMessage('');
+      setAccountConflict(
+        data.alreadyConnected
+          ? {
+              scope: data.conflictScope || null,
+              message: data.conflictMessage || 'This AWS account is already connected in Tesserak.',
+            }
+          : null
+      );
       setSuccessDetails({
         accountId: data.accountId || undefined,
         roleArn: data.roleArn || undefined,
@@ -425,7 +444,7 @@ const ConnectorForm: React.FC<ConnectorFormProps> = ({
       }
       return true;
     },
-    [buildTestPayload, clusterRoleArn, nodeRoleArn, accountId]
+    [buildTestPayload, clusterRoleArn, nodeRoleArn, accountId, existingConnector]
   );
 
   // Live 5-second auto-polling for CloudFormation stack completion
@@ -466,6 +485,7 @@ const ConnectorForm: React.FC<ConnectorFormProps> = ({
     if (testStatus !== 'none') setTestStatus('none');
     if (errorMessage) setErrorMessage('');
     if (successDetails) setSuccessDetails(null);
+    if (accountConflict) setAccountConflict(null);
   };
 
   const clearUntouchedCompanionRoles = () => {
@@ -618,11 +638,13 @@ const ConnectorForm: React.FC<ConnectorFormProps> = ({
     if (isValidAccountId && isValidRoleArn) {
       setTestStatus('none');
       setSuccessDetails(null);
+      setAccountConflict(null);
       setPollAttempts(0);
       setIsPolling(true);
     } else if (isValidRoleArn && customRoleArn.trim()) {
       setTestStatus('none');
       setSuccessDetails(null);
+      setAccountConflict(null);
       setPollAttempts(0);
       setIsPolling(true);
     }
@@ -852,6 +874,7 @@ const ConnectorForm: React.FC<ConnectorFormProps> = ({
           setTestStatus('none');
           setErrorMessage('');
           setSuccessDetails(null);
+          setAccountConflict(null);
         }}
         aria-label="AWS Authentication Method"
         sx={{
@@ -1608,6 +1631,20 @@ const ConnectorForm: React.FC<ConnectorFormProps> = ({
       {errorMessage && (
         <Alert severity="error" sx={{ mt: 2 }}>
           {errorMessage}
+        </Alert>
+      )}
+
+      {accountConflict && (
+        <Alert severity="warning" sx={{ mt: 2 }}>
+          <Typography variant="body2" sx={{ fontWeight: 700 }}>
+            AWS account already connected
+          </Typography>
+          <Typography variant="caption" sx={{ display: 'block' }}>
+            {accountConflict.message}
+          </Typography>
+          <Typography variant="caption" sx={{ display: 'block' }}>
+            Saving will fail until the existing connector is edited or removed.
+          </Typography>
         </Alert>
       )}
 

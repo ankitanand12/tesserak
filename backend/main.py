@@ -3956,7 +3956,7 @@ async def get_connections_cloudformation_template(request: Request):
 
 
 @app.post("/api/connections/test", dependencies=[Depends(require_auth_if_configured)])
-async def test_connection(connection: ConnectionBase, request: Request):
+async def test_connection(connection: ConnectionBase, request: Request, connectionId: Optional[str] = None):
     try:
         tenant = await resolve_tenant_context(request, allow_default_email=True)
         await _require_platform_scope(tenant, "connectors:write")
@@ -3965,6 +3965,33 @@ async def test_connection(connection: ConnectionBase, request: Request):
             org_id=tenant.org_id,
         )
         if details["valid"]:
+            # Warn early (before save) when the verified account already backs a connector.
+            # `connectionId` lets an existing connector's self-test skip its own row.
+            verified_account = (
+                (details.get("accountId") or "").strip()
+                or (getattr(connection, "accountId", None) or "").strip()
+                or None
+            )
+            conflict = None
+            if verified_account:
+                conflict = await connection_manager.find_account_conflict(
+                    verified_account,
+                    tenant.org_id,
+                    tenant.user_email,
+                    connection_type=getattr(connection, "type", "aws") or "aws",
+                    exclude_connection_id=connectionId,
+                )
+            conflict_response: Dict[str, Any] = {
+                "alreadyConnected": bool(conflict),
+                "conflictScope": None,
+                "conflictMessage": None,
+            }
+            if conflict:
+                conflict["accountId"] = verified_account
+                conflict_response["conflictScope"] = conflict.get("scope")
+                conflict_response["conflictMessage"] = (
+                    connection_manager.account_conflict_message(conflict)
+                )
             return {
                 "status": "success",
                 "message": details["message"],
@@ -3975,6 +4002,7 @@ async def test_connection(connection: ConnectionBase, request: Request):
                 "clusterRoleArn": details["clusterRoleArn"],
                 "nodeRoleArn": details["nodeRoleArn"],
                 "credentialHint": details["credentialHint"],
+                **conflict_response,
             }
         raise HTTPException(status_code=400, detail=details["message"])
     except HTTPException:

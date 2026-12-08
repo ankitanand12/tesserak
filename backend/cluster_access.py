@@ -874,11 +874,13 @@ def _resolve_connector_credentials(connection: Any, region: str):
     )
 
 
-def _describe_eks_cluster_cached(connection: Any, account_id: str, region: str, cluster_name: str) -> dict:
+def _describe_eks_cluster_cached(
+    connection: Any, account_id: str, region: str, cluster_name: str, refresh: bool = False
+) -> dict:
     key = (_connector_identity_key(connection), account_id, region, cluster_name)
     now = time.monotonic()
     cached = _DESCRIBE_CACHE.get(key)
-    if cached and cached[0] > now:
+    if cached and cached[0] > now and not refresh:
         return cached[1]
     creds = _resolve_connector_credentials(connection, region)
     eks = get_boto_client(
@@ -1585,7 +1587,11 @@ async def _resolve_grant_context(
             "EKS access entries require an IAM role ARN. This connector authenticates as an IAM user, "
             "so map it in the kube-system/aws-auth ConfigMap with mapUsers instead.",
         )
-    info = await asyncio.to_thread(_describe_eks_cluster_cached, conn, account_id, region, cluster_name)
+    # Grant/revoke read must never trust the 45s describe cache: a stale
+    # `accessConfig` would silently misjudge the cluster's authentication mode.
+    info = await asyncio.to_thread(
+        _describe_eks_cluster_cached, conn, account_id, region, cluster_name, True
+    )
     auth_mode = str((info.get("accessConfig") or {}).get("authenticationMode") or "CONFIG_MAP")
     return conn, principal_arn, {"auth_mode": auth_mode, "cluster": info}
 

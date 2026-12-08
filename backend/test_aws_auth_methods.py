@@ -381,7 +381,13 @@ class AwsAuthCredentialsAndPoolingTests(unittest.IsolatedAsyncioTestCase):
         def fake_boto_client(service, **kwargs):
             seen_configs.append((service, kwargs.get("config"), kwargs.get("aws_access_key_id")))
             client = MagicMock()
+            unsigned_cfg = getattr(kwargs.get("config"), "signature_version", None) is UNSIGNED
             if service == "sts" and "aws_access_key_id" not in kwargs:
+                if not unsigned_cfg:
+                    # Host-role STS call: give this connector its own AWS account so it can
+                    # coexist with the OIDC connector under one-connector-per-account.
+                    client.get_caller_identity.return_value = {"Account": "333344445555"}
+                    return client
                 def _assume_web_id(**wi_kwargs):
                     web_identity_calls.append(wi_kwargs)
                     return {
@@ -426,7 +432,7 @@ class AwsAuthCredentialsAndPoolingTests(unittest.IsolatedAsyncioTestCase):
             # First STS call for assume_role_with_web_identity used UNSIGNED signature
             self.assertIs(seen_configs[0][1].signature_version, UNSIGNED)
 
-            # Host role connector for same account coexists cleanly via host:<account_id>
+            # Host role connector for a second account coexists cleanly via host:<account_id>
             host_conn = await self.mgr.create_connection(
                 connections.ConnectionBase(
                     authMethod="host_role",
@@ -436,8 +442,8 @@ class AwsAuthCredentialsAndPoolingTests(unittest.IsolatedAsyncioTestCase):
                 "ops@tesserak.io",
                 org_id="org-a",
             )
-            self.assertEqual(host_conn.accessKey, "host:222233334444")
-            self.assertEqual(host_conn.accountId, "222233334444")
+            self.assertEqual(host_conn.accessKey, "host:333344445555")
+            self.assertEqual(host_conn.accountId, "333344445555")
 
         # Host role resolve_credentials reads boto3.Session().get_credentials() with auto-refresh
         fake_frozen = SimpleNamespace(access_key="ASIA_HOST_1", secret_key="SEC_HOST_1", token="TOK_HOST_1")
@@ -661,10 +667,17 @@ class AwsAuthCredentialsAndPoolingTests(unittest.IsolatedAsyncioTestCase):
                     }
 
                 c.assume_role.side_effect = _assume
-                c.get_caller_identity.return_value = {"Account": "111122223333"}
+                # Only the host-role probe reads an identity off this no-credential client, so
+                # keep it on an account distinct from the access-key connectors below.
+                c.get_caller_identity.return_value = {"Account": "555566667777"}
                 return c
             if kwargs.get("aws_access_key_id") == "AKIA_HOST_ACCT":
                 c.get_caller_identity.return_value = {"Account": "111122223333"}
+                return c
+            if kwargs.get("aws_access_key_id") == "AKIA_B":
+                # Distinct verified account: one connector per AWS account is enforced now,
+                # so conn_b must not resolve to conn_a's account.
+                c.get_caller_identity.return_value = {"Account": "444455556666"}
                 return c
             c.get_caller_identity.return_value = {"Account": "111122223333"}
             return c
@@ -3424,10 +3437,19 @@ class Phase6HostGatingAndPortabilityTests(unittest.IsolatedAsyncioTestCase):
         fake_session = MagicMock()
         fake_session.get_credentials.return_value = fake_raw
 
-        def fake_boto(service, **_kwargs):
+        def fake_boto(service, **kwargs):
             c = MagicMock()
             if service == "sts":
-                c.get_caller_identity.return_value = {"Account": "123456789012"}
+                # Distinct verified account per connector kind: one connector per AWS account
+                # is enforced globally, so the access-key, host and role connectors must not
+                # all resolve to the same account.
+                bound_ak = kwargs.get("aws_access_key_id")
+                account = (
+                    "666677778888" if bound_ak == "AKIA_P6_1"
+                    else "777788889999" if bound_ak is None
+                    else "123456789012"
+                )
+                c.get_caller_identity.return_value = {"Account": account}
                 c.assume_role.return_value = {
                     "Credentials": {
                         "AccessKeyId": "ASIA_ROLE_P6",

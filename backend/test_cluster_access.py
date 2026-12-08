@@ -1,4 +1,5 @@
 import base64
+import asyncio
 import hashlib
 import json
 import os
@@ -566,6 +567,118 @@ class GrantAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["granted"])
         self.assertEqual(result["principalArn"], ROLE_ARN)
         self.assertEqual(result["policyLevel"], "cluster_admin")
+
+
+class GrantContextCacheBypassTests(unittest.TestCase):
+    """Grant/revoke must judge the authentication mode from live AWS, never a 45s cache."""
+
+    def setUp(self):
+        ca._DESCRIBE_CACHE.clear()
+        self.addCleanup(ca._DESCRIBE_CACHE.clear)
+
+    def test_cached_describe_is_reused_for_reads(self):
+        creds = MagicMock(access_key="AK", secret_key="SK", session_token=None, region=REGION)
+        eks = MagicMock()
+        eks.describe_cluster.return_value = {"cluster": {"name": NAME}}
+        conn = MagicMock(name="conn")
+        conn.role_arn = ROLE_ARN
+        conn.access_key = "AKIA_CACHE"
+        conn.auth_method = "access_key"
+        with patch.object(ca, "_resolve_connector_credentials", return_value=creds), \
+             patch.object(ca, "get_boto_client", return_value=eks):
+            ca._describe_eks_cluster_cached(conn, ACCOUNT, REGION, NAME)
+            ca._describe_eks_cluster_cached(conn, ACCOUNT, REGION, NAME)
+        self.assertEqual(eks.describe_cluster.call_count, 1)
+
+    def test_refresh_bypasses_the_warm_cache(self):
+        creds = MagicMock(access_key="AK", secret_key="SK", session_token=None, region=REGION)
+        eks = MagicMock()
+        eks.describe_cluster.return_value = {"cluster": {"name": NAME}}
+        conn = MagicMock(name="conn")
+        conn.role_arn = ROLE_ARN
+        conn.access_key = "AKIA_CACHE"
+        conn.auth_method = "access_key"
+        with patch.object(ca, "_resolve_connector_credentials", return_value=creds), \
+             patch.object(ca, "get_boto_client", return_value=eks):
+            ca._describe_eks_cluster_cached(conn, ACCOUNT, REGION, NAME)
+            ca._describe_eks_cluster_cached(conn, ACCOUNT, REGION, NAME, True)
+            ca._describe_eks_cluster_cached(conn, ACCOUNT, REGION, NAME)
+        self.assertEqual(eks.describe_cluster.call_count, 2)
+        self.assertEqual(len(ca._DESCRIBE_CACHE), 1)
+
+    def test_resolve_grant_context_asks_for_a_fresh_describe(self):
+        conn = MagicMock(role_arn=ROLE_ARN, auth_method="oidc_role", region=REGION)
+        with patch.object(ca, "_CONNECTOR_MANAGER", MagicMock(
+                get_connection_for_account=AsyncMock(return_value=conn))), \
+             patch.object(
+                 ca, "_describe_eks_cluster_cached", return_value={"accessConfig": {}}
+             ) as describe:
+            asyncio.run(ca._resolve_grant_context("owner@example.com", ACCOUNT, REGION, NAME, ORG_ID))
+        self.assertTrue(describe.call_args.args[4])
+
+
+class OwnerOnlyGrantRouteTests(unittest.TestCase):
+    """Grant/revoke mutate the shared workspace connector role: workspace owner only."""
+
+    def _tenant(self, base_role):
+        import org_context
+
+        return org_context.TenantContext(
+            user_email="member@example.com",
+            org_id=ORG_ID,
+            org_slug="deloitte",
+            org_name="Deloitte",
+            account_type="organization",
+            base_role=base_role,
+            is_personal=False,
+        )
+
+    def _call(self, base_role, method):
+        import cluster_explorer as explorer
+        import org_context
+
+        app = FastAPI()
+        app.include_router(explorer.router)
+        client = TestClient(app)
+        grant_mock = AsyncMock(return_value={"granted": True})
+        revoke_mock = AsyncMock(return_value={"revoked": True})
+        with patch.object(org_context, "resolve_tenant_context", AsyncMock(return_value=self._tenant(base_role))), \
+             patch.object(explorer, "resolve_effective_permissions", MagicMock(return_value={"clusters:write"})), \
+             patch.object(explorer, "require_platform_permission", MagicMock(return_value=None)), \
+             patch.object(ca, "grant_connector_eks_access", grant_mock), \
+             patch.object(ca, "revoke_connector_eks_access", revoke_mock), \
+             patch.object(explorer, "_invalidate_explorer_caches", AsyncMock(return_value=None)), \
+             patch.object(explorer, "get_db", MagicMock()):
+            response = client.request(
+                method,
+                f"/api/kubernetes/{ACCOUNT}/{REGION}/{NAME}/grant-access",
+                json={"policyLevel": "view"} if method == "POST" else None,
+            )
+        return response, {"grant": grant_mock, "revoke": revoke_mock}
+
+    def test_owner_can_grant_and_revoke(self):
+        grant_res, mocks = self._call("owner", "POST")
+        self.assertEqual(grant_res.status_code, 200, grant_res.text)
+        mocks["grant"].assert_awaited_once()
+
+        revoke_res, mocks = self._call("owner", "DELETE")
+        self.assertEqual(revoke_res.status_code, 200, revoke_res.text)
+        mocks["revoke"].assert_awaited_once()
+
+    def test_admin_is_denied_on_post_and_delete(self):
+        for method in ("POST", "DELETE"):
+            with self.subTest(method=method):
+                response, mocks = self._call("admin", method)
+                self.assertEqual(response.status_code, 403, response.text)
+                self.assertIn("workspace owner role", response.json()["detail"])
+                mocks["grant"].assert_not_awaited()
+                mocks["revoke"].assert_not_awaited()
+
+    def test_operator_and_viewer_are_denied(self):
+        for base_role in ("operator", "viewer"):
+            with self.subTest(base_role=base_role):
+                response, _ = self._call(base_role, "POST")
+                self.assertEqual(response.status_code, 403, response.text)
 
 
 

@@ -1760,7 +1760,11 @@ class GrantAccessRequest(BaseModel):
 
 
 async def _require_access_admin(request: Request) -> Any:
-    """Grant/revoke mutate AWS IAM state, so require an owner/admin in the resolved workspace."""
+    """Grant/revoke mutate the shared workspace connector role, so only the workspace owner may.
+
+    A non-owner would otherwise be able to downgrade or revoke the very access entry that
+    keeps write/`exec`/Terminal working for `owner` and `operator` members.
+    """
     import org_context
 
     tenant = await org_context.resolve_tenant_context(request, allow_default_email=False)
@@ -1768,8 +1772,8 @@ async def _require_access_admin(request: Request) -> Any:
         resolve_effective_permissions, tenant.org_id, tenant.user_email, db=get_db()
     )
     require_platform_permission(eff, "clusters:write")
-    if tenant.base_role not in ("owner", "admin"):
-        raise HTTPException(403, "Granting or revoking cluster access requires the owner or admin role.")
+    if tenant.base_role != "owner":
+        raise HTTPException(403, "Granting or revoking cluster access requires the workspace owner role.")
     return tenant
 
 

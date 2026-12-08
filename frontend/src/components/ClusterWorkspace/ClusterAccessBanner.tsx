@@ -83,13 +83,17 @@ interface ClusterAccessBannerProps {
 }
 
 /**
- * Explains an EKS-side 401 and lets an owner/admin grant or revoke the workspace
- * connector role's EKS access entry. Tesserak RBAC already succeeded at this point;
- * this is the cluster's own Kubernetes authorization layer.
+ * Explains an EKS-side 401 and lets the workspace owner grant or revoke the connector
+ * role's EKS access entry. Tesserak RBAC already succeeded at this point; this is the
+ * cluster's own Kubernetes authorization layer.
+ *
+ * Grant/revoke is owner-only: the entry is shared by every workspace member, so an admin
+ * could otherwise downgrade or revoke access for the owner and operators.
  */
 export const ClusterAccessBanner: React.FC<ClusterAccessBannerProps> = ({ cluster, error, onResolved }) => {
-  const { canPlatform } = useTesserakAuth();
-  const canManage = canPlatform('clusters:write');
+  const { canPlatform, activeOrg } = useTesserakAuth();
+  const isOwner = activeOrg?.baseRole === 'owner';
+  const canManage = canPlatform('clusters:write') && isOwner;
   const base = clusterApi(cluster);
   const denied = isClusterAccessDenied(error);
 
@@ -228,6 +232,11 @@ export const ClusterAccessBanner: React.FC<ClusterAccessBannerProps> = ({ cluste
                 </Button>
               )}
             </Stack>
+            <Typography variant="caption" sx={{ color: '#475569' }}>
+              This grants access to the shared workspace AWS connector role, so it applies to every workspace
+              member. Only the workspace owner can change it; Tesserak workspace roles then control what each
+              member may do on top of that AWS grant.
+            </Typography>
             {selected && (
               <Typography variant="caption" sx={{ color: '#475569' }}>
                 {selected.description} {selected.policyArn}
@@ -239,8 +248,9 @@ export const ClusterAccessBanner: React.FC<ClusterAccessBannerProps> = ({ cluste
 
       {!canManage && denied && (
         <Alert severity="info">
-          Ask a workspace owner or admin to grant Kubernetes access to the workspace connector role for this
-          cluster.
+          Ask a workspace owner to grant Kubernetes access to the workspace connector role for this cluster.
+          Access is shared by the whole workspace, so owners manage it alone — your Tesserak workspace
+          permissions are unaffected by this message.
         </Alert>
       )}
 

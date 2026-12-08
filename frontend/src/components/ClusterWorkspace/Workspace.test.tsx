@@ -324,6 +324,14 @@ jest.mock('../../auth/AuthContext', () => ({
         scope
       ) ?? false;
     },
+    activeOrg: {
+      id: 'org-1',
+      slug: 'test-org',
+      name: 'Test Org',
+      isPersonal: false,
+      baseRole:
+        (globalThis as unknown as { __tesserakBaseRole?: string }).__tesserakBaseRole ?? 'owner',
+    },
   }),
 }));
 let canPlatformImpl: (scope: string) => boolean = () => true;
@@ -375,13 +383,19 @@ const setCanManage = (allowed: boolean) => {
   (globalThis as unknown as { __tesserakCanPlatform?: (s: string) => boolean }).__tesserakCanPlatform = canPlatformImpl;
 };
 
+const setBaseRole = (baseRole: string) => {
+  (globalThis as unknown as { __tesserakBaseRole?: string }).__tesserakBaseRole = baseRole;
+};
+
 beforeEach(() => {
   canPlatformCalls.length = 0;
   setCanManage(true);
+  setBaseRole('owner');
 });
 
 afterEach(() => {
   delete (globalThis as unknown as { __tesserakCanPlatform?: (s: string) => boolean }).__tesserakCanPlatform;
+  delete (globalThis as unknown as { __tesserakBaseRole?: string }).__tesserakBaseRole;
 });
 
 test('cluster access banner defaults to the least-privilege policy and grants it', async () => {
@@ -452,6 +466,7 @@ test('CONFIG_MAP clusters get copy-pasteable aws-auth guidance instead of a gran
 
 test('viewers are told to ask an owner and never see grant controls', async () => {
   setCanManage(false);
+  setBaseRole('viewer');
   global.fetch = jest.fn(async (input: RequestInfo | URL) => {
     throw new Error(`Unexpected request: ${String(input)}`);
   });
@@ -459,8 +474,38 @@ test('viewers are told to ask an owner and never see grant controls', async () =
   render(<ClusterAccessBanner cluster={cluster} error={deniedError} />);
 
   expect(await screen.findByText('Cluster access required')).toBeVisible();
-  expect(screen.getByText(/Ask a workspace owner or admin/)).toBeInTheDocument();
+  expect(screen.getByText(/Ask a workspace owner to grant Kubernetes access/)).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'Grant Cluster Access' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Revoke Access' })).toBeNull();
+});
+
+// Grant/revoke mutates the shared workspace connector role, so admins with clusters:write
+// must not get the controls even though Tesserak RBAC would allow them.
+test('admins cannot grant cluster access and see a read-only note instead', async () => {
+  setBaseRole('admin');
+  global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+    throw new Error(`Unexpected request: ${String(input)}`);
+  });
+
+  render(<ClusterAccessBanner cluster={cluster} error={deniedError} />);
+
+  expect(await screen.findByText('Cluster access required')).toBeVisible();
+  expect(canPlatformCalls).toContain('clusters:write');
+  expect(screen.queryByRole('button', { name: 'Grant Cluster Access' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Revoke Access' })).toBeNull();
+  expect(screen.getByText(/Ask a workspace owner to grant Kubernetes access/)).toBeInTheDocument();
+});
+
+test('owners see the shared-connector-role helper text with the grant controls', async () => {
+  const methods: string[] = [];
+  global.fetch = bannerFetcher({ methods, entries: [] });
+
+  render(<ClusterAccessBanner cluster={cluster} error={deniedError} />);
+
+  expect(await screen.findByRole('button', { name: 'Grant Cluster Access' })).toBeVisible();
+  expect(
+    screen.getByText(/shared workspace AWS connector role, so it applies to every workspace member/)
+  ).toBeInTheDocument();
 });
 
 test('banner stays hidden when the cluster read succeeds', () => {
