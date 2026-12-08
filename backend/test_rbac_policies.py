@@ -1182,11 +1182,14 @@ class RbacPoliciesPhase3Tests(unittest.TestCase):
         with patch.object(ca, "_CONNECTOR_MANAGER", fake_mgr), \
              patch.object(ca, "_describe_eks_cluster_cached", return_value=fake_info), \
              patch.object(ca, "ConnectorClusterAccess", side_effect=lambda *args, **kwargs: SimpleNamespace(effective_permissions=kwargs.get("effective_permissions"), org_id=kwargs.get("org_id"))):
-            # org_id=None preserves test seam (effective_permissions=None)
-            acc_no_org = asyncio.run(ca.build_connector_cluster_access(
-                "u@x.io", "urn:tesserak:connector", "111122223333", "us-east-1", "demo-eks", org_id=None
-            ))
-            self.assertIsNone(acc_no_org.effective_permissions)
+            # An unscoped workspace identity must never resolve to unscoped connector access.
+            for unscoped_org, unscoped_email in [(None, "u@x.io"), ("org-1", "")]:
+                with self.assertRaises(HTTPException) as ctx:
+                    asyncio.run(ca.build_connector_cluster_access(
+                        unscoped_email, "urn:tesserak:connector", "111122223333", "us-east-1", "demo-eks",
+                        org_id=unscoped_org
+                    ))
+                self.assertEqual(ctx.exception.status_code, 403)
 
             # org_id set + RBAC resolution error -> fails closed with HTTP 503
             with patch.object(ca, "resolve_effective_permissions", side_effect=RuntimeError("db offline")):

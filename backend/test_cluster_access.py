@@ -371,5 +371,244 @@ class TransportTests(unittest.TestCase):
             self.assertIn("as=PartialObjectMetadataList", http.request.call_args.kwargs["headers"]["Accept"])
 
 
+
+
+
+
+ROLE_ARN = f"arn:aws:iam::{ACCOUNT}:role/TesserakRole-deloitte"
+ORG_ID = "org-deloitte"
+
+
+def client_error(code, message="nope"):
+    from botocore.exceptions import ClientError
+
+    return ClientError({"Error": {"Code": code, "Message": message}}, "Operation")
+
+
+class K8sUnauthorizedDiagnosticsTests(unittest.TestCase):
+    """A bare Kubernetes 401 must never look like an expired Tesserak session."""
+
+    def test_upstream_401_is_rewritten_with_access_guidance(self):
+        detail = ca._k8s_error_detail(401, b'{"kind":"Status","message":"Unauthorized"}')
+        self.assertIn("rejected the workspace AWS IAM identity", detail)
+        self.assertIn("EKS Access Entries", detail)
+        self.assertIn("aws-auth", detail)
+        self.assertNotIn("Unauthorized. ", detail)
+
+    def test_upstream_401_keeps_unhelpful_message_as_context(self):
+        detail = ca._k8s_error_detail(401, b'{"message":"token expired"}')
+        self.assertIn("Upstream message: token expired", detail)
+
+    def test_other_statuses_keep_the_upstream_message(self):
+        self.assertEqual(ca._k8s_error_detail(403, b'{"message":"forbidden node"}'), "forbidden node")
+        self.assertEqual(ca._k8s_error_detail(500, b"not json"), "Kubernetes API returned HTTP 500.")
+
+
+
+
+class GrantAccessTests(unittest.IsolatedAsyncioTestCase):
+    """EKS access entry provisioning for clusters created outside Tesserak."""
+
+    def setUp(self):
+        self.eks = MagicMock(name="eks")
+        self.conn = MagicMock(name="connection")
+        self.conn.role_arn = ROLE_ARN
+        self.conn.auth_method = "oidc_role"
+        self.conn.region = REGION
+        self.eks.describe_cluster.return_value = {
+            "cluster": {"accessConfig": {"authenticationMode": "API_AND_CONFIG_MAP"}}
+        }
+        self.enter(patch.dict(os.environ, {}, clear=False))
+        os.environ.pop("TESSERAK_CLUSTER_ACCESS_FILE", None)
+        self.enter(patch.object(ca, "_CONNECTOR_MANAGER", MagicMock(
+            get_connection_for_account=AsyncMock(return_value=self.conn))))
+        self.enter(patch.object(ca, "_describe_eks_cluster_cached", return_value={
+            "accessConfig": {"authenticationMode": "API_AND_CONFIG_MAP"}}))
+        self.enter(patch.object(ca, "_eks_client_for", return_value=self.eks))
+        self.enter(patch.object(ca, "_invalidate_cluster_access_caches"))
+        self.audit = []
+        self.enter(patch.object(
+            ca, "_record_cluster_access_audit",
+            side_effect=lambda **kwargs: self.audit.append(kwargs)))
+
+    def enter(self, context):
+        result = context.start()
+        self.addCleanup(context.stop)
+        return result
+
+    async def grant(self, level="view"):
+        return await ca.grant_connector_eks_access(
+            "owner@example.com", ACCOUNT, REGION, NAME, level, org_id=ORG_ID
+        )
+
+    async def test_view_is_the_least_privilege_default(self):
+        result = await self.grant()
+        self.assertTrue(result["granted"])
+        self.assertEqual(result["policyLevel"], "view")
+        self.assertEqual(result["policyArn"], ca.EKS_ACCESS_POLICY_LEVELS["view"])
+        self.assertEqual(result["scopeType"], "cluster")
+        self.eks.create_access_entry.assert_called_once_with(
+            clusterName=NAME, principalArn=ROLE_ARN, type="STANDARD"
+        )
+        self.eks.associate_access_policy.assert_called_once_with(
+            clusterName=NAME, principalArn=ROLE_ARN,
+            policyArn=ca.EKS_ACCESS_POLICY_LEVELS["view"], accessScope={"type": "cluster"},
+        )
+        self.assertEqual(self.audit[-1]["status"], "succeeded")
+        self.assertEqual(self.audit[-1]["action"], "grant")
+
+    async def test_existing_entry_is_reused_not_recreated(self):
+        self.eks.create_access_entry.side_effect = client_error("ResourceInUseException")
+        result = await self.grant("admin")
+        self.assertFalse(result["entryCreated"])
+        self.assertEqual(result["policyLevel"], "admin")
+
+    async def test_narrowing_replaces_a_previously_associated_higher_policy(self):
+        self.eks.list_associated_access_policies.return_value = {
+            "accessPolicies": [{"policyArn": ca.EKS_ACCESS_POLICY_LEVELS["cluster_admin"]}]
+        }
+        result = await self.grant("view")
+        self.assertEqual(result["replacedPolicyArns"], [ca.EKS_ACCESS_POLICY_LEVELS["cluster_admin"]])
+        self.eks.disassociate_access_policy.assert_called_once_with(
+            clusterName=NAME, principalArn=ROLE_ARN,
+            policyArn=ca.EKS_ACCESS_POLICY_LEVELS["cluster_admin"],
+        )
+
+    async def test_failed_association_rolls_back_a_newly_created_entry(self):
+        self.eks.associate_access_policy.side_effect = client_error("AccessDeniedException")
+        with self.assertRaises(HTTPException) as ctx:
+            await self.grant()
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.eks.delete_access_entry.assert_called_once_with(clusterName=NAME, principalArn=ROLE_ARN)
+        self.assertEqual(self.audit[-1]["status"], "failed")
+
+    async def test_reused_entry_is_never_deleted_on_failure(self):
+        self.eks.create_access_entry.side_effect = client_error("ResourceInUseException")
+        self.eks.associate_access_policy.side_effect = client_error("AccessDeniedException")
+        with self.assertRaises(HTTPException):
+            await self.grant()
+        self.eks.delete_access_entry.assert_not_called()
+
+    async def test_unknown_policy_level_is_rejected(self):
+        with self.assertRaises(HTTPException) as ctx:
+            await self.grant("god_mode")
+        self.assertEqual(ctx.exception.status_code, 422)
+
+    async def test_config_map_and_missing_auth_mode_return_eksctl_guidance(self):
+        for mode in ("CONFIG_MAP", None):
+            self.audit.clear()
+            ctx_value = {"accessConfig": {"authenticationMode": mode}} if mode else {}
+            with patch.object(ca, "_describe_eks_cluster_cached", return_value=ctx_value):
+                with self.assertRaises(HTTPException) as ctx:
+                    await self.grant()
+            self.assertEqual(ctx.exception.status_code, 409)
+            body = ctx.exception.detail
+            self.assertFalse(body["granted"])
+            self.assertEqual(body["mode"], "CONFIG_MAP")
+            self.assertIn("eksctl create iamidentitymapping", body["eksctlCommand"])
+            self.assertIn(ROLE_ARN, body["awsAuthSnippet"])
+            self.eks.create_access_entry.assert_not_called()
+            self.assertEqual(self.audit[-1]["status"], "failed")
+
+    async def test_iam_user_principal_is_rejected_with_map_users_guidance(self):
+        self.conn.role_arn = f"arn:aws:iam::{ACCOUNT}:user/tesserak-user"
+        with self.assertRaises(HTTPException) as ctx:
+            await self.grant()
+        self.assertEqual(ctx.exception.status_code, 422)
+        self.assertIn("mapUsers", str(ctx.exception.detail))
+
+    async def test_missing_connector_is_denied(self):
+        with patch.object(ca, "_CONNECTOR_MANAGER", MagicMock(
+                get_connection_for_account=AsyncMock(return_value=None))):
+            with self.assertRaises(HTTPException) as ctx:
+                await self.grant()
+        self.assertEqual(ctx.exception.status_code, 403)
+
+    async def test_delegated_read_only_mode_cannot_provision(self):
+        with patch.dict(os.environ, {"TESSERAK_CLUSTER_ACCESS_FILE": "/enrolled/x.json"}):
+            with self.assertRaises(HTTPException) as ctx:
+                await self.grant()
+        self.assertEqual(ctx.exception.status_code, 403)
+
+    async def test_revoke_disassociates_policies_then_deletes_the_entry(self):
+        self.eks.list_associated_access_policies.return_value = {
+            "accessPolicies": [{"policyArn": ca.EKS_ACCESS_POLICY_LEVELS["view"]}]
+        }
+        result = await ca.revoke_connector_eks_access(
+            "owner@example.com", ACCOUNT, REGION, NAME, org_id=ORG_ID
+        )
+        self.assertTrue(result["revoked"])
+        self.assertEqual(result["removedPolicyArns"], [ca.EKS_ACCESS_POLICY_LEVELS["view"]])
+        self.eks.delete_access_entry.assert_called_once_with(clusterName=NAME, principalArn=ROLE_ARN)
+        self.assertEqual(self.audit[-1]["action"], "revoke")
+        self.assertEqual(self.audit[-1]["status"], "succeeded")
+
+    async def test_revoke_of_absent_entry_is_idempotent(self):
+        self.eks.list_associated_access_policies.side_effect = client_error("ResourceNotFoundException")
+        result = await ca.revoke_connector_eks_access(
+            "owner@example.com", ACCOUNT, REGION, NAME, org_id=ORG_ID
+        )
+        self.assertTrue(result["revoked"])
+        self.eks.delete_access_entry.assert_not_called()
+
+
+
+
+def _ca_cert_data_b64():
+    """A parseable EKS-style CA payload; base64 of PEM, as describe_cluster returns it."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "tesserak-test")])
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(1)
+            .not_valid_before(datetime.now(timezone.utc) - timedelta(minutes=1))
+            .not_valid_after(datetime.now(timezone.utc) + timedelta(days=1))
+            .sign(key, hashes.SHA256()))
+    return base64.b64encode(cert.public_bytes(serialization.Encoding.PEM)).decode()
+
+
+class FailClosedRbacTests(unittest.IsolatedAsyncioTestCase):
+    """Connector access must never resolve without a workspace-scoped policy set."""
+
+    INFO = {"endpoint": "https://example.gr1.us-west-2.eks.amazonaws.com",
+            "certificateAuthority": {"data": _ca_cert_data_b64()}}
+
+    async def _access(self, org_id, user_email):
+        with patch.object(ca, "_CONNECTOR_MANAGER", MagicMock(
+                get_connection_for_account=AsyncMock(return_value=MagicMock()))), \
+             patch.object(ca, "_describe_eks_cluster_cached", return_value=dict(self.INFO)), \
+             patch.object(ca, "_build_connector_connection", return_value=MagicMock()), \
+             patch.object(ca, "resolve_effective_permissions", MagicMock(return_value=MagicMock())) as resolve:
+            await ca.build_connector_cluster_access(
+                user_email, "iss", ACCOUNT, REGION, NAME, org_id=org_id
+            )
+        return resolve
+
+    async def test_unscoped_identity_never_reaches_the_connector(self):
+        for org_id, user_email in [("", "owner@example.com"), (ORG_ID, ""), (None, None)]:
+            with self.subTest(org_id=org_id, user_email=user_email):
+                with self.assertRaises(HTTPException) as ctx:
+                    await ca.build_connector_cluster_access(
+                        user_email, "iss", ACCOUNT, REGION, NAME, org_id=org_id
+                    )
+                self.assertEqual(ctx.exception.status_code, 403)
+
+    async def test_resolved_workspace_yields_enforced_permissions(self):
+        resolve = await self._access(ORG_ID, "owner@example.com")
+        resolve.assert_called_once()
+        self.assertEqual(resolve.call_args.args[0], ORG_ID)
+
+    async def test_unresolvable_policy_set_fails_as_unavailable(self):
+        with patch.object(ca, "_CONNECTOR_MANAGER", MagicMock(
+                get_connection_for_account=AsyncMock(return_value=MagicMock()))), \
+             patch.object(ca, "_describe_eks_cluster_cached", return_value=dict(self.INFO)), \
+             patch.object(ca, "_build_connector_connection", return_value=MagicMock()), \
+             patch.object(ca, "resolve_effective_permissions", MagicMock(side_effect=RuntimeError("db down"))):
+            with self.assertRaises(HTTPException) as ctx:
+                await ca.build_connector_cluster_access(
+                    "owner@example.com", "iss", ACCOUNT, REGION, NAME, org_id=ORG_ID
+                )
+        self.assertEqual(ctx.exception.status_code, 503)
+
+
 if __name__ == "__main__":
     unittest.main()

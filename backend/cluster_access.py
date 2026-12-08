@@ -30,6 +30,7 @@ import socket
 import ssl
 import stat
 import time
+import uuid
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
@@ -50,8 +51,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.exc import SQLAlchemyError
 
 import auth
-from connections import ConnectionManager, get_boto_client, resolve_connection_credentials_sync
+from connections import (
+    ConnectionManager,
+    get_boto_client,
+    normalize_principal_arn,
+    resolve_connection_credentials_sync,
+)
 from db import (
+    ClusterAccessAuditRecord,
     MetadataCacheRecord,
     OrgMembershipRecord,
     OrganizationRecord,
@@ -77,6 +84,31 @@ _LOG_BYTES = 256 * 1024
 
 def _unauthorized():
     return HTTPException(401, "A current verified operator session is required.")
+
+
+# Kubernetes rejects an unmapped IAM principal with a bare "Unauthorized" status body,
+# which is indistinguishable from an expired Tesserak session in the UI. Always restate
+# the actionable cause so operators never spend time on Tesserak RBAC for a 401.
+K8S_401_HINT = (
+    "Kubernetes cluster rejected the workspace AWS IAM identity (401 Unauthorized). "
+    "If this EKS cluster was created outside Tesserak, grant access to the workspace IAM role "
+    "via EKS Access Entries or the kube-system/aws-auth ConfigMap."
+)
+
+
+def _k8s_error_detail(status, data):
+    """Build an actionable error detail for a failed Kubernetes API response."""
+    upstream = f"Kubernetes API returned HTTP {status}."
+    try:
+        err_obj = jsonlib.loads(data)
+        if isinstance(err_obj, dict) and err_obj.get("message"):
+            upstream = str(err_obj["message"])
+    except Exception:
+        pass
+    if status == 401:
+        suffix = "" if upstream in ("Unauthorized", "") else f" Upstream message: {upstream}."
+        return f"{K8S_401_HINT}{suffix}"
+    return upstream
 
 
 def _denied():
@@ -1129,15 +1161,10 @@ async def _connector_call_async(
         raise HTTPException(502, f"Unable to reach Kubernetes cluster API: {exc}") from None
 
     if not 200 <= status < 300:
-        detail_msg = f"Kubernetes API returned HTTP {status}."
-        try:
-            err_obj = jsonlib.loads(data)
-            if isinstance(err_obj, dict) and err_obj.get("message"):
-                detail_msg = str(err_obj["message"])
-        except Exception:
-            pass
-        code = status if status in {400, 401, 403, 404, 405, 409, 410, 413, 415, 422, 429, 503, 504} else 502
-        raise HTTPException(code, detail_msg)
+        raise HTTPException(
+            status if status in {400, 401, 403, 404, 405, 409, 410, 413, 415, 422, 429, 503, 504} else 502,
+            _k8s_error_detail(status, data),
+        )
     if is_log:
         return data.decode("utf-8", errors="replace")
     return jsonlib.loads(data) if data else {}
@@ -1179,15 +1206,10 @@ def _connector_call(
         if len(data) > maximum:
             raise HTTPException(413, "Kubernetes response exceeds size limit.")
         if not 200 <= res.status < 300:
-            detail_msg = f"Kubernetes API returned HTTP {res.status}."
-            try:
-                err_obj = jsonlib.loads(data)
-                if isinstance(err_obj, dict) and err_obj.get("message"):
-                    detail_msg = str(err_obj["message"])
-            except Exception:
-                pass
-            code = res.status if res.status in {400, 401, 403, 404, 405, 409, 410, 413, 415, 422, 429, 503, 504} else 502
-            raise HTTPException(code, detail_msg)
+            raise HTTPException(
+                res.status if res.status in {400, 401, 403, 404, 405, 409, 410, 413, 415, 422, 429, 503, 504} else 502,
+                _k8s_error_detail(res.status, data),
+            )
         if is_log:
             return data.decode("utf-8", errors="replace")
         return jsonlib.loads(data) if data else {}
@@ -1306,19 +1328,12 @@ class ConnectorClusterAccess:
                 async with client.stream("GET", target, headers=headers) as res:
                     if not 200 <= res.status_code < 300:
                         err_bytes = (await res.aread())[:65536]
-                        detail_msg = f"Kubernetes API returned HTTP {res.status_code}."
-                        try:
-                            err_obj = jsonlib.loads(err_bytes)
-                            if isinstance(err_obj, dict) and err_obj.get("message"):
-                                detail_msg = str(err_obj["message"])
-                        except Exception:
-                            pass
                         code = (
                             res.status_code
                             if res.status_code in {400, 401, 403, 404, 405, 409, 410, 413, 415, 422, 429, 502, 503, 504}
                             else 502
                         )
-                        raise HTTPException(code, detail_msg)
+                        raise HTTPException(code, _k8s_error_detail(res.status_code, err_bytes))
 
                     async def _iter_lines():
                         try:
@@ -1376,16 +1391,21 @@ async def build_connector_cluster_access(
     info = await asyncio.to_thread(_describe_eks_cluster_cached, conn, account_id, region, cluster_name)
     if not info.get("endpoint") or not (info.get("certificateAuthority") or {}).get("data"):
         raise HTTPException(409, f"Cluster '{cluster_name}' endpoint is not active yet (status: {info.get('status')}).")
-    effective_permissions = None
-    if org_id is not None and user_email:
-        try:
-            effective_permissions = await asyncio.to_thread(
-                resolve_effective_permissions, org_id, user_email, db=get_db()
-            )
-        except Exception as exc:
-            raise HTTPException(503, "RBAC policy resolution unavailable.") from exc
+    # Fail closed: every downstream RBAC guard is `if effective_permissions is not None`, so a
+    # missing workspace/operator identity must never degrade into unscoped connector-role access.
+    # Check the raw values first: normalize_email() silently substitutes a guest identity.
+    if not (org_id or "").strip() or not (user_email or "").strip():
+        raise HTTPException(403, "Cluster access requires a resolved workspace and a verified operator identity.")
+    clean_org = (org_id or "").strip()
+    clean_email = normalize_email(user_email)
+    try:
+        effective_permissions = await asyncio.to_thread(
+            resolve_effective_permissions, clean_org, clean_email, db=get_db()
+        )
+    except Exception as exc:
+        raise HTTPException(503, "RBAC policy resolution unavailable.") from exc
     return ConnectorClusterAccess(
-        user_email=user_email,
+        user_email=clean_email,
         issuer=issuer,
         account_id=account_id,
         region=region,
@@ -1393,6 +1413,381 @@ async def build_connector_cluster_access(
         cluster_info=info,
         connection=conn,
         expires_at=expires_at or int(time.time()) + 3600,
-        org_id=org_id,
+        org_id=clean_org,
         effective_permissions=effective_permissions,
     )
+
+
+# --- EKS Access Entry provisioning for clusters created outside Tesserak ---
+
+_EKS_POLICY_PREFIX = "arn:aws:eks::aws:cluster-access-policy/"
+EKS_ACCESS_POLICY_LEVELS = {
+    # Least privilege default: enough for Cluster Health and the Resource Browser.
+    "view": _EKS_POLICY_PREFIX + "AmazonEKSViewPolicy",
+    "admin": _EKS_POLICY_PREFIX + "AmazonEKSAdminPolicy",
+    # Required by the Cluster Terminal, which creates a ServiceAccount,
+    # ClusterRole/ClusterRoleBinding and execs pods.
+    "cluster_admin": _EKS_POLICY_PREFIX + "AmazonEKSClusterAdminPolicy",
+}
+EKS_ACCESS_POLICY_DESCRIPTIONS = {
+    "view": "Read-only: describe nodes, pods, events and logs.",
+    "admin": "Read/write Kubernetes objects, excluding cluster administration.",
+    "cluster_admin": "Full cluster control, required by the Cluster Terminal.",
+}
+EKS_ACCESS_SCOPE_TYPE = "cluster"
+_EKS_SUPPORTED_AUTH_MODES = ("API", "API_AND_CONFIG_MAP")
+_IAM_USER_ARN_RE = re.compile(r"^arn:aws[a-z\-]*:iam::[0-9]{12}:user/", re.IGNORECASE)
+
+
+def eks_access_policy_levels() -> dict:
+    """Public descriptor for the selectable grant tiers."""
+    return {
+        level: {"policyArn": arn, "description": EKS_ACCESS_POLICY_DESCRIPTIONS[level]}
+        for level, arn in EKS_ACCESS_POLICY_LEVELS.items()
+    }
+
+
+def _resolve_principal_arn(connection: Any) -> str:
+    """Resolve the IAM principal the connector authenticates the EKS API as."""
+    role_arn = str(getattr(connection, "role_arn", None) or "").strip()
+    if role_arn:
+        return normalize_principal_arn(role_arn)
+    if str(getattr(connection, "auth_method", "") or "") == "access_key":
+        creds = _resolve_connector_credentials(connection, str(getattr(connection, "region", "") or "us-east-1"))
+        sts = get_boto_client(
+            "sts",
+            access_key=creds.access_key,
+            secret_key=creds.secret_key,
+            session_token=creds.session_token,
+            region=creds.region,
+            config=_EKS_BOTO_CONFIG,
+        )
+        return normalize_principal_arn(str(sts.get_caller_identity().get("Arn") or "")) or ""
+    raise HTTPException(
+        422,
+        "This connector exposes no IAM role ARN, so an EKS access entry cannot be created for it.",
+    )
+
+
+def _record_cluster_access_audit(
+    *,
+    org_id: Optional[str],
+    user_email: str,
+    account_id: str,
+    region: str,
+    cluster_name: str,
+    principal_arn: str,
+    action: str,
+    policy_arn: str,
+    scope_type: str,
+    status: str,
+    detail: str,
+) -> None:
+    """Best-effort persistence; an audit failure must never mask the real outcome."""
+    try:
+        with get_db().session_scope() as session:
+            session.add(
+                ClusterAccessAuditRecord(
+                    id=uuid.uuid4().hex,
+                    org_id=(org_id or "").strip() or None,
+                    user_email=normalize_email(user_email),
+                    account_id=account_id,
+                    region=region,
+                    cluster_name=cluster_name,
+                    principal_arn=principal_arn,
+                    action=action,
+                    policy_arn=policy_arn,
+                    scope_type=scope_type,
+                    status=status,
+                    detail=(detail or "")[:2000],
+                )
+            )
+    except Exception:
+        logger.warning("Unable to persist cluster access audit for %s", cluster_name, exc_info=True)
+
+
+def _invalidate_cluster_access_caches(user_email: str, account_id: str, region: str, cluster_name: str,
+                                      org_id: Optional[str]) -> None:
+    """Drop cached EKS describe + fleet results so the UI sees the new mapping immediately."""
+    for key in [k for k in list(_DESCRIBE_CACHE) if k[1] == account_id and k[2] == region and k[3] == cluster_name]:
+        _DESCRIBE_CACHE.pop(key, None)
+    invalidate_connector_fleet_cache(user_email, org_id=org_id)
+
+
+def _aws_auth_snippet(cluster_name: str, role_arn: str) -> str:
+    return (
+        "- rolearn: " + role_arn + "\n"
+        "  username: tesserak-connector\n"
+        "  groups:\n"
+        "    - system:masters"
+    )
+
+
+def _eksctl_command(cluster_name: str, region: str, role_arn: str) -> str:
+    return (
+        "eksctl create iamidentitymapping --cluster " + cluster_name +
+        " --region " + region +
+        " --arn " + role_arn +
+        " --username tesserak-connector --group system:masters"
+    )
+
+
+def _eks_client_for(connection: Any, region: str) -> Any:
+    creds = _resolve_connector_credentials(connection, region)
+    return get_boto_client(
+        "eks",
+        access_key=creds.access_key,
+        secret_key=creds.secret_key,
+        session_token=creds.session_token,
+        region=creds.region or region,
+        config=_EKS_BOTO_CONFIG,
+    )
+
+
+def _is_conflict(exc: Any) -> bool:
+    """True only for AWS 'already in this state' errors that make a mutation idempotent."""
+    code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", "") or "")
+    return code in {"ResourceInUseException", "ConflictException", "AlreadyExistsException"}
+
+
+async def _resolve_grant_context(
+    user_email: str,
+    account_id: str,
+    region: str,
+    cluster_name: str,
+    org_id: Optional[str],
+) -> tuple[Any, str, dict]:
+    """Resolve the connector, its IAM principal and the cluster's authentication mode."""
+    clean_email = normalize_email(user_email)
+    if os.environ.get("TESSERAK_CLUSTER_ACCESS_FILE"):
+        raise HTTPException(403, "Cluster access provisioning is unavailable in delegated read-only mode.")
+    if org_id is not None and _supports_org_id(_CONNECTOR_MANAGER.get_connection_for_account):
+        conn = await _CONNECTOR_MANAGER.get_connection_for_account(clean_email, account_id, org_id=org_id)
+    else:
+        conn = await _CONNECTOR_MANAGER.get_connection_for_account(clean_email, account_id)
+    if not conn:
+        raise HTTPException(403, f"No verified AWS IAM connector found for account {account_id}.")
+    principal_arn = _resolve_principal_arn(conn)
+    if not principal_arn:
+        raise HTTPException(422, "Unable to resolve the IAM principal used by this connector.")
+    if _IAM_USER_ARN_RE.match(principal_arn):
+        raise HTTPException(
+            422,
+            "EKS access entries require an IAM role ARN. This connector authenticates as an IAM user, "
+            "so map it in the kube-system/aws-auth ConfigMap with mapUsers instead.",
+        )
+    info = await asyncio.to_thread(_describe_eks_cluster_cached, conn, account_id, region, cluster_name)
+    auth_mode = str((info.get("accessConfig") or {}).get("authenticationMode") or "CONFIG_MAP")
+    return conn, principal_arn, {"auth_mode": auth_mode, "cluster": info}
+
+
+async def grant_connector_eks_access(
+    user_email: str,
+    account_id: str,
+    region: str,
+    cluster_name: str,
+    policy_level: str = "view",
+    org_id: Optional[str] = None,
+) -> dict:
+    """Create (or reuse) an EKS access entry for the workspace connector role.
+
+    Never widens an existing grant: the requested tier replaces the tier Tesserak
+    previously associated, and a failed association rolls back an entry we created.
+    """
+    _target_arn(account_id, region, cluster_name)
+    level = (policy_level or "view").strip().lower()
+    policy_arn = EKS_ACCESS_POLICY_LEVELS.get(level)
+    if not policy_arn:
+        raise HTTPException(422, f"Unknown access policy level '{policy_level}'.")
+    conn, principal_arn, ctx = await _resolve_grant_context(user_email, account_id, region, cluster_name, org_id)
+    audit = dict(
+        org_id=org_id, user_email=user_email, account_id=account_id, region=region,
+        cluster_name=cluster_name, principal_arn=principal_arn, action="grant",
+        policy_arn=policy_arn, scope_type=EKS_ACCESS_SCOPE_TYPE,
+    )
+    if ctx["auth_mode"] not in _EKS_SUPPORTED_AUTH_MODES:
+        _record_cluster_access_audit(
+            status="failed", detail=f"Unsupported authenticationMode '{ctx['auth_mode']}'", **audit
+        )
+        raise HTTPException(
+            409,
+            {
+                "message": (
+                    f"Cluster '{cluster_name}' uses authenticationMode '{ctx['auth_mode']}', which does not "
+                    "support EKS access entries. Map the workspace IAM role in kube-system/aws-auth instead."
+                ),
+                "granted": False,
+                "mode": ctx["auth_mode"],
+                "principalArn": principal_arn,
+                "policyLevel": level,
+                "eksctlCommand": _eksctl_command(cluster_name, region, principal_arn),
+                "awsAuthSnippet": _aws_auth_snippet(cluster_name, principal_arn),
+            },
+        )
+    eks = await asyncio.to_thread(_eks_client_for, conn, region)
+
+    def _apply() -> tuple[bool, list[str]]:
+        created_entry = False
+        replaced: list[str] = []
+        try:
+            eks.create_access_entry(
+                clusterName=cluster_name, principalArn=principal_arn, type="STANDARD"
+            )
+            created_entry = True
+        except ClientError as exc:
+            if not _is_conflict(exc):
+                raise
+        # Narrowing or tier change: drop any other policy Tesserak may have associated.
+        try:
+            associated = eks.list_associated_access_policies(
+                clusterName=cluster_name, principalArn=principal_arn
+            ).get("accessPolicies", [])
+        except ClientError:
+            associated = []
+        for entry in associated:
+            current = str(entry.get("policyArn") or "")
+            if current and current != policy_arn:
+                try:
+                    eks.disassociate_access_policy(
+                        clusterName=cluster_name, principalArn=principal_arn, policyArn=current
+                    )
+                    replaced.append(current)
+                except ClientError:
+                    pass
+        try:
+            eks.associate_access_policy(
+                clusterName=cluster_name,
+                principalArn=principal_arn,
+                policyArn=policy_arn,
+                accessScope={"type": EKS_ACCESS_SCOPE_TYPE},
+            )
+        except ClientError as exc:
+            if created_entry:
+                # Never leave an entry whose policy association failed.
+                try:
+                    eks.delete_access_entry(clusterName=cluster_name, principalArn=principal_arn)
+                except ClientError:
+                    logger.warning("Rollback of access entry for %s failed", principal_arn, exc_info=True)
+            raise
+        return created_entry, replaced
+
+    try:
+        created_entry, replaced = await asyncio.to_thread(_apply)
+    except ClientError as exc:
+        detail = exc.response.get("Error", {}).get("Message") or str(exc)
+        _record_cluster_access_audit(status="failed", detail=detail[:2000], **audit)
+        raise HTTPException(502, f"AWS EKS rejected the access grant: {detail}") from None
+    _invalidate_cluster_access_caches(user_email, account_id, region, cluster_name, org_id)
+    _record_cluster_access_audit(
+        status="succeeded",
+        detail=(
+            "created access entry" if created_entry else "reused existing access entry"
+        ) + (f"; replaced {', '.join(replaced)}" if replaced else ""),
+        **audit,
+    )
+    return {
+        "granted": True,
+        "entryCreated": created_entry,
+        "replacedPolicyArns": replaced,
+        "principalArn": principal_arn,
+        "policyLevel": level,
+        "policyArn": policy_arn,
+        "scopeType": EKS_ACCESS_SCOPE_TYPE,
+        "mode": ctx["auth_mode"],
+    }
+
+
+async def revoke_connector_eks_access(
+    user_email: str,
+    account_id: str,
+    region: str,
+    cluster_name: str,
+    org_id: Optional[str] = None,
+) -> dict:
+    """Remove the workspace connector role's access entry and its policy associations."""
+    _target_arn(account_id, region, cluster_name)
+    conn, principal_arn, _ctx = await _resolve_grant_context(user_email, account_id, region, cluster_name, org_id)
+    eks = await asyncio.to_thread(_eks_client_for, conn, region)
+    audit = dict(
+        org_id=org_id, user_email=user_email, account_id=account_id, region=region,
+        cluster_name=cluster_name, principal_arn=principal_arn, action="revoke",
+        policy_arn="", scope_type=EKS_ACCESS_SCOPE_TYPE,
+    )
+
+    def _apply() -> list[str]:
+        removed: list[str] = []
+        try:
+            associated = eks.list_associated_access_policies(
+                clusterName=cluster_name, principalArn=principal_arn
+            ).get("accessPolicies", [])
+        except ClientError as exc:
+            if getattr(exc, "response", {}).get("Error", {}).get("Code") == "ResourceNotFoundException":
+                return removed
+            raise
+        for entry in associated:
+            current = str(entry.get("policyArn") or "")
+            if not current:
+                continue
+            eks.disassociate_access_policy(
+                clusterName=cluster_name, principalArn=principal_arn, policyArn=current
+            )
+            removed.append(current)
+        eks.delete_access_entry(clusterName=cluster_name, principalArn=principal_arn)
+        return removed
+
+    try:
+        removed = await asyncio.to_thread(_apply)
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code == "ResourceNotFoundException":
+            _record_cluster_access_audit(status="succeeded", detail="No access entry present", **audit)
+            _invalidate_cluster_access_caches(user_email, account_id, region, cluster_name, org_id)
+            return {"revoked": True, "entryCreated": False, "removedPolicyArns": [], "principalArn": principal_arn}
+        detail = exc.response.get("Error", {}).get("Message") or str(exc)
+        _record_cluster_access_audit(status="failed", detail=detail[:2000], **audit)
+        raise HTTPException(502, f"AWS EKS rejected the access revocation: {detail}") from None
+    _invalidate_cluster_access_caches(user_email, account_id, region, cluster_name, org_id)
+    _record_cluster_access_audit(status="succeeded", detail=f"removed {', '.join(removed) or 'no policies'}", **audit)
+    return {"revoked": True, "entryCreated": False, "removedPolicyArns": removed, "principalArn": principal_arn}
+
+
+async def list_cluster_access_audit(
+    account_id: str,
+    region: str,
+    cluster_name: str,
+    org_id: Optional[str] = None,
+    limit: int = 20,
+) -> list[dict]:
+    """Most recent Tesserak-initiated access grants/revocations for one cluster."""
+    clean_org = (org_id or "").strip()
+
+    def _read() -> list[dict]:
+        with get_db().session_scope() as session:
+            query = session.query(ClusterAccessAuditRecord).filter(
+                ClusterAccessAuditRecord.account_id == account_id,
+                ClusterAccessAuditRecord.region == region,
+                ClusterAccessAuditRecord.cluster_name == cluster_name,
+            )
+            if clean_org:
+                query = query.filter(ClusterAccessAuditRecord.org_id == clean_org)
+            rows = query.order_by(ClusterAccessAuditRecord.created_at.desc()).limit(max(1, min(limit, 100))).all()
+            return [
+                {
+                    "id": row.id,
+                    "orgId": row.org_id,
+                    "userEmail": row.user_email,
+                    "accountId": row.account_id,
+                    "region": row.region,
+                    "clusterName": row.cluster_name,
+                    "principalArn": row.principal_arn,
+                    "action": row.action,
+                    "policyArn": row.policy_arn,
+                    "scopeType": row.scope_type,
+                    "status": row.status,
+                    "detail": row.detail,
+                    "createdAt": row.created_at.isoformat() + "Z" if row.created_at else "",
+                }
+                for row in rows
+            ]
+
+    return await asyncio.to_thread(_read)

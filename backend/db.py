@@ -355,6 +355,26 @@ class MetadataCacheRecord(Base):
     updated_at = Column(String(64), nullable=False)
 
 
+class ClusterAccessAuditRecord(Base):
+    """Persisted audit trail for Tesserak-initiated EKS access entry mutations."""
+
+    __tablename__ = "cluster_access_audit_logs"
+
+    id = Column(String(64), primary_key=True)
+    org_id = Column(String(64), nullable=True, index=True)
+    user_email = Column(String(255), nullable=False, index=True)
+    account_id = Column(String(32), nullable=False)
+    region = Column(String(64), nullable=False)
+    cluster_name = Column(String(128), nullable=False, index=True)
+    principal_arn = Column(String(512), nullable=False, default="")
+    action = Column(String(32), nullable=False)
+    policy_arn = Column(String(512), nullable=False, default="")
+    scope_type = Column(String(32), nullable=False, default="")
+    status = Column(String(32), nullable=False)
+    detail = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime, nullable=False, default=_utcnow_naive, index=True)
+
+
 def normalize_email(email: Optional[str]) -> str:
     return (email or "guest@tesserak.dev").strip().lower()
 

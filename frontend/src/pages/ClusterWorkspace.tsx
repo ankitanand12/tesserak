@@ -35,6 +35,7 @@ import {
 } from '../components/ClusterWorkspace/api';
 import ClusterDetails from './ClusterDetails';
 import { ClusterSummaryPanel } from '../components/ClusterWorkspace/Capacity';
+import { ClusterAccessBanner } from '../components/ClusterWorkspace/ClusterAccessBanner';
 import ResourceExplorer from '../components/ClusterWorkspace/ResourceExplorer';
 
 const ClusterToolbox = lazy(() => import('../components/ClusterWorkspace/ClusterToolbox'));
@@ -131,6 +132,8 @@ function Workspace({ cluster, page }: PageProps & { cluster: ClusterTarget }) {
   const directory = useClusterRead<{ clusters: ClusterTarget[] }>('/api/kubernetes/clusters');
   const fleet = directory.data?.clusters || [];
   const base = clusterApi(cluster);
+  // A cluster-side 401 means the EKS access entry is missing, not that RBAC denied you.
+  const summary = useClusterRead<Record<string, unknown>>(`${base}/summary`);
 
   const openPage = (next: PageProps['page']) => {
     const namespace = search.get('ns');
@@ -259,28 +262,51 @@ function Workspace({ cluster, page }: PageProps & { cluster: ClusterTarget }) {
         />
       </Tabs>
 
-      {page === 'overview' && <ClusterSummaryPanel cluster={cluster} revision={revision} navigate={navigate} />}
+      {page === 'overview' && (
+        <Stack spacing={2}>
+          <ClusterAccessBanner
+            cluster={cluster}
+            error={summary.error || directory.error}
+            onResolved={() => refresh((r) => r + 1)}
+          />
+          <ClusterSummaryPanel cluster={cluster} revision={revision} navigate={navigate} />
+        </Stack>
+      )}
 
       {page === 'browse' && (
-        <ResourceExplorer
-          cluster={cluster}
-          search={search}
-          revision={revision}
-          onChange={(next, replace = false) => navigate(`${workspacePath(cluster, 'browse')}?${next}`, { replace })}
-        />
+        <Stack spacing={2}>
+          <ClusterAccessBanner
+            cluster={cluster}
+            error={summary.error || directory.error}
+            onResolved={() => refresh((r) => r + 1)}
+          />
+          <ResourceExplorer
+            cluster={cluster}
+            search={search}
+            revision={revision}
+            onChange={(next, replace = false) => navigate(`${workspacePath(cluster, 'browse')}?${next}`, { replace })}
+          />
+        </Stack>
       )}
 
       {page === 'terminal' && (
-        <Suspense fallback={<LinearProgress aria-label="Loading terminal tools" />}>
-          <ClusterToolbox
+        <Stack spacing={2}>
+          <ClusterAccessBanner
             cluster={cluster}
-            base={base}
-            namespace={search.get('ns') || ''}
-            initialNode={initialNode}
-            launchIntent={terminalIntent}
-            consumeIntent={consumeTerminalIntent}
+            error={summary.error || directory.error}
+            onResolved={() => refresh((r) => r + 1)}
           />
-        </Suspense>
+          <Suspense fallback={<LinearProgress aria-label="Loading terminal tools" />}>
+            <ClusterToolbox
+              cluster={cluster}
+              base={base}
+              namespace={search.get('ns') || ''}
+              initialNode={initialNode}
+              launchIntent={terminalIntent}
+              consumeIntent={consumeTerminalIntent}
+            />
+          </Suspense>
+        </Stack>
       )}
 
       <Dialog open={createOpen} onClose={() => setCreateOpen(false)} maxWidth="md" fullWidth>

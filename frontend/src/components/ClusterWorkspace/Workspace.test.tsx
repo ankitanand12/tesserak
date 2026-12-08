@@ -2,6 +2,7 @@ import React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { clearSwrCache } from '../../utils/swrCache';
 import { ClusterSummaryPanel, KubernetesFleet } from './Capacity';
+import { ClusterAccessBanner } from './ClusterAccessBanner';
 import ResourceExplorer from './ResourceExplorer';
 import { ClusterTarget, clusterApi, workspacePath } from './api';
 
@@ -309,4 +310,161 @@ test('launches ephemeral debug container, polls until running, switches terminal
   fireEvent.click(screen.getByRole('button', { name: 'Simulate shell exited' }));
   expect(await screen.findByText('Shell exited')).toBeVisible();
   expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+});
+
+// --- EKS access entry grant flow (cluster-side 401) ---
+
+// CRA enables resetMocks, so drive the permission probe through a deterministic global.
+const canPlatformCalls: string[] = [];
+jest.mock('../../auth/AuthContext', () => ({
+  useTesserakAuth: () => ({
+    canPlatform: (scope: string) => {
+      canPlatformCalls.push(scope);
+      return (globalThis as unknown as { __tesserakCanPlatform?: (s: string) => boolean }).__tesserakCanPlatform?.(
+        scope
+      ) ?? false;
+    },
+  }),
+}));
+let canPlatformImpl: (scope: string) => boolean = () => true;
+
+const ROLE_ARN = 'arn:aws:iam::111111111111:role/TesserakRole-deloitte';
+const VIEW_POLICY = 'arn:aws:eks::aws:cluster-access-policy/AmazonEKSViewPolicy';
+const auditEntry = {
+  id: 'audit-1',
+  userEmail: 'owner@example.com',
+  action: 'grant',
+  policyArn: VIEW_POLICY,
+  status: 'succeeded',
+  detail: 'created access entry',
+  createdAt: '2026-01-01T00:00:00Z',
+};
+
+const bannerFetcher = (options: {
+  methods?: string[];
+  bodies?: unknown[];
+  entries?: Array<typeof auditEntry>;
+  grantResponse?: unknown;
+  grantStatus?: number;
+}) =>
+  jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    options.methods?.push(`${init?.method || 'GET'} ${url.split('/api/kubernetes/')[1] || url}`);
+    if (url.endsWith('/access-policies')) {
+      return respond({
+        levels: { view: { policyArn: VIEW_POLICY, description: 'Read-only cluster inspection.' } },
+        defaultLevel: 'view',
+      });
+    }
+    if (url.endsWith('/access-audit')) {
+      return respond({ entries: options.entries ?? [auditEntry] });
+    }
+    if (url.endsWith('/grant-access') && init?.method === 'POST') {
+      options.bodies?.push(JSON.parse(String(init.body)));
+      return respond(options.grantResponse ?? { granted: true, entryCreated: true, principalArn: ROLE_ARN, policyLevel: 'view' }, options.grantStatus ?? 200);
+    }
+    if (url.endsWith('/grant-access') && init?.method === 'DELETE') return respond({ revoked: true });
+    throw new Error(`Unexpected request: ${url}`);
+  });
+
+const deniedError =
+  '401 Kubernetes cluster rejected the workspace AWS IAM identity (401 Unauthorized). Grant access via EKS Access Entries or aws-auth.';
+
+const setCanManage = (allowed: boolean) => {
+  canPlatformImpl = () => allowed;
+  (globalThis as unknown as { __tesserakCanPlatform?: (s: string) => boolean }).__tesserakCanPlatform = canPlatformImpl;
+};
+
+beforeEach(() => {
+  canPlatformCalls.length = 0;
+  setCanManage(true);
+});
+
+afterEach(() => {
+  delete (globalThis as unknown as { __tesserakCanPlatform?: (s: string) => boolean }).__tesserakCanPlatform;
+});
+
+test('cluster access banner defaults to the least-privilege policy and grants it', async () => {
+  const methods: string[] = [];
+  const bodies: unknown[] = [];
+  global.fetch = bannerFetcher({ methods, bodies, entries: [] });
+
+  render(<ClusterAccessBanner cluster={cluster} error={deniedError} />);
+
+  expect(await screen.findByText('Cluster access required')).toBeVisible();
+  expect(screen.getByText('Read-Only (AmazonEKSViewPolicy)')).toBeInTheDocument();
+  expect(await screen.findByText(/Read-only cluster inspection/)).toBeInTheDocument();
+  expect(canPlatformCalls).toContain('clusters:write');
+
+  fireEvent.click(screen.getByRole('button', { name: 'Grant Cluster Access' }));
+
+  await waitFor(() => expect(bodies).toEqual([{ policyLevel: 'view' }]));
+  expect(await screen.findByText(/Created access entry for .* with view access\./)).toBeVisible();
+  expect(methods.some((m) => m === 'POST 111111111111/us-east-1/shared-name/grant-access')).toBe(true);
+});
+
+test('owner can revoke cluster access only behind the confirmation dialog', async () => {
+  const methods: string[] = [];
+  global.fetch = bannerFetcher({ methods });
+
+  render(<ClusterAccessBanner cluster={cluster} error={deniedError} />);
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Revoke Access' }));
+  const dialog = await screen.findByRole('dialog');
+  expect(within(dialog).getByText('Revoke cluster access')).toBeVisible();
+  expect(methods.some((m) => m.includes('DELETE'))).toBe(false);
+
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Revoke Cluster Access' }));
+  await waitFor(() => expect(methods.some((m) => m === 'DELETE 111111111111/us-east-1/shared-name/grant-access')).toBe(true));
+});
+
+test('CONFIG_MAP clusters get copy-pasteable aws-auth guidance instead of a grant', async () => {
+  global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/access-policies')) {
+      return respond({ levels: { view: { policyArn: VIEW_POLICY, description: 'Read-only.' } }, defaultLevel: 'view' });
+    }
+    if (url.endsWith('/access-audit')) return respond({ entries: [] });
+    if (url.endsWith('/grant-access') && init?.method === 'POST') {
+      return respond(
+        {
+          detail: {
+            message: 'Cluster uses authenticationMode CONFIG_MAP.',
+            granted: false,
+            mode: 'CONFIG_MAP',
+            principalArn: ROLE_ARN,
+            eksctlCommand: 'eksctl create iamidentitymapping --cluster shared-name --role-arn ' + ROLE_ARN,
+            awsAuthSnippet: '- rolearn: ' + ROLE_ARN,
+          },
+        },
+        409
+      );
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+
+  render(<ClusterAccessBanner cluster={cluster} error={deniedError} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Grant Cluster Access' }));
+
+  expect(await screen.findByText(/which does not support EKS access entries/)).toBeVisible();
+  expect(screen.getByText(/eksctl create iamidentitymapping/)).toBeInTheDocument();
+});
+
+test('viewers are told to ask an owner and never see grant controls', async () => {
+  setCanManage(false);
+  global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+    throw new Error(`Unexpected request: ${String(input)}`);
+  });
+
+  render(<ClusterAccessBanner cluster={cluster} error={deniedError} />);
+
+  expect(await screen.findByText('Cluster access required')).toBeVisible();
+  expect(screen.getByText(/Ask a workspace owner or admin/)).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Grant Cluster Access' })).toBeNull();
+});
+
+test('banner stays hidden when the cluster read succeeds', () => {
+  global.fetch = jest.fn();
+  render(<ClusterAccessBanner cluster={cluster} error={null} />);
+  expect(screen.queryByText('Cluster access required')).toBeNull();
 });

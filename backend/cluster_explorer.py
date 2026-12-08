@@ -35,6 +35,7 @@ from rbac_policy import (
     filter_allowed_resources,
     is_namespace_restricted,
     require_k8s_permission,
+    require_platform_permission,
     resolve_effective_permissions,
 )
 
@@ -1752,6 +1753,85 @@ async def cluster_summary(refresh: bool = False, access=Depends(get_cluster_acce
 def _require_connector(access):
     if getattr(access, "mode", "enrolled") != "connector":
         raise HTTPException(403, "Operation requires direct AWS IAM connector mode.")
+
+
+class GrantAccessRequest(BaseModel):
+    policyLevel: str = "view"
+
+
+async def _require_access_admin(request: Request) -> Any:
+    """Grant/revoke mutate AWS IAM state, so require an owner/admin in the resolved workspace."""
+    import org_context
+
+    tenant = await org_context.resolve_tenant_context(request, allow_default_email=False)
+    eff = await asyncio.to_thread(
+        resolve_effective_permissions, tenant.org_id, tenant.user_email, db=get_db()
+    )
+    require_platform_permission(eff, "clusters:write")
+    if tenant.base_role not in ("owner", "admin"):
+        raise HTTPException(403, "Granting or revoking cluster access requires the owner or admin role.")
+    return tenant
+
+
+@cluster_router.get("/access-policies")
+async def list_access_policies():
+    """Selectable EKS access tiers for the grant flow (least privilege first)."""
+    return {"levels": ca.eks_access_policy_levels(), "defaultLevel": "view"}
+
+
+@cluster_router.post("/grant-access")
+async def grant_cluster_access(
+    account_id: str, region: str, cluster_name: str, body: GrantAccessRequest, request: Request
+):
+    tenant = await _require_access_admin(request)
+    result = await ca.grant_connector_eks_access(
+        tenant.user_email,
+        account_id,
+        region,
+        cluster_name,
+        body.policyLevel,
+        org_id=tenant.org_id,
+    )
+    await _invalidate_explorer_caches(account_id, region, cluster_name)
+    return result
+
+
+@cluster_router.delete("/grant-access")
+async def revoke_cluster_access(account_id: str, region: str, cluster_name: str, request: Request):
+    tenant = await _require_access_admin(request)
+    result = await ca.revoke_connector_eks_access(
+        tenant.user_email, account_id, region, cluster_name, org_id=tenant.org_id
+    )
+    await _invalidate_explorer_caches(account_id, region, cluster_name)
+    return result
+
+
+@cluster_router.get("/access-audit")
+async def cluster_access_audit(account_id: str, region: str, cluster_name: str, request: Request):
+    import org_context
+
+    tenant = await org_context.resolve_tenant_context(request, allow_default_email=False)
+    entries = await ca.list_cluster_access_audit(account_id, region, cluster_name, org_id=tenant.org_id)
+    return {"entries": entries}
+
+
+async def _invalidate_explorer_caches(account_id: str, region: str, cluster_name: str) -> None:
+    cache = get_cache()
+    arn = f"arn:aws:eks:{region}:{account_id}:cluster/{cluster_name}"
+    for prefix in (f"ce:list:{arn}:", f"ce:summary:{arn}:", f"ce:node:{arn}:"):
+        await cache.delete_prefix(prefix)
+    for k in [k for k in list(_SUMMARY_CACHE.keys()) if isinstance(k, tuple) and len(k) >= 2 and k[1] == arn]:
+        _SUMMARY_CACHE.pop(k, None)
+    for k in [k for k in list(_CONNECTOR_NODE_CACHE.keys()) if isinstance(k, tuple) and k and k[0] == arn]:
+        _CONNECTOR_NODE_CACHE.pop(k, None)
+    try:
+        short_arn = _short_hash(arn)
+        with get_db().session_scope() as session:
+            session.query(MetadataCacheRecord).filter(
+                MetadataCacheRecord.cache_key.like(f"k8s_summary::{short_arn}::%")
+            ).delete(synchronize_session=False)
+    except Exception:
+        pass
 
 
 class CordonRequest(BaseModel):

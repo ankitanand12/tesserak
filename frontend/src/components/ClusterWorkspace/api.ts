@@ -31,11 +31,14 @@ export function withQuery(path: string, values: Record<string, string | undefine
 
 export class ApiError extends Error {
   readonly status: number;
+  /** Parsed JSON body, when the server returned one, so callers can read structured details. */
+  readonly payload: unknown;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, payload?: unknown) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.payload = payload;
   }
 }
 
@@ -44,16 +47,18 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (!response.ok) {
     const body = await response.text();
     let detail = '';
+    let payload: unknown;
     if (response.headers.get('content-type')?.includes('application/json')) {
       try {
         const error = JSON.parse(body);
+        payload = error;
         if (typeof error.detail === 'string') detail = error.detail;
         else if (typeof error.detail?.message === 'string') detail = error.detail.message;
       } catch {
         detail = body.trim();
       }
     }
-    throw new ApiError(response.status, `${response.status} ${detail || response.statusText || 'Request failed'}`);
+    throw new ApiError(response.status, `${response.status} ${detail || response.statusText || 'Request failed'}`, payload);
   }
   if (response.status === 204) return undefined as T;
   return response.json();
