@@ -1763,7 +1763,9 @@ async def _require_access_admin(request: Request) -> Any:
     """Grant/revoke mutate the shared workspace connector role, so only the workspace owner may.
 
     A non-owner would otherwise be able to downgrade or revoke the very access entry that
-    keeps write/`exec`/Terminal working for `owner` and `operator` members.
+    keeps write/`exec`/Terminal working for `owner` and `operator` members. The live
+    `/access-status` read shares this gate so an owner sees the same tier the UI lets them
+    change, and so the status payload never leaks the connector's principal to a member.
     """
     import org_context
 
@@ -1775,6 +1777,20 @@ async def _require_access_admin(request: Request) -> Any:
     if tenant.base_role != "owner":
         raise HTTPException(403, "Granting or revoking cluster access requires the workspace owner role.")
     return tenant
+
+
+@cluster_router.get("/access-status")
+async def cluster_access_status(account_id: str, region: str, cluster_name: str, request: Request):
+    """Live view of the connector role's EKS access entry for the Cluster Details panel.
+
+    Deliberately independent of a failing request: `ClusterAccessBanner` only appears once
+    access is already broken, so this is how an owner inspects or re-tiers the grant while
+    the cluster still answers `200 OK`.
+    """
+    tenant = await _require_access_admin(request)
+    return await ca.get_connector_eks_access_status(
+        tenant.user_email, account_id, region, cluster_name, org_id=tenant.org_id
+    )
 
 
 @cluster_router.get("/access-policies")

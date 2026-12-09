@@ -18,9 +18,27 @@ jest.mock(
   { virtual: true }
 );
 
+// Driven through globals because CRA resets mocks between tests and the Observability &
+// Access panel gates on the workspace role (`ClusterAccessPanel` is owner-only).
+const setAccessRole = (baseRole?: string) => {
+  if (baseRole === undefined) {
+    delete (globalThis as unknown as { __tesserakBaseRole?: string }).__tesserakBaseRole;
+  } else {
+    (globalThis as unknown as { __tesserakBaseRole?: string }).__tesserakBaseRole = baseRole;
+  }
+};
+
 jest.mock('../auth/AuthContext', () => ({
   useTesserakAuth: () => ({
     userEmail: 'test@tesserak.dev',
+    canPlatform: () => true,
+    activeOrg: {
+      id: 'org-1',
+      slug: 'test-org',
+      name: 'Test Org',
+      isPersonal: false,
+      baseRole: (globalThis as unknown as { __tesserakBaseRole?: string }).__tesserakBaseRole ?? 'owner',
+    },
   }),
 }));
 
@@ -300,15 +318,38 @@ describe('ClusterDetails page', () => {
     clearSwrCache();
     mockNavigate.mockReset();
     localStorage.clear();
+    setAccessRole('owner');
   });
 
   afterEach(() => {
     jest.restoreAllMocks();
+    setAccessRole(undefined);
   });
 
   test('renders AWS EKS control plane, compute, networking, observability, history, and tags tabs', async () => {
     const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/access-status')) {
+        return {
+          ok: true,
+          json: async () => ({
+            available: true,
+            supported: true,
+            reason: '',
+            authMode: 'API_AND_CONFIG_MAP',
+            principalArn: 'arn:aws:iam::162655485574:role/tesserak-eks-role',
+            entryExists: true,
+            currentLevel: 'cluster_admin',
+            associatedPolicyArns: ['arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy'],
+            levels: {},
+            eksctlCommand: '',
+            awsAuthSnippet: '',
+          }),
+        } as Response;
+      }
+      if (url.endsWith('/access-audit')) {
+        return { ok: true, json: async () => ({ entries: [] }) } as Response;
+      }
       if (url.endsWith('/clusters/tesserak/sync') && init?.method === 'POST') {
         return {
           ok: true,
@@ -422,6 +463,13 @@ describe('ClusterDetails page', () => {
     expect(
       screen.getByText('https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B716D3041E')
     ).toBeInTheDocument();
+    // Owners manage the connector's EKS access entry here, while access still works.
+    await waitFor(() => {
+      expect(screen.getByText('Connector EKS Access')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('cluster-access-level')).toHaveTextContent('Cluster Admin');
+    expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith('/access-status'))).toBe(true);
+
 
     // Update & State History tab (tab 4)
     fireEvent.click(screen.getByRole('tab', { name: /Update & State History/i }));
@@ -438,6 +486,90 @@ describe('ClusterDetails page', () => {
     await waitFor(() => {
       expect(screen.getByText('Synchronized "tesserak" with live AWS EKS state.')).toBeInTheDocument();
     });
+  });
+
+  // The access entry is shared by every workspace member, so a member must not even be
+  // offered the control — nor trigger the reads that would reveal the connector's principal.
+  test('non-owners see no connector access controls in Observability & Access', async () => {
+    setAccessRole('admin');
+    const accessRequests: string[] = [];
+    global.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/access-status') || url.endsWith('/access-audit')) accessRequests.push(url);
+      if (url.endsWith('/clusters/tesserak')) {
+        return { ok: true, json: async () => sampleClusterDetail } as Response;
+      }
+      return { ok: false, status: 404, json: async () => ({}), text: async () => '' } as Response;
+    }) as any;
+
+    render(<ClusterDetails />);
+    await waitFor(() => {
+      expect(screen.getByText('arn:aws:eks:us-east-1:162655485574:cluster/tesserak')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: /Observability & Access/i }));
+
+    // The tab still renders its own content for everyone.
+    expect(screen.getByText('API_AND_CONFIG_MAP')).toBeInTheDocument();
+    expect(screen.queryByText('Connector EKS Access')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Update Access|Grant Access|Revoke Access/ })).toBeNull();
+    expect(accessRequests).toEqual([]);
+  });
+
+  // ClusterDetails rebuilds the `cluster` prop as a fresh literal on every render, so an
+  // effect keyed on that object would refetch on any unrelated page re-render.
+  test('parent re-renders do not refetch the connector access status', async () => {
+    const statusCalls: string[] = [];
+    global.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/access-status')) {
+        statusCalls.push(url);
+        return {
+          ok: true,
+          json: async () => ({
+            available: true,
+            supported: true,
+            reason: '',
+            authMode: 'API_AND_CONFIG_MAP',
+            principalArn: 'arn:aws:iam::162655485574:role/tesserak-eks-role',
+            entryExists: true,
+            currentLevel: 'cluster_admin',
+            associatedPolicyArns: ['arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy'],
+            levels: {},
+            eksctlCommand: '',
+            awsAuthSnippet: '',
+          }),
+        } as Response;
+      }
+      if (url.endsWith('/access-audit')) {
+        return { ok: true, json: async () => ({ entries: [] }) } as Response;
+      }
+      if (url.endsWith('/clusters/tesserak/sync') && init?.method === 'POST') {
+        return { ok: true, json: async () => ({ message: 'Cluster synced' }) } as Response;
+      }
+      if (url.endsWith('/clusters/tesserak')) {
+        return { ok: true, json: async () => sampleClusterDetail } as Response;
+      }
+      return { ok: false, status: 404, json: async () => ({}), text: async () => '' } as Response;
+    }) as any;
+
+    render(<ClusterDetails />);
+    await waitFor(() => {
+      expect(screen.getByText('arn:aws:eks:us-east-1:162655485574:cluster/tesserak')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('tab', { name: /Observability & Access/i }));
+    await waitFor(() => expect(screen.getByText('Connector EKS Access')).toBeInTheDocument());
+    const afterMount = statusCalls.length;
+    expect(afterMount).toBe(1);
+
+    // `Sync AWS State` re-renders the page without leaving the Observability & Access tab.
+    fireEvent.click(screen.getByRole('button', { name: /Sync AWS State/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Synchronized "tesserak" with live AWS EKS state\./)).toBeInTheDocument();
+    });
+
+    expect(statusCalls.length).toBe(afterMount);
+    expect(screen.getByText('Connector EKS Access')).toBeInTheDocument();
   });
 
   test('opens clickable Node Inspector with Instance ID, 10 pods per page pagination, and Raw JSON view', async () => {

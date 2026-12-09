@@ -681,6 +681,172 @@ class OwnerOnlyGrantRouteTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 403, response.text)
 
 
+class AccessStatusTests(unittest.IsolatedAsyncioTestCase):
+    """`GET .../access-status` backs the owner-only Cluster Details panel.
+
+    It runs on every open *while access already works*, so unlike grant/revoke it must
+    never raise for a cluster that simply cannot hold an access entry.
+    """
+
+    def setUp(self):
+        self.eks = MagicMock(name="eks")
+        self.conn = MagicMock(name="connection")
+        self.conn.role_arn = ROLE_ARN
+        self.conn.auth_method = "oidc_role"
+        self.conn.region = REGION
+        self.enter(patch.dict(os.environ, {}, clear=False))
+        os.environ.pop("TESSERAK_CLUSTER_ACCESS_FILE", None)
+        self.enter(patch.object(ca, "_CONNECTOR_MANAGER", MagicMock(
+            get_connection_for_account=AsyncMock(return_value=self.conn))))
+        self.enter(patch.object(ca, "_describe_eks_cluster_cached", return_value={
+            "accessConfig": {"authenticationMode": "API_AND_CONFIG_MAP"}}))
+        self.enter(patch.object(ca, "_eks_client_for", return_value=self.eks))
+        self.audit = []
+        self.enter(patch.object(
+            ca, "_record_cluster_access_audit",
+            side_effect=lambda **kwargs: self.audit.append(kwargs)))
+
+    def enter(self, context):
+        result = context.start()
+        self.addCleanup(context.stop)
+        return result
+
+    async def status(self):
+        return await ca.get_connector_eks_access_status(
+            "owner@example.com", ACCOUNT, REGION, NAME, org_id=ORG_ID
+        )
+
+    async def test_reports_the_tier_actually_associated_with_the_entry(self):
+        self.eks.list_associated_access_policies.return_value = {
+            "accessPolicies": [{"policyArn": ca.EKS_ACCESS_POLICY_LEVELS["cluster_admin"]}]
+        }
+        result = await self.status()
+        self.assertTrue(result["available"])
+        self.assertTrue(result["supported"])
+        self.assertEqual(result["authMode"], "API_AND_CONFIG_MAP")
+        self.assertEqual(result["entryExists"], True)
+        self.assertEqual(result["currentLevel"], "cluster_admin")
+        self.assertEqual(result["associatedPolicyArns"], [ca.EKS_ACCESS_POLICY_LEVELS["cluster_admin"]])
+        self.assertEqual(result["principalArn"], ROLE_ARN)
+
+    async def test_a_third_party_policy_alone_leaves_the_tier_unnamed(self):
+        self.eks.list_associated_access_policies.return_value = {
+            "accessPolicies": [{"policyArn": "arn:aws:eks::aws:cluster-access-policy/SomeVendorPolicy"}]
+        }
+        result = await self.status()
+        self.assertEqual(result["entryExists"], True)
+        self.assertIsNone(result["currentLevel"])
+
+    async def test_absent_entry_is_reported_as_not_granted(self):
+        self.eks.list_associated_access_policies.side_effect = client_error("ResourceNotFoundException")
+        result = await self.status()
+        self.assertEqual(result["entryExists"], False)
+        self.assertIsNone(result["currentLevel"])
+        self.assertEqual(result["associatedPolicyArns"], [])
+
+    async def test_an_unreadable_policy_list_reports_unknown_rather_than_failing(self):
+        # A least-privilege connector may be denied `eks:ListAssociatedAccessPolicies`;
+        # that is "tier unknown", not "no entry", and must not break the whole panel.
+        self.eks.list_associated_access_policies.side_effect = client_error("AccessDeniedException")
+        result = await self.status()
+        self.assertIsNone(result["entryExists"])
+        self.assertIn("cannot read its own EKS access policies", result["reason"])
+
+    async def test_status_is_a_pure_read_that_never_mutates_or_audits(self):
+        self.eks.list_associated_access_policies.return_value = {"accessPolicies": []}
+        result = await self.status()
+        self.assertEqual(result["entryExists"], True)
+        self.eks.create_access_entry.assert_not_called()
+        self.eks.associate_access_policy.assert_not_called()
+        self.eks.disassociate_access_policy.assert_not_called()
+        self.eks.delete_access_entry.assert_not_called()
+        self.assertEqual(self.audit, [])
+
+    async def test_config_map_clusters_come_back_unsupported_with_remediation(self):
+        # The owner should see what to run without first triggering a failed grant.
+        with patch.object(ca, "_describe_eks_cluster_cached", return_value={
+                "accessConfig": {"authenticationMode": "CONFIG_MAP"}}):
+            result = await self.status()
+        self.assertTrue(result["available"])
+        self.assertFalse(result["supported"])
+        self.assertEqual(result["authMode"], "CONFIG_MAP")
+        self.assertIn("eksctl create iamidentitymapping", result["eksctlCommand"])
+        self.assertIn("kube-system/aws-auth", result["reason"])
+        self.eks.list_associated_access_policies.assert_not_called()
+
+    async def test_iam_user_principal_is_available_but_cannot_use_access_entries(self):
+        self.conn.role_arn = f"arn:aws:iam::{ACCOUNT}:user/tesserak-user"
+        result = await self.status()
+        self.assertTrue(result["available"])
+        self.assertFalse(result["supported"])
+        self.assertIn("mapUsers", result["reason"])
+        self.eks.list_associated_access_policies.assert_not_called()
+
+    async def test_delegated_read_only_mode_reports_unavailable_instead_of_raising(self):
+        with patch.dict(os.environ, {"TESSERAK_CLUSTER_ACCESS_FILE": "/enrolled/x.json"}):
+            result = await self.status()
+        self.assertFalse(result["available"])
+        self.assertFalse(result["supported"])
+
+    async def test_missing_connector_reports_unavailable_instead_of_raising(self):
+        with patch.object(ca, "_CONNECTOR_MANAGER", MagicMock(
+                get_connection_for_account=AsyncMock(return_value=None))):
+            result = await self.status()
+        self.assertFalse(result["available"])
+
+    async def test_invalid_cluster_target_is_still_rejected(self):
+        with self.assertRaises(HTTPException) as ctx:
+            await ca.get_connector_eks_access_status(
+                "owner@example.com", "not-an-account", REGION, NAME, org_id=ORG_ID
+            )
+        self.assertEqual(ctx.exception.status_code, 400)
+
+
+class AccessStatusRouteTests(unittest.TestCase):
+    """The status read exposes the connector's principal and tier, so it fails closed too."""
+
+    def _tenant(self, base_role):
+        import org_context
+
+        return org_context.TenantContext(
+            user_email="member@example.com",
+            org_id=ORG_ID,
+            org_slug="deloitte",
+            org_name="Deloitte",
+            account_type="organization",
+            base_role=base_role,
+            is_personal=False,
+        )
+
+    def _call(self, base_role):
+        import cluster_explorer as explorer
+        import org_context
+
+        app = FastAPI()
+        app.include_router(explorer.router)
+        client = TestClient(app)
+        status_mock = AsyncMock(return_value={"available": True, "supported": True})
+        with patch.object(org_context, "resolve_tenant_context", AsyncMock(return_value=self._tenant(base_role))), \
+             patch.object(explorer, "resolve_effective_permissions", MagicMock(return_value={"clusters:write"})), \
+             patch.object(explorer, "require_platform_permission", MagicMock(return_value=None)), \
+             patch.object(ca, "get_connector_eks_access_status", status_mock), \
+             patch.object(explorer, "get_db", MagicMock()):
+            response = client.get(f"/api/kubernetes/{ACCOUNT}/{REGION}/{NAME}/access-status")
+        return response, status_mock
+
+    def test_owner_reads_the_live_access_status(self):
+        response, status_mock = self._call("owner")
+        self.assertEqual(response.status_code, 200, response.text)
+        status_mock.assert_awaited_once()
+
+    def test_non_owners_cannot_read_the_access_status(self):
+        for base_role in ("admin", "operator", "viewer"):
+            with self.subTest(base_role=base_role):
+                response, status_mock = self._call(base_role)
+                self.assertEqual(response.status_code, 403, response.text)
+                status_mock.assert_not_awaited()
+
+
 
 
 def _ca_cert_data_b64():

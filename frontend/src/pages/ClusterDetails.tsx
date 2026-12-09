@@ -81,6 +81,7 @@ import { NumericCountField } from '../components/CreateCluster/NumericCountField
 import { Perspective3DCard } from '../components/Perspective3DCard';
 import { apiUrl } from '../config/api';
 import { withQuery, workspacePath } from '../components/ClusterWorkspace/api';
+import { ClusterAccessPanel } from '../components/ClusterWorkspace/ClusterAccessPanel';
 import { fetchWithSwr, invalidateSwrCache, readSwrCache } from '../utils/swrCache';
 
 interface ClusterDetailResponse {
@@ -1694,6 +1695,11 @@ export const ClusterDetails: React.FC = () => {
                   value={c?.certificateAuthority ? `${c.certificateAuthority.slice(0, 36)}...` : '—'}
                   copyValue={c?.certificateAuthority}
                 />
+                {detail?.accountId && detail.region && !detail.awsMissing && (
+                  <ClusterAccessPanel
+                    cluster={{ accountId: detail.accountId, region: detail.region, name: detail.name }}
+                  />
+                )}
               </Grid>
             </Grid>
           )}

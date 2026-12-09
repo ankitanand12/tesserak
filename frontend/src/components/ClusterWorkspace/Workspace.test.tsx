@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { clearSwrCache } from '../../utils/swrCache';
 import { ClusterSummaryPanel, KubernetesFleet } from './Capacity';
 import { ClusterAccessBanner } from './ClusterAccessBanner';
+import { ClusterAccessPanel } from './ClusterAccessPanel';
 import ResourceExplorer from './ResourceExplorer';
 import { ClusterTarget, clusterApi, workspacePath } from './api';
 
@@ -512,4 +513,160 @@ test('banner stays hidden when the cluster read succeeds', () => {
   global.fetch = jest.fn();
   render(<ClusterAccessBanner cluster={cluster} error={null} />);
   expect(screen.queryByText('Cluster access required')).toBeNull();
+});
+
+// --- Owner-only Cluster Details panel (works while access is healthy) ---
+
+const accessStatus = (overrides: Record<string, unknown> = {}) => ({
+  available: true,
+  supported: true,
+  reason: '',
+  authMode: 'API_AND_CONFIG_MAP',
+  principalArn: ROLE_ARN,
+  entryExists: true,
+  currentLevel: 'cluster_admin',
+  associatedPolicyArns: [VIEW_POLICY],
+  levels: { view: { policyArn: VIEW_POLICY, description: 'Read-only cluster inspection.' } },
+  eksctlCommand: '',
+  awsAuthSnippet: '',
+  ...overrides,
+});
+
+const panelFetcher = (options: {
+  status?: Record<string, unknown>;
+  methods?: string[];
+  bodies?: unknown[];
+  entries?: Array<typeof auditEntry>;
+} = {}) =>
+  jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    options.methods?.push(`${init?.method || 'GET'} ${url.split('/api/kubernetes/')[1] || url}`);
+    if (url.endsWith('/access-status')) return respond(options.status ?? accessStatus());
+    if (url.endsWith('/access-audit')) return respond({ entries: options.entries ?? [] });
+    if (url.endsWith('/grant-access') && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      options.bodies?.push(body);
+      return respond({ granted: true, entryCreated: false, principalArn: ROLE_ARN, policyLevel: body.policyLevel });
+    }
+    if (url.endsWith('/grant-access') && init?.method === 'DELETE') return respond({ revoked: true });
+    throw new Error(`Unexpected request: ${url}`);
+  });
+
+// The panel is the only place an owner can act while access answers 200, so it must
+// preselect the live tier and refuse to re-send a tier that is already in place.
+test('owner panel reports the live tier, preselects it and disables a no-op update', async () => {
+  global.fetch = panelFetcher();
+
+  render(<ClusterAccessPanel cluster={cluster} />);
+
+  expect(await screen.findByText('Connector EKS Access')).toBeVisible();
+  expect(screen.getByTestId('cluster-access-level')).toHaveTextContent('Cluster Admin');
+  expect(screen.getByText(ROLE_ARN)).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Update Access' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Revoke Access' })).toBeEnabled();
+});
+
+test('owner panel downgrades an existing grant to a lower tier', async () => {
+  const methods: string[] = [];
+  const bodies: unknown[] = [];
+  global.fetch = panelFetcher({ methods, bodies, status: accessStatus({ currentLevel: 'cluster_admin' }) });
+
+  render(<ClusterAccessPanel cluster={cluster} />);
+  await screen.findByText('Connector EKS Access');
+
+  fireEvent.mouseDown(screen.getByLabelText('Access policy'));
+  fireEvent.click(await screen.findByRole('option', { name: /Read-Only \(AmazonEKSViewPolicy\)/ }));
+
+  const update = await screen.findByRole('button', { name: 'Update Access' });
+  await waitFor(() => expect(update).toBeEnabled());
+  fireEvent.click(update);
+
+  await waitFor(() => expect(bodies).toEqual([{ policyLevel: 'view' }]));
+  expect(methods.some((m) => m === 'POST 111111111111/us-east-1/shared-name/grant-access')).toBe(true);
+});
+
+test('owner panel grants from a clean slate and offers no revoke while nothing exists', async () => {
+  const bodies: unknown[] = [];
+  global.fetch = panelFetcher({
+    bodies,
+    status: accessStatus({ entryExists: false, currentLevel: null, associatedPolicyArns: [] }),
+  });
+
+  render(<ClusterAccessPanel cluster={cluster} />);
+
+  expect(await screen.findByText('Connector EKS Access')).toBeVisible();
+  expect(screen.getByTestId('cluster-access-level')).toHaveTextContent('Not granted');
+  expect(screen.queryByRole('button', { name: 'Revoke Access' })).toBeNull();
+
+  const grant = await screen.findByRole('button', { name: 'Grant Access' });
+  await waitFor(() => expect(grant).toBeEnabled());
+  fireEvent.click(grant);
+
+  await waitFor(() => expect(bodies).toEqual([{ policyLevel: 'view' }]));
+});
+
+test('owner panel revokes only behind the confirmation dialog and re-reads the status', async () => {
+  const methods: string[] = [];
+  global.fetch = panelFetcher({ methods });
+
+  render(<ClusterAccessPanel cluster={cluster} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Revoke Access' }));
+
+  const dialog = await screen.findByRole('dialog');
+  expect(within(dialog).getByText('Revoke cluster access')).toBeVisible();
+  expect(methods.some((m) => m.includes('DELETE'))).toBe(false);
+
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Revoke Cluster Access' }));
+  await waitFor(() =>
+    expect(methods.some((m) => m === 'DELETE 111111111111/us-east-1/shared-name/grant-access')).toBe(true)
+  );
+});
+
+test('panel surfaces the aws-auth remediation for CONFIG_MAP clusters without a grant attempt', async () => {
+  const methods: string[] = [];
+  global.fetch = panelFetcher({
+    methods,
+    status: accessStatus({
+      supported: false,
+      authMode: 'CONFIG_MAP',
+      entryExists: null,
+      currentLevel: null,
+      associatedPolicyArns: [],
+      eksctlCommand: 'eksctl create iamidentitymapping --cluster shared-name --role-arn ' + ROLE_ARN,
+      awsAuthSnippet: '- rolearn: ' + ROLE_ARN,
+    }),
+  });
+
+  render(<ClusterAccessPanel cluster={cluster} />);
+
+  expect(await screen.findByText('Connector EKS Access')).toBeVisible();
+  expect(screen.getByTestId('cluster-access-level')).toHaveTextContent('CONFIG_MAP');
+  expect(screen.getByText(/which does not support EKS access entries/)).toBeVisible();
+  expect(screen.getByText(/eksctl create iamidentitymapping/)).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /Access$/ })).toBeNull();
+  expect(methods.filter((m) => m.includes('grant-access'))).toEqual([]);
+});
+
+test('panel stays out of the way in delegated read-only deployments', async () => {
+  global.fetch = panelFetcher({ status: accessStatus({ available: false, supported: false }) });
+
+  render(<ClusterAccessPanel cluster={cluster} />);
+
+  await waitFor(() => expect(global.fetch).toHaveBeenCalled());
+  expect(screen.queryByText('Connector EKS Access')).toBeNull();
+  expect(screen.queryByRole('button', { name: /Access$/ })).toBeNull();
+});
+
+// A member must not see a control they cannot use, and must not even trigger the reads
+// that would reveal the connector's principal and tier.
+test.each(['admin', 'operator', 'viewer'])('panel renders nothing and issues no requests for %s', async (baseRole) => {
+  setBaseRole(baseRole);
+  global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+    throw new Error(`Unexpected request: ${String(input)}`);
+  });
+
+  const { container } = render(<ClusterAccessPanel cluster={cluster} />);
+
+  expect(container).toBeEmptyDOMElement();
+  expect(global.fetch).not.toHaveBeenCalled();
 });

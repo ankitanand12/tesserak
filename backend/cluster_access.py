@@ -1438,6 +1438,12 @@ EKS_ACCESS_POLICY_DESCRIPTIONS = {
 }
 EKS_ACCESS_SCOPE_TYPE = "cluster"
 _EKS_SUPPORTED_AUTH_MODES = ("API", "API_AND_CONFIG_MAP")
+# Reverse map, so a live `list_associated_access_policies` result can be reported as the
+# tier it corresponds to instead of a bare ARN the owner has to decode by hand.
+_EKS_POLICY_LEVEL_BY_ARN = {arn: level for level, arn in EKS_ACCESS_POLICY_LEVELS.items()}
+# A connector is free to hold narrower IAM rights than the read it is asked for; those
+# codes mean "tier unknown", never "no access entry".
+_EKS_ACCESS_READ_DENIED_CODES = ("AccessDeniedException", "ForbiddenException", "UnauthorizedException")
 _IAM_USER_ARN_RE = re.compile(r"^arn:aws[a-z\-]*:iam::[0-9]{12}:user/", re.IGNORECASE)
 
 
@@ -1806,3 +1812,113 @@ async def list_cluster_access_audit(
             ]
 
     return await asyncio.to_thread(_read)
+
+
+async def get_connector_eks_access_status(
+    user_email: str,
+    account_id: str,
+    region: str,
+    cluster_name: str,
+    org_id: Optional[str] = None,
+) -> dict:
+    """Report the connector role's current EKS access entry without mutating anything.
+
+    Unlike `grant_connector_eks_access`, this read backs a panel that Cluster Details
+    renders on every open for a workspace owner *while access already works*, so it stays
+    total rather than raising: clusters whose authentication cannot use access entries
+    (`CONFIG_MAP`), IAM user principals, and deployments without provisioning rights
+    answer with `available`/`supported` flags, and a connector too narrow to read its own
+    access policies reports `entryExists: None` instead of failing the whole panel.
+    """
+    _target_arn(account_id, region, cluster_name)
+    try:
+        conn, principal_arn, ctx = await _resolve_grant_context(
+            user_email, account_id, region, cluster_name, org_id
+        )
+    except HTTPException as exc:
+        # 403 => nothing to provision here at all (delegated read-only deployment, or no
+        # connector for the account): the panel should stay out of the way entirely.
+        # 422 => a real principal problem the owner should read, e.g. an IAM user that
+        # needs `mapUsers` rather than an access entry.
+        unavailable = exc.status_code == 403
+        return {
+            "available": not unavailable,
+            "supported": False,
+            "reason": str(exc.detail or ""),
+            "authMode": "",
+            "principalArn": "",
+            "entryExists": None,
+            "currentLevel": None,
+            "associatedPolicyArns": [],
+            "levels": {} if unavailable else eks_access_policy_levels(),
+            "eksctlCommand": "",
+            "awsAuthSnippet": "",
+        }
+
+    auth_mode = ctx["auth_mode"]
+    status = {
+        "available": True,
+        "supported": auth_mode in _EKS_SUPPORTED_AUTH_MODES,
+        "reason": "",
+        "authMode": auth_mode,
+        "principalArn": principal_arn,
+        "entryExists": None,
+        "currentLevel": None,
+        "associatedPolicyArns": [],
+        "levels": eks_access_policy_levels(),
+        "eksctlCommand": "",
+        "awsAuthSnippet": "",
+    }
+    if not status["supported"]:
+        # Hand back the remediation up front: an owner inspecting a CONFIG_MAP cluster
+        # should not have to trigger a failed grant to learn what to run.
+        status["reason"] = (
+            f"Cluster '{cluster_name}' uses authenticationMode '{auth_mode}', which does not "
+            "support EKS access entries. Map the workspace IAM role in kube-system/aws-auth instead."
+        )
+        status["eksctlCommand"] = _eksctl_command(cluster_name, region, principal_arn)
+        status["awsAuthSnippet"] = _aws_auth_snippet(cluster_name, principal_arn)
+        return status
+
+    eks = await asyncio.to_thread(_eks_client_for, conn, region)
+
+    def _read() -> dict:
+        try:
+            associated = eks.list_associated_access_policies(
+                clusterName=cluster_name, principalArn=principal_arn
+            ).get("accessPolicies", [])
+        except ClientError as exc:
+            code = str(exc.response.get("Error", {}).get("Code", "") or "")
+            if code == "ResourceNotFoundException":
+                return {"entryExists": False, "arns": [], "readable": True}
+            if code in _EKS_ACCESS_READ_DENIED_CODES:
+                return {"entryExists": None, "arns": [], "readable": False}
+            raise
+        return {
+            "entryExists": True,
+            "arns": [str(entry.get("policyArn") or "") for entry in associated],
+            "readable": True,
+        }
+
+    try:
+        snapshot = await asyncio.to_thread(_read)
+    except ClientError as exc:
+        detail = exc.response.get("Error", {}).get("Message") or str(exc)
+        raise HTTPException(502, f"AWS EKS rejected the access status read: {detail}") from None
+
+    arns = [arn for arn in snapshot["arns"] if arn]
+    status["entryExists"] = snapshot["entryExists"]
+    status["associatedPolicyArns"] = arns
+    for arn in arns:
+        level = _EKS_POLICY_LEVEL_BY_ARN.get(arn)
+        if level:
+            # A Tesserak-managed tier names the grant; any third-party policy sharing the
+            # entry is listed in `associatedPolicyArns` but does not define the tier.
+            status["currentLevel"] = level
+            break
+    if not snapshot["readable"]:
+        status["reason"] = (
+            "The workspace connector cannot read its own EKS access policies, so the current "
+            "tier is unknown. Granting a tier still replaces any Tesserak-managed grant."
+        )
+    return status
