@@ -446,7 +446,13 @@ def import_org_bundle(
         owner_email or bundle.get("exportedBy") or org_meta.get("createdBy")
     )
 
-    from connections import VALID_AUTH_METHODS, build_synthetic_access_key, is_host_role_enabled
+    from connections import (
+        VALID_AUTH_METHODS,
+        build_synthetic_access_key,
+        is_host_role_enabled,
+        ConnectionManager,
+        extract_account_id_from_role_arn,
+    )
 
     aws_items = list(data.get("awsConnections") or [])
     int_items = list(data.get("integrations") or [])
@@ -529,6 +535,65 @@ def import_org_bundle(
         tok = org_fernet.encrypt(plaintext.encode("utf-8")).decode("ascii")
         return f"enc:v2:{tok}"
 
+    # Enforce the global one-connector-per-AWS-account rule on import, BEFORE the import
+    # transaction opens (reusing _find_account_conflict_sync so the rule matches the
+    # create/update path exactly). import_org_bundle runs in a worker thread via
+    # asyncio.to_thread at the endpoint, so ConnectionManager._create_lock does not apply
+    # here and there is no DB unique index; a concurrent create racing this import is a
+    # documented best-effort residual (imports are rare admin actions). Conflicting
+    # connectors are skipped and reported, not fatal.
+    #
+    # The resolved account is computed once per item and reused for both the conflict check
+    # and the stored account_id column, so a connector whose account comes only from roleArn
+    # is persisted (and stays visible to future uniqueness checks) rather than stored NULL.
+    mgr = ConnectionManager("connections", db=db_mgr)
+    seen_in_bundle: set[tuple[str, str]] = set()
+    resolved_accounts: List[Optional[str]] = [None] * len(aws_items)
+    skip_reasons: List[Optional[str]] = [None] * len(aws_items)
+    skipped: List[Dict[str, Optional[str]]] = []
+    for idx, item in enumerate(aws_items):
+        conn_type = (item.get("type") or "aws").strip()
+        role_arn = (item.get("roleArn") or "").strip() or None
+        resolved = (item.get("accountId") or "").strip() or extract_account_id_from_role_arn(role_arn)
+        resolved_accounts[idx] = resolved
+        if not resolved:
+            # Allow unresolvable accounts (no accountId and no roleArn). Rejecting these
+            # would break legacy bundles and test_multitenant_orgs, which imports a
+            # connector with neither. Never add an empty resolved to seen_in_bundle.
+            continue
+        # Key by (type, account) to mirror the (account_id, type) scoping the DB check uses,
+        # so intra-bundle dedup stays consistent with the cross-workspace check. Mark the
+        # account as seen BEFORE the conflict check so it is conflict-checked exactly once:
+        # a later item carrying the same account is a bundle duplicate regardless of whether
+        # this first occurrence imported or was skipped (otherwise an already-connected
+        # account listed twice would be reported as already_connected twice).
+        if (conn_type, resolved) in seen_in_bundle:
+            skip_reasons[idx] = "duplicate_in_bundle"
+            skipped.append(
+                {
+                    "accountName": item.get("accountName") or "AWS Account",
+                    "accountId": resolved,
+                    "reason": "duplicate_in_bundle",
+                }
+            )
+            continue
+        seen_in_bundle.add((conn_type, resolved))
+        # org_id=None → any row with this account conflicts ("taken anywhere"). No
+        # self_access_key / exclude_connection_id, so the identical-credential short-circuit
+        # never fires and the check is purely "is this account already connected?". The
+        # report copies only the bundle item's own name/account — never the holding
+        # workspace's org id/name or the conflicting connector id (non-leaking).
+        conflict = mgr._find_account_conflict_sync(resolved, None, resolved_owner, connection_type=conn_type)
+        if conflict is not None:
+            skip_reasons[idx] = "already_connected"
+            skipped.append(
+                {
+                    "accountName": item.get("accountName") or "AWS Account",
+                    "accountId": resolved,
+                    "reason": "already_connected",
+                }
+            )
+
     with db_mgr.session_scope() as session:
         if target_slug is not None and target_slug.strip():
             candidate_slug = _slugify_org_label(target_slug)
@@ -590,12 +655,18 @@ def import_org_bundle(
 
         # AWS connections
         now_iso = _utc_now_iso()
-        for item, plain_secret, plain_ext in zip(
-            aws_items, decrypted_aws_secrets, decrypted_aws_external_ids
+        for idx, (item, plain_secret, plain_ext) in enumerate(
+            zip(aws_items, decrypted_aws_secrets, decrypted_aws_external_ids)
         ):
+            # Skip connectors that conflict with an already-connected account or duplicate an
+            # earlier item in this same bundle (decided in the pre-validation pass above).
+            if skip_reasons[idx]:
+                continue
             auth_method = (item.get("authMethod") or "access_key").strip()
             role_arn = (item.get("roleArn") or "").strip() or None
-            account_id = (item.get("accountId") or "").strip() or None
+            # Persist the resolved account (accountId or roleArn-derived) so the connector is
+            # visible to future uniqueness checks instead of being stored with a NULL account.
+            account_id = resolved_accounts[idx]
             cluster_role_arn = (item.get("clusterRoleArn") or "").strip() or None
             node_role_arn = (item.get("nodeRoleArn") or "").strip() or None
             permission_tier = (item.get("permissionTier") or "").strip() or None
@@ -899,7 +970,7 @@ def import_org_bundle(
             "organization": serialize_org(org, owner_mem),
             "importedCounts": {
                 "members": len(seen_members),
-                "awsConnections": len(aws_items),
+                "awsConnections": sum(1 for r in skip_reasons if r is None),
                 "integrations": len(int_items),
                 "guardrailRules": len(data.get("guardrailRules") or []),
                 "clusterStates": len(data.get("clusterStates") or []),
@@ -910,6 +981,10 @@ def import_org_bundle(
                 "policies": len(pol_id_map),
                 "policyBindings": binding_count,
             },
+            # Connectors skipped by the pre-validation pass (account already connected, or a
+            # duplicate within this same bundle). Reported so the import UI can surface them;
+            # carries only the bundle item's own name/account, never holding-workspace details.
+            "skippedAwsConnections": skipped,
         }
 
 

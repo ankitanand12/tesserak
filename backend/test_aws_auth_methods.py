@@ -3582,6 +3582,11 @@ class Phase6HostGatingAndPortabilityTests(unittest.IsolatedAsyncioTestCase):
 
         src_db = self.db_mgr
         dst_db = DatabaseManager(database_url=f"sqlite:///{os.path.join(self.tmp.name, 'dst_p6.db')}")
+        # The redacted bundle carries the same AWS accounts as the secret bundle. Importing it
+        # into the same dst_db would now trip the global one-connector-per-account rule (the
+        # accounts are already connected by imp_sec) and skip every connector, so it goes into
+        # its own fresh DB to keep the redaction assertions independent of import order.
+        dst_red_db = DatabaseManager(database_url=f"sqlite:///{os.path.join(self.tmp.name, 'dst_red_p6.db')}")
         try:
             with patch.dict(os.environ, {"TESSERAK_SESSION_SECRET": "src-master-secret-p6"}):
                 raw_dek = Fernet.generate_key().decode("ascii")
@@ -3797,14 +3802,15 @@ class Phase6HostGatingAndPortabilityTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(rows["Host Role"].status, "needs_credentials")
 
                 # Redacted bundle import sets needs_credentials for Key Account & IAM Role Ext (redacted externalId), keeps NoExt connected
+                dst_red_db.init_schema()
                 imp_red = org_portability.import_org_bundle(
                     red_bundle,
                     owner_email="dst@p6.io",
                     target_slug="dst-redacted-p6",
-                    db=dst_db,
+                    db=dst_red_db,
                 )
                 red_org_id = imp_red["organization"]["id"]
-                with dst_db.session_scope() as s:
+                with dst_red_db.session_scope() as s:
                     rows_r = {
                         r.account_name: r
                         for r in s.query(AwsConnectionRecord).filter_by(org_id=red_org_id).all()
@@ -3824,6 +3830,7 @@ class Phase6HostGatingAndPortabilityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(bad_m.exception.status_code, 422)
         finally:
             dst_db.engine.dispose()
+            dst_red_db.engine.dispose()
 
     async def test_cwe287_fail_closed_auth_and_database_url_required(self):
         from fastapi import FastAPI

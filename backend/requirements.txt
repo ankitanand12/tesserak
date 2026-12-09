@@ -1,6 +1,6 @@
 fastapi==0.128.8
 uvicorn==0.39.0
-boto3>=1.35.0
+boto3==1.44.21
 python-dotenv==1.0.0
 pydantic==2.14.4
 auth0-fastapi-api==1.0.0b8

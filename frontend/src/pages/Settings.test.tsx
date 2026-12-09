@@ -289,6 +289,26 @@ const createMockFetch = (state: MockRbacState) =>
       } as Response;
     }
 
+    if (url === '/api/orgs/import' && method === 'POST') {
+      return {
+        ok: true,
+        status: 201,
+        json: async () => ({
+          organization: {
+            id: 'org-imported-1',
+            slug: 'imported-org',
+            name: body?.bundle?.organization?.name || 'Imported Org',
+            accountType: 'organization',
+          },
+          importedCounts: { awsConnections: 2 },
+          skippedAwsConnections: [
+            { accountName: 'Taken', accountId: '111111111111', reason: 'already_connected' },
+            { accountName: 'Taken Dup', accountId: '111111111111', reason: 'duplicate_in_bundle' },
+          ],
+        }),
+      } as Response;
+    }
+
     return { ok: true, json: async () => ({}) } as Response;
   });
 
@@ -713,6 +733,38 @@ test('supports Effective Access Preview and Workspace & Backup tab integration',
     ).toBe(true);
     expect(screen.getByText(/Redacted workspace bundle exported/i)).toBeInTheDocument();
   });
+});
+
+test('surfaces skipped AWS connectors in the import feedback after a workspace import', async () => {
+  const state = seedState();
+  renderSettings(state);
+
+  await waitFor(() => {
+    expect(screen.getByRole('tab', { name: /Workspace & Backup/i })).toBeInTheDocument();
+  });
+  fireEvent.click(screen.getByRole('tab', { name: /Workspace & Backup/i }));
+
+  const bundle = JSON.stringify({
+    schemaVersion: 'tesserak.org.bundle/v1',
+    organization: { name: 'Imported Org' },
+    includeSecrets: false,
+    data: { awsConnections: [] },
+  });
+  fireEvent.change(screen.getByLabelText(/^Bundle JSON/), { target: { value: bundle } });
+
+  fireEvent.click(screen.getByRole('button', { name: /^Import Workspace$/i }));
+
+  await waitFor(() => {
+    expect(
+      state.calls.some((c) => c.url === '/api/orgs/import' && c.method === 'POST')
+    ).toBe(true);
+  });
+
+  // The skipped-connector report renders in the import feedback alert.
+  expect(screen.getByText(/Skipped 2 AWS connector\(s\)/i)).toBeInTheDocument();
+  expect(screen.getByText(/already connected in Tesserak/i)).toBeInTheDocument();
+  expect(screen.getByText(/duplicated within the bundle/i)).toBeInTheDocument();
+  expect(screen.getByText(/111111111111/)).toBeInTheDocument();
 });
 
 test('enforces Personal Workspace privacy in Members & Invites and supports inline Create Organization Workspace dialog', async () => {

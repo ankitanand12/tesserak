@@ -1342,7 +1342,26 @@ export const Settings: React.FC = () => {
       }
 
       const importedOrg = body?.organization || (body?.id ? (body as any) : null);
-      const successText = `Imported workspace "${importedOrg?.name || 'Workspace'}" successfully.`;
+      const skipped = Array.isArray(body?.skippedAwsConnections) ? body.skippedAwsConnections : [];
+      let successText = `Imported workspace "${importedOrg?.name || 'Workspace'}" successfully.`;
+      if (skipped.length > 0) {
+        const alreadyConnected = skipped.filter((s) => s.reason === 'already_connected');
+        const duplicated = skipped.filter((s) => s.reason === 'duplicate_in_bundle');
+        const fragments: string[] = [];
+        if (alreadyConnected.length) {
+          fragments.push(
+            `${alreadyConnected.length} already connected in Tesserak (${alreadyConnected
+              .map((s) => s.accountId)
+              .join(', ')})`
+          );
+        }
+        if (duplicated.length) {
+          fragments.push(
+            `${duplicated.length} duplicated within the bundle (${duplicated.map((s) => s.accountId).join(', ')})`
+          );
+        }
+        successText += ` Skipped ${skipped.length} AWS connector(s): ${fragments.join('; ')}.`;
+      }
       if (importedOrg?.id && importedOrg.id !== activeOrg?.id) {
         try {
           sessionStorage.setItem(

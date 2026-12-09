@@ -5,6 +5,8 @@ pointing at the same AWS account could otherwise reach the first workspace's clu
 and their access entries. These tests pin the 409 contract for create/update and the
 early `alreadyConnected` warning returned by the connection-test endpoint.
 """
+import asyncio
+import json
 import os
 import tempfile
 import unittest
@@ -171,6 +173,31 @@ class ConnectionManagerUniquenessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.accountId, ACCOUNT_B)
         self.assertNotEqual(first.id, second.id)
 
+    async def test_concurrent_creates_for_one_account_yield_one_connector_and_one_409(self):
+        # Two near-simultaneous creates for the same account. The create lock serializes the
+        # conflict check together with the upsert, so exactly one wins and the other is
+        # rejected with 409. (STS verify runs via asyncio.to_thread, so gather interleaves the
+        # two coroutines up to the lock; the check+commit inside the lock makes the outcome
+        # deterministic — one connector row, one 409.)
+        with patch("boto3.client", side_effect=fake_boto_client):
+            results = await asyncio.gather(
+                self.manager.create_connection(
+                    self.credentials("AKIA_UNIQ_A"), "ops@tesserak.io", org_id=ORG_ONE
+                ),
+                self.manager.create_connection(
+                    self.credentials("AKIA_UNIQ_DUP"), "ops@tesserak.io", org_id=ORG_ONE
+                ),
+                return_exceptions=True,
+            )
+        created = [r for r in results if not isinstance(r, BaseException)]
+        conflicts = [r for r in results if isinstance(r, HTTPException)]
+        self.assertEqual(len(created), 1)
+        self.assertEqual(len(conflicts), 1)
+        self.assertEqual(conflicts[0].status_code, 409)
+        with self.db.session_scope() as session:
+            rows = session.query(AwsConnectionRecord).filter_by(account_id=ACCOUNT_A).all()
+        self.assertEqual(len(rows), 1)
+
     async def test_repeating_the_same_credentials_updates_in_place(self):
         first = await self.create("AKIA_UNIQ_A")
         again = await self.create("AKIA_UNIQ_A")
@@ -290,6 +317,98 @@ class ConnectionManagerUniquenessTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(ACCOUNT_A, message)
         self.assertTrue(same.endswith("Edit or remove the existing connector first."))
         self.assertTrue(other.endswith("Disconnect it there first before connecting it here."))
+
+
+class ImportSkipReportTests(unittest.TestCase):
+    """`import_org_bundle` skips connectors whose account is already connected or duplicated
+    within the bundle, reports them non-fatally, and never leaks holding-workspace details."""
+
+    def setUp(self):
+        self.dst_db = new_db("import_skip.db")
+        # A committed workspace already holds ACCOUNT_A, in a different org than the import.
+        seed_org(self.dst_db, "holder-org", "Holder Org", "holder@tesserak.io")
+        seed_connection_record(self.dst_db, "conn-holder", ACCOUNT_A, "holder-org")
+
+    def tearDown(self):
+        self.dst_db.engine.dispose()
+
+    def build_bundle(self):
+        def item(name, account_id=None, access_key="AKIA_X"):
+            payload = {
+                "accountName": name,
+                "authMethod": "access_key",
+                "accessKey": access_key,
+                "secretKey": "",
+                "region": "us-east-1",
+                "type": "aws",
+            }
+            if account_id is not None:
+                payload["accountId"] = account_id
+            return payload
+
+        return {
+            "schemaVersion": "tesserak.org.bundle/v1",
+            "organization": {
+                "name": "Imported Org",
+                "createdBy": "dst@tesserak.io",
+                "accountType": "organization",
+            },
+            "includeSecrets": False,
+            "exportedBy": "dst@tesserak.io",
+            "data": {
+                "awsConnections": [
+                    item("Taken", ACCOUNT_A, "AKIA_TAKEN"),
+                    item("Free", ACCOUNT_FREE, "AKIA_FREE"),
+                    item("Taken Dup", ACCOUNT_A, "AKIA_TAKEN_DUP"),
+                    item("Unresolvable", None, "AKIA_NO_ACCT"),
+                ],
+            },
+        }
+
+    def test_import_skips_connected_and_duplicate_accounts_and_reports_them(self):
+        import org_portability
+
+        result = org_portability.import_org_bundle(
+            self.build_bundle(),
+            owner_email="dst@tesserak.io",
+            db=self.dst_db,
+        )
+        new_org_id = result["organization"]["id"]
+
+        # ACCOUNT_FREE + the unresolvable connector import; ACCOUNT_A (already connected) and
+        # its in-bundle duplicate are skipped.
+        self.assertEqual(result["importedCounts"]["awsConnections"], 2)
+
+        skipped = result["skippedAwsConnections"]
+        self.assertEqual(len(skipped), 2)
+        already = [s for s in skipped if s["reason"] == "already_connected"]
+        dup = [s for s in skipped if s["reason"] == "duplicate_in_bundle"]
+        self.assertEqual(len(already), 1)
+        self.assertEqual(already[0]["accountId"], ACCOUNT_A)
+        self.assertEqual(already[0]["accountName"], "Taken")
+        self.assertEqual(len(dup), 1)
+        self.assertEqual(dup[0]["accountId"], ACCOUNT_A)
+        self.assertEqual(dup[0]["accountName"], "Taken Dup")
+
+        # The unresolvable connector WAS imported (stored with a NULL account); the skipped
+        # ones are absent.
+        with self.dst_db.session_scope() as session:
+            rows = {
+                r.account_name: r
+                for r in session.query(AwsConnectionRecord).filter_by(org_id=new_org_id).all()
+            }
+        self.assertIn("Free", rows)
+        self.assertIn("Unresolvable", rows)
+        self.assertNotIn("Taken", rows)
+        self.assertNotIn("Taken Dup", rows)
+        self.assertIsNone(rows["Unresolvable"].account_id)
+
+        # Non-leaking: the report carries no holding-workspace org id/name or connector id.
+        blob = json.dumps(result)
+        self.assertNotIn("holder-org", blob)
+        self.assertNotIn("Holder Org", blob)
+        self.assertNotIn("conn-holder", blob)
+        self.assertNotIn("holder@tesserak.io", blob)
 
 
 class ConnectionTestWarningTests(unittest.IsolatedAsyncioTestCase):

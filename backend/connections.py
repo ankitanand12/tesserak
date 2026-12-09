@@ -1342,7 +1342,7 @@ class ConnectionManager:
             "Disconnect it there first before connecting it here."
         )
 
-    def _raise_account_conflict(
+    async def _raise_account_conflict(
         self,
         account_id: Optional[str],
         org_id: Optional[str] = None,
@@ -1352,7 +1352,7 @@ class ConnectionManager:
         exclude_connection_id: Optional[str] = None,
         self_access_key: Optional[str] = None,
     ) -> None:
-        conflict = self._find_account_conflict_sync(
+        conflict = await self.find_account_conflict(
             account_id,
             org_id,
             user_email,
@@ -1660,27 +1660,31 @@ class ConnectionManager:
 
         # One connector per AWS account globally: the account-wide TesserakRole grants would
         # otherwise let this connector reach clusters connected from any other workspace.
+        # Resolve the account and synthetic key outside the lock (pure computation); the
+        # conflict check itself runs *inside* the lock so two concurrent creates for one
+        # account cannot both pass before either commits.
         resolved_account = (verified_account_id or "").strip() or (
             getattr(connection, "accountId", None) or ""
         ).strip() or (
             extract_account_id_from_role_arn((getattr(connection, "roleArn", None) or "").strip() or None)
             or ""
         ).strip()
-        self._raise_account_conflict(
-            resolved_account or None,
-            effective_org,
-            user_email,
-            connection_type=getattr(connection, "type", "aws") or "aws",
-            self_access_key=build_synthetic_access_key(
-                (getattr(connection, "authMethod", "access_key") or "access_key").strip(),
-                account_id=resolved_account or None,
-                role_arn=(getattr(connection, "roleArn", None) or "").strip() or None,
-                access_key=getattr(connection, "accessKey", ""),
-            ),
+        resolved_self_access_key = build_synthetic_access_key(
+            (getattr(connection, "authMethod", "access_key") or "access_key").strip(),
+            account_id=resolved_account or None,
+            role_arn=(getattr(connection, "roleArn", None) or "").strip() or None,
+            access_key=getattr(connection, "accessKey", ""),
         )
 
         now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
         async with self._create_lock:
+            await self._raise_account_conflict(
+                resolved_account or None,
+                effective_org,
+                user_email,
+                connection_type=getattr(connection, "type", "aws") or "aws",
+                self_access_key=resolved_self_access_key,
+            )
             return await asyncio.to_thread(
                 self._upsert_connection_sync,
                 effective_conn,
@@ -1786,19 +1790,27 @@ class ConnectionManager:
                 )
 
         # One connector per AWS account globally; exclude self so an in-place edit of this
-        # connector never conflicts with itself.
-        self._raise_account_conflict(
-            (verified_account_id or "").strip()
-            or (getattr(merged, "accountId", None) or "").strip()
-            or None,
-            effective_org,
-            existing.createdBy,
-            connection_type=getattr(existing, "type", "aws") or "aws",
-            exclude_connection_id=connection_id,
-        )
+        # connector never conflicts with itself. Resolve the account exactly like
+        # create_connection — verified STS account, else the stored accountId, else the
+        # account embedded in the role ARN — so a legacy iam_role/oidc_role connector whose
+        # stored accountId is NULL is still checked. exclude_connection_id exempts this row.
+        resolved_account = (verified_account_id or "").strip() or (
+            getattr(merged, "accountId", None) or ""
+        ).strip() or (
+            extract_account_id_from_role_arn((getattr(merged, "roleArn", None) or "").strip() or None)
+            or ""
+        ).strip()
+        resolved_connection_type = getattr(existing, "type", "aws") or "aws"
 
         now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
         async with self._create_lock:
+            await self._raise_account_conflict(
+                resolved_account or None,
+                effective_org,
+                existing.createdBy,
+                connection_type=resolved_connection_type,
+                exclude_connection_id=connection_id,
+            )
             return await asyncio.to_thread(
                 self._update_connection_sync,
                 connection_id,

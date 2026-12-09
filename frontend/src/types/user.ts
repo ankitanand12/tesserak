@@ -69,6 +69,11 @@ export interface OrgImportResult {
   importedCounts?: Record<string, number>;
   warnings?: string[];
   message?: string;
+  skippedAwsConnections?: Array<{
+    accountName?: string;
+    accountId: string;
+    reason: 'already_connected' | 'duplicate_in_bundle';
+  }>;
 }
 
 export interface PolicyRule {
