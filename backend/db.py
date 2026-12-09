@@ -189,6 +189,8 @@ class EmailVerificationRecord(Base):
     pending_user_json = Column(JSON, nullable=False)
     expires_at = Column(Integer, nullable=False)
     attempts = Column(Integer, nullable=False, default=0)
+    failures = Column(Integer, nullable=False, default=0)
+    failures_window_start = Column(Integer, nullable=False, default=0)
     resend_available_at = Column(Integer, nullable=False, default=0)
     created_at = Column(Integer, nullable=False)
     updated_at = Column(DateTime, nullable=False, default=_utcnow_naive, onupdate=_utcnow_naive)
@@ -452,6 +454,7 @@ class DatabaseManager:
             try:
                 Base.metadata.create_all(bind=self.engine)
                 self._migrate_user_default_org_column()
+                self._migrate_email_verification_columns()
                 self.migrate_legacy_user_tenants()
                 self._schema_ready = True
             finally:
@@ -471,6 +474,22 @@ class DatabaseManager:
                 with self.engine.begin() as conn:
                     conn.execute(
                         text('ALTER TABLE "user_identity_links" ADD COLUMN verified_at FLOAT NOT NULL DEFAULT 0.0')
+                    )
+
+    def _migrate_email_verification_columns(self) -> None:
+        insp = inspect(self.engine)
+        if "email_verifications" not in set(insp.get_table_names()):
+            return
+        cols = {c["name"] for c in insp.get_columns("email_verifications")}
+        additions = (
+            ("failures", "INTEGER NOT NULL DEFAULT 0"),
+            ("failures_window_start", "INTEGER NOT NULL DEFAULT 0"),
+        )
+        for col_name, col_def in additions:
+            if col_name not in cols:
+                with self.engine.begin() as conn:
+                    conn.execute(
+                        text(f'ALTER TABLE "email_verifications" ADD COLUMN {col_name} {col_def}')
                     )
 
     @contextmanager

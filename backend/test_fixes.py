@@ -1064,6 +1064,224 @@ class RegressionFixesTest(unittest.TestCase):
                 smtp_client.login.assert_called_once_with("mailer@example.com", "app-password")
                 smtp_client.send_message.assert_called_once()
 
+    def test_email_registration_cannot_enrol_existing_identity_or_defeat_otp_budget(self):
+        """Rerolling the OTP must not buy a fresh guessing budget, and public registration must
+        never attach a password to an identity that already exists (SSO/passwordless rows)."""
+        import os
+        import tempfile
+        import time
+        from fastapi import HTTPException
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_db = DatabaseManager(f"sqlite:///{tmpdir}/auth_budget_test.db")
+            temp_db.init_schema()
+
+            with patch.dict(os.environ, {"SMTP_HOST": ""}, clear=False):
+                # 1. A passwordless (SSO) account is not enrollable through public registration.
+                with temp_db.session_scope() as session:
+                    session.add(
+                        UserRecord(
+                            email="sso.user@corp.example",
+                            password_hash=None,
+                            first_name="Sam",
+                            last_name="Rivera",
+                            account_type="organization",
+                            organization="Corp Example",
+                            auth_provider="auth0",
+                            mobile_country_code="+1",
+                            mobile_number="",
+                            created_at=1,
+                        )
+                    )
+
+                with self.assertRaises(HTTPException) as sso_reg:
+                    backend_auth.register_email_user(
+                        email="sso.user@corp.example",
+                        password="attacker-choice-1",
+                        first_name="A",
+                        last_name="T",
+                        account_type="individual",
+                        db=temp_db,
+                    )
+                self.assertEqual(sso_reg.exception.status_code, 409)
+
+                # Even with a pending record forced in place, a matching OTP must not
+                # overwrite the SSO row.
+                now = int(time.time())
+                with temp_db.session_scope() as session:
+                    session.add(
+                        EmailVerificationRecord(
+                            email="sso.user@corp.example",
+                            otp_hash=backend_auth._hash_otp("sso.user@corp.example", "654321", temp_db),
+                            pending_user_json={
+                                "passwordHash": backend_auth._hash_password("attacker-choice-1"),
+                                "firstName": "A",
+                                "lastName": "T",
+                                "accountType": "individual",
+                                "organization": "Individual Workspace",
+                            },
+                            expires_at=now + 600,
+                            attempts=0,
+                            failures=0,
+                            failures_window_start=now,
+                            resend_available_at=0,
+                            created_at=now,
+                        )
+                    )
+
+                with self.assertRaises(HTTPException) as sso_verify:
+                    backend_auth.verify_email_registration_otp("sso.user@corp.example", "654321", db=temp_db)
+                self.assertEqual(sso_verify.exception.status_code, 409)
+
+                with temp_db.session_scope() as session:
+                    victim = session.get(UserRecord, "sso.user@corp.example")
+                    self.assertIsNone(victim.password_hash)
+                    self.assertEqual(victim.auth_provider, "auth0")
+                    self.assertIsNone(session.get(EmailVerificationRecord, "sso.user@corp.example"))
+
+                # 2. Burning the per-code budget is followed by a 429, and an immediate
+                # re-register is throttled by the resend cooldown.
+                challenge = backend_auth.register_email_user(
+                    email="victim@corp.example",
+                    password="attacker-choice-1",
+                    first_name="Vi",
+                    last_name="ctim",
+                    account_type="individual",
+                    db=temp_db,
+                )
+                dev_otp = challenge["devOtp"]
+                wrong_otp = "000000" if dev_otp != "000000" else "111111"
+
+                def _burn_all_attempts(email, code):
+                    wrong = "000000" if code != "000000" else "111111"
+                    for _ in range(backend_auth._OTP_MAX_ATTEMPTS):
+                        with self.assertRaises(HTTPException) as bad:
+                            backend_auth.verify_email_registration_otp(email, wrong, db=temp_db)
+                        self.assertEqual(bad.exception.status_code, 400)
+
+                _burn_all_attempts("victim@corp.example", dev_otp)
+                with self.assertRaises(HTTPException) as capped:
+                    backend_auth.verify_email_registration_otp("victim@corp.example", wrong_otp, db=temp_db)
+                self.assertEqual(capped.exception.status_code, 429)
+
+                with self.assertRaises(HTTPException) as cooldown:
+                    backend_auth.register_email_user(
+                        email="victim@corp.example",
+                        password="attacker-choice-1",
+                        first_name="Vi",
+                        last_name="ctim",
+                        account_type="individual",
+                        db=temp_db,
+                    )
+                self.assertEqual(cooldown.exception.status_code, 429)
+
+                # 3. Clearing the cooldown rerolls the code but carries the consumed budget,
+                # so the correct OTP is refused once the window ceiling is reached.
+                with temp_db.session_scope() as session:
+                    session.get(EmailVerificationRecord, "victim@corp.example").resend_available_at = 0
+                rerolled = backend_auth.register_email_user(
+                    email="victim@corp.example",
+                    password="attacker-choice-1",
+                    first_name="Vi",
+                    last_name="ctim",
+                    account_type="individual",
+                    db=temp_db,
+                )
+                with temp_db.session_scope() as session:
+                    row = session.get(EmailVerificationRecord, "victim@corp.example")
+                    self.assertEqual(row.attempts, 0)
+                    self.assertEqual(row.failures, backend_auth._OTP_MAX_ATTEMPTS)
+
+                with temp_db.session_scope() as session:
+                    row = session.get(EmailVerificationRecord, "victim@corp.example")
+                    row.failures = backend_auth._OTP_MAX_FAILURES_PER_WINDOW
+                    row.resend_available_at = 0
+                saturated = backend_auth.register_email_user(
+                    email="victim@corp.example",
+                    password="attacker-choice-1",
+                    first_name="Vi",
+                    last_name="ctim",
+                    account_type="individual",
+                    db=temp_db,
+                )
+                with temp_db.session_scope() as session:
+                    self.assertEqual(
+                        session.get(EmailVerificationRecord, "victim@corp.example").failures,
+                        backend_auth._OTP_MAX_FAILURES_PER_WINDOW,
+                    )
+                with self.assertRaises(HTTPException) as budget:
+                    backend_auth.verify_email_registration_otp(
+                        "victim@corp.example", saturated["devOtp"], db=temp_db
+                    )
+                self.assertEqual(budget.exception.status_code, 429)
+
+                # 4. The budget decays, so a throttled legitimate user is never locked out
+                # permanently (a never-resetting counter would be a registration DoS).
+                with temp_db.session_scope() as session:
+                    row = session.get(EmailVerificationRecord, "victim@corp.example")
+                    row.failures = backend_auth._OTP_MAX_FAILURES_PER_WINDOW
+                    row.failures_window_start = (
+                        int(time.time()) - backend_auth._OTP_FAILURE_WINDOW_SECONDS - 1
+                    )
+                    row.resend_available_at = 0
+                decayed = backend_auth.register_email_user(
+                    email="victim@corp.example",
+                    password="attacker-choice-1",
+                    first_name="Vi",
+                    last_name="ctim",
+                    account_type="individual",
+                    db=temp_db,
+                )
+                with temp_db.session_scope() as session:
+                    self.assertEqual(session.get(EmailVerificationRecord, "victim@corp.example").failures, 0)
+                recovered = backend_auth.verify_email_registration_otp(
+                    "victim@corp.example", decayed["devOtp"], db=temp_db
+                )
+                self.assertTrue(recovered["verified"])
+                self.assertEqual(recovered["user"]["email"], "victim@corp.example")
+
+    def test_email_verification_budget_columns_migrate_onto_legacy_table(self):
+        """Existing deployments get the windowed-budget columns without losing pending rows."""
+        import tempfile
+        from sqlalchemy import inspect, text
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_db = DatabaseManager(f"sqlite:///{tmpdir}/legacy_auth.db")
+            with temp_db.engine.begin() as conn:
+                conn.execute(
+                    text(
+                        'CREATE TABLE "email_verifications" ('
+                        "email VARCHAR(255) NOT NULL PRIMARY KEY, "
+                        "otp_hash VARCHAR(255) NOT NULL, "
+                        "pending_user_json JSON NOT NULL, "
+                        "expires_at INTEGER NOT NULL, "
+                        "attempts INTEGER NOT NULL, "
+                        "resend_available_at INTEGER NOT NULL, "
+                        "created_at INTEGER NOT NULL, "
+                        "updated_at DATETIME NOT NULL)"
+                    )
+                )
+                conn.execute(
+                    text(
+                        'INSERT INTO "email_verifications" '
+                        "(email, otp_hash, pending_user_json, expires_at, attempts, "
+                        "resend_available_at, created_at, updated_at) "
+                        "VALUES ('legacy@corp.example', 'x', '{}', 4102444800, 0, 0, 1, "
+                        "'2026-01-01 00:00:00')"
+                    )
+                )
+
+            temp_db.init_schema()
+
+            cols = {c["name"] for c in inspect(temp_db.engine).get_columns("email_verifications")}
+            self.assertIn("failures", cols)
+            self.assertIn("failures_window_start", cols)
+            with temp_db.session_scope() as session:
+                row = session.get(EmailVerificationRecord, "legacy@corp.example")
+                self.assertIsNotNone(row)
+                self.assertEqual(row.failures, 0)
+                self.assertEqual(row.failures_window_start, 0)
+
     def test_cors_settings_support_env_origins_frontend_url_and_regex(self):
         import os
         from fastapi import FastAPI

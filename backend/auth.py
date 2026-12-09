@@ -138,6 +138,10 @@ _TOKEN_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
 _OTP_TTL_SECONDS = 60 * 10  # 10 minutes
 _OTP_RESEND_COOLDOWN_SECONDS = 30
 _OTP_MAX_ATTEMPTS = 5
+# Cumulative guessing budget across OTP rerolls. Without a windowed cap the per-code
+# attempts counter bounds nothing, because re-registering rerolls the code and resets it.
+_OTP_FAILURE_WINDOW_SECONDS = 10 * 60
+_OTP_MAX_FAILURES_PER_WINDOW = 15
 
 
 def is_dev_header_auth_enabled() -> bool:
@@ -453,6 +457,32 @@ def _build_otp_challenge_response(
     return response
 
 
+def _carry_otp_failure_budget(record: EmailVerificationRecord, now: int) -> None:
+    """Fold the attempts consumed by the current code into the windowed budget before a reroll.
+
+    Rerolling the OTP must not grant a fresh guessing budget, so ``attempts`` is folded into
+    ``failures`` rather than discarded. The budget is time-boxed so a legitimate user who
+    fumbles a few codes is never locked out permanently.
+    """
+    window_start = int(record.failures_window_start or 0)
+    if now - window_start >= _OTP_FAILURE_WINDOW_SECONDS:
+        failures = 0
+        window_start = now
+    else:
+        failures = int(record.failures or 0) + int(record.attempts or 0)
+    record.failures = failures
+    record.failures_window_start = window_start
+    record.attempts = 0
+
+
+def _otp_failure_budget_exhausted(record: EmailVerificationRecord, now: int) -> bool:
+    """True when this email has spent its windowed guessing budget (an expired window resets it)."""
+    window_start = int(record.failures_window_start or 0)
+    if now - window_start >= _OTP_FAILURE_WINDOW_SECONDS:
+        return False
+    return int(record.failures or 0) + int(record.attempts or 0) >= _OTP_MAX_FAILURES_PER_WINDOW
+
+
 def register_email_user(
     email: str,
     password: str,
@@ -474,10 +504,31 @@ def register_email_user(
 
     resolved_org = clean_org if account_type == "organization" else "Individual Workspace"
     db_mgr = db or get_db()
+    now = int(time.time())
     with db_mgr.session_scope() as session:
         existing = session.get(UserRecord, clean_email)
-        if existing and existing.password_hash:
-            raise HTTPException(status_code=409, detail="An account with this email already exists. Please sign in.")
+        # Refuse any pre-existing identity, not only password accounts. A passwordless
+        # UserRecord (SSO/profile-synced) must never be enrollable through public
+        # registration, and answering 200 for it would also confirm the address exists.
+        if existing:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "An account with this email already exists. Please sign in."
+                    if existing.password_hash
+                    else "An account with this email already exists. Please sign in with your existing provider."
+                ),
+            )
+        # Re-registering must not bypass the resend cooldown: without this, every call
+        # rerolls the OTP and resets the attempt counter, so _OTP_MAX_ATTEMPTS bounds nothing.
+        pending_existing = session.get(EmailVerificationRecord, clean_email)
+        if pending_existing:
+            wait_seconds = int(pending_existing.resend_available_at or 0) - now
+            if wait_seconds > 0:
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"Please wait {wait_seconds}s before requesting another verification code.",
+                )
 
     otp_code = _generate_otp_code()
     pending_payload = {
@@ -503,7 +554,7 @@ def register_email_user(
             record.otp_hash = otp_digest
             record.pending_user_json = pending_payload
             record.expires_at = now + _OTP_TTL_SECONDS
-            record.attempts = 0
+            _carry_otp_failure_budget(record, now)
             record.resend_available_at = now + _OTP_RESEND_COOLDOWN_SECONDS
             record.created_at = now
         else:
@@ -514,6 +565,8 @@ def register_email_user(
                     pending_user_json=pending_payload,
                     expires_at=now + _OTP_TTL_SECONDS,
                     attempts=0,
+                    failures=0,
+                    failures_window_start=now,
                     resend_available_at=now + _OTP_RESEND_COOLDOWN_SECONDS,
                     created_at=now,
                 )
@@ -550,6 +603,11 @@ def verify_email_registration_otp(
         elif int(pending.expires_at or 0) < now:
             failure_status = 400
             failure_detail = "Verification code expired. Click Resend Code to get a new 6-digit OTP."
+        elif _otp_failure_budget_exhausted(pending, now):
+            failure_status = 429
+            failure_detail = (
+                "Too many incorrect attempts for this email. Please try again in a few minutes."
+            )
         elif int(pending.attempts or 0) >= _OTP_MAX_ATTEMPTS:
             failure_status = 429
             failure_detail = "Too many incorrect attempts. Click Resend Code to generate a new 6-digit OTP."
@@ -564,36 +622,35 @@ def verify_email_registration_otp(
             )
         else:
             existing = session.get(UserRecord, clean_email)
-            if existing and existing.password_hash:
+            if existing:
+                # Belt-and-braces behind the register gate: a matching OTP must never attach a
+                # password to an identity that already exists. Passwordless (SSO) rows are the
+                # target here — overwriting them handed the attacker that principal's session
+                # and every org membership keyed by the address.
                 session.delete(pending)
                 failure_status = 409
-                failure_detail = "An account with this email already exists. Please sign in."
+                failure_detail = (
+                    "An account with this email already exists. Please sign in."
+                    if existing.password_hash
+                    else "An account with this email already exists. Please sign in with your existing provider."
+                )
             else:
                 spec = dict(pending.pending_user_json or {})
                 account_type = spec.get("accountType") if spec.get("accountType") in ("individual", "organization") else "individual"
                 resolved_org = spec.get("organization") or ("Individual Workspace" if account_type == "individual" else "Team Workspace")
-                if existing:
-                    existing.password_hash = spec.get("passwordHash")
-                    existing.first_name = spec.get("firstName", "")
-                    existing.last_name = spec.get("lastName", "")
-                    existing.account_type = account_type
-                    existing.organization = resolved_org
-                    existing.auth_provider = "email"
-                    row = existing
-                else:
-                    row = UserRecord(
-                        email=clean_email,
-                        password_hash=spec.get("passwordHash"),
-                        first_name=spec.get("firstName", ""),
-                        last_name=spec.get("lastName", ""),
-                        account_type=account_type,
-                        organization=resolved_org,
-                        auth_provider="email",
-                        mobile_country_code="+1",
-                        mobile_number="",
-                        created_at=now,
-                    )
-                    session.add(row)
+                row = UserRecord(
+                    email=clean_email,
+                    password_hash=spec.get("passwordHash"),
+                    first_name=spec.get("firstName", ""),
+                    last_name=spec.get("lastName", ""),
+                    account_type=account_type,
+                    organization=resolved_org,
+                    auth_provider="email",
+                    mobile_country_code="+1",
+                    mobile_number="",
+                    created_at=now,
+                )
+                session.add(row)
                 session.delete(pending)
                 session.flush()
                 ensure_user_workspace_for_email(
@@ -653,7 +710,7 @@ def resend_email_registration_otp(
             raise HTTPException(status_code=404, detail="Pending verification expired or already completed.")
         pending.otp_hash = _hash_otp(clean_email, otp_code, db_mgr)
         pending.expires_at = now + _OTP_TTL_SECONDS
-        pending.attempts = 0
+        _carry_otp_failure_budget(pending, now)
         pending.resend_available_at = now + _OTP_RESEND_COOLDOWN_SECONDS
 
     return _build_otp_challenge_response(clean_email, spec, delivery_mode, otp_code)
