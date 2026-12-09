@@ -23,6 +23,99 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(tzinfo=None).isoformat() + "Z"
 
 
+# --------------------------------------------------------------------------
+# Outbound-fetch controls for caller-chosen integration endpoints.
+#
+# verify_integration_credentials derives its outbound URL from caller-supplied
+# integration data: serviceAccountJson.token_uri for gcp, the endpoint field for
+# gitlab. urllib.request.urlopen accepts the file:// scheme, so without a scheme
+# check a caller holding integrations:write could make the backend read a local
+# file as its service user and reflect the contents back through the HTTP 400
+# detail. Every caller-chosen URL is therefore validated before it is built, and
+# no raw upstream body is ever echoed to the caller.
+# --------------------------------------------------------------------------
+
+_UPSTREAM_ERROR_MAX_CHARS = 200
+
+# Documented provider hosts. Operators of self-hosted providers extend this with
+# TESSERAK_<PROVIDER>_ALLOWED_HOSTS. The merged set is never empty for a known
+# provider, so an unset env var can never turn the host check into a no-op.
+_PROVIDER_ALLOWED_HOSTS: Dict[str, Tuple[str, ...]] = {
+    "gcp": ("oauth2.googleapis.com", "www.googleapis.com", "accounts.google.com"),
+    "gitlab": ("gitlab.com",),
+}
+
+
+def _operator_allowed_hosts(provider: str) -> Tuple[str, ...]:
+    """Hosts an operator has approved for a provider, e.g. TESSERAK_GITLAB_ALLOWED_HOSTS=gitlab.internal."""
+    raw = os.getenv("TESSERAK_%s_ALLOWED_HOSTS" % provider.upper(), "").strip()
+    return tuple(host.strip().lower() for host in raw.split(",") if host.strip())
+
+
+def _validate_outbound_url(url: str, provider: str) -> str:
+    """Reject any integration endpoint that is not https to an allowlisted host.
+
+    Raises ValueError before the request is built, so a rejected URL never
+    reaches urlopen. https is required even for self-hosted providers: the
+    gitlab branch sends the caller's PRIVATE-TOKEN header, which must not cross
+    the network in cleartext.
+    """
+    parsed = urllib.parse.urlparse((url or "").strip())
+    if parsed.scheme != "https":
+        raise ValueError(
+            f"{provider} integration endpoint must use https (got scheme '{parsed.scheme or 'none'}')."
+        )
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        raise ValueError(f"{provider} integration endpoint is missing a host.")
+    allowed = set(_PROVIDER_ALLOWED_HOSTS.get(provider, ())) | set(_operator_allowed_hosts(provider))
+    if hostname not in allowed:
+        raise ValueError(
+            f"{provider} integration endpoint host '{hostname}' is not an allowed host."
+        )
+    return url
+
+
+def _normalize_provider_base(raw: Optional[str], default_base: str) -> str:
+    """Normalise an operator-supplied base URL to absolute form.
+
+    Only prefixes https:// when the value carries no scheme at all. A value that
+    already names a scheme is returned untouched so _validate_outbound_url can
+    reject it explicitly — prefixing onto a value that already has one would
+    produce e.g. "https://http://gitlab.internal", which urlparse reads as
+    host "http" and which would therefore slip past a scheme check.
+    """
+    base = (raw or "").strip().rstrip("/")
+    if not base:
+        base = default_base
+    if urllib.parse.urlparse(base).scheme:
+        return base
+    return f"https://{base}"
+
+
+def _upstream_error(body: Any, keys: Tuple[str, ...]) -> str:
+    """Render an upstream failure without echoing a raw upstream body.
+
+    A non-JSON upstream response is attacker-influenced text (or, on a
+    caller-chosen file:// URL, the contents of a local file), so reflecting it
+    verbatim turned credential verification into a read primitive. Only the
+    provider's own structured error fields are surfaced, and they are truncated.
+    """
+    if not isinstance(body, dict):
+        return ""
+    for key in keys:
+        value = body.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:_UPSTREAM_ERROR_MAX_CHARS]
+        if isinstance(value, list):
+            joined = ", ".join(
+                str(item.get("message") or item) for item in value if isinstance(item, (dict, str))
+            )
+            if joined.strip():
+                return joined[:_UPSTREAM_ERROR_MAX_CHARS]
+    return ""
+
+
 def http_json_request(
     url: str,
     method: str = "GET",
@@ -129,7 +222,7 @@ async def verify_integration_credentials(
             },
         )
         if status != 200 or not isinstance(body, dict) or not body.get("login"):
-            msg = body.get("message") if isinstance(body, dict) else str(body)
+            msg = _upstream_error(body, ("message",))
             raise ValueError(f"GitHub rejected token (HTTP {status}): {msg}")
 
         login = body["login"]
@@ -143,7 +236,7 @@ async def verify_integration_credentials(
                 headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
             )
             if r_status != 200:
-                msg = r_body.get("message") if isinstance(r_body, dict) else str(r_body)
+                msg = _upstream_error(r_body, ("message",))
                 raise ValueError(f"GitHub repository '{repo_slug}' not accessible (HTTP {r_status}): {msg}")
             metadata["verifiedRepo"] = r_body.get("full_name")
             resolved_scope = f"github.com/{r_body.get('full_name')}"
@@ -166,15 +259,14 @@ async def verify_integration_credentials(
     if prov == "gitlab":
         if not token:
             raise ValueError("GitLab Personal / Project Access Token is required.")
-        base = (endpoint or "https://gitlab.com").rstrip("/")
-        if not base.startswith("http"):
-            base = f"https://{base}"
+        base = _normalize_provider_base(endpoint, "https://gitlab.com")
+        _validate_outbound_url(f"{base}/api/v4/user", "gitlab")
         status, body, latency = http_json_request(
             f"{base}/api/v4/user",
             headers={"PRIVATE-TOKEN": token},
         )
         if status != 200 or not isinstance(body, dict) or not body.get("username"):
-            msg = body.get("message") or body.get("error") if isinstance(body, dict) else str(body)
+            msg = _upstream_error(body, ("message", "error"))
             raise ValueError(f"GitLab rejected token at {base} (HTTP {status}): {msg}")
         gl_user = body["username"]
         return {
@@ -195,7 +287,7 @@ async def verify_integration_credentials(
             json_body={"username": docker_user, "password": token},
         )
         if status != 200 or not isinstance(body, dict) or not body.get("token"):
-            detail = body.get("detail") if isinstance(body, dict) else str(body)
+            detail = _upstream_error(body, ("detail",))
             raise ValueError(f"Docker Hub authentication failed (HTTP {status}): {detail or 'Invalid credentials'}")
 
         r_status, r_body, _ = http_json_request(
@@ -222,7 +314,7 @@ async def verify_integration_credentials(
             headers={"Authorization": f"Bearer {token}"},
         )
         if status != 200 or not isinstance(body, dict) or not body.get("success"):
-            errs = body.get("errors") if isinstance(body, dict) else str(body)
+            errs = _upstream_error(body, ("errors",))
             raise ValueError(f"Cloudflare rejected API token (HTTP {status}): {errs}")
 
         z_status, z_body, _ = http_json_request(
@@ -253,7 +345,9 @@ async def verify_integration_credentials(
             if not sa.get(req_key):
                 raise ValueError(f"GCP Service Account JSON missing required field '{req_key}'.")
 
-        token_uri = sa.get("token_uri") or "https://oauth2.googleapis.com/token"
+        token_uri = _validate_outbound_url(
+            sa.get("token_uri") or "https://oauth2.googleapis.com/token", "gcp"
+        )
         now = int(time.time())
         header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}).encode("utf-8"))
         claim = _b64url(
@@ -280,7 +374,7 @@ async def verify_integration_credentials(
             },
         )
         if status != 200 or not isinstance(body, dict) or not body.get("access_token"):
-            msg = body.get("error_description") or body.get("error") if isinstance(body, dict) else str(body)
+            msg = _upstream_error(body, ("error_description", "error"))
             raise ValueError(f"GCP OAuth2 token exchange failed (HTTP {status}): {msg}")
 
         return {

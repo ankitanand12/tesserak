@@ -1954,6 +1954,170 @@ class Phase2SessionTokenPropagationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(integ_sessions[-1]["aws_access_key_id"], "AKIA_LEG")
             self.assertNotIn("aws_session_token", integ_sessions[-1])
 
+    async def test_integration_caller_chosen_url_is_rejected_before_urlopen(self):
+        """A caller-chosen integration URL must be validated before any request is built.
+
+        A gcp serviceAccountJson.token_uri of file://... used to make the backend read
+        a local file as its service user and reflect the contents back through the
+        ValueError message; a gitlab endpoint of any host used to receive the caller's
+        PRIVATE-TOKEN header. Both must now be rejected pre-fetch.
+        """
+        import urllib.request
+
+        import integrations_service
+
+        real_urlopen = urllib.request.urlopen
+        seen = []
+
+        def spy_urlopen(req, *args, **kwargs):
+            url = getattr(req, "full_url", req)
+            seen.append(url)
+            if str(url).startswith("file://"):
+                # Local reads need no network, so keep them real: this is what makes a
+                # regression surface the leaked file contents rather than a stub.
+                return real_urlopen(req, *args, **kwargs)
+            raise AssertionError(f"test must not reach the network: {url}")
+
+        with tempfile.TemporaryDirectory() as marker_dir:
+            target = Path(marker_dir) / "target.txt"
+            marker = "REGRESSION-MARKER-9f3a1c"
+            target.write_text(f"{marker}\nsecond line of the target file\n", encoding="utf-8")
+
+            sa = {
+                "type": "service_account",
+                "project_id": "proj-marker",
+                "private_key_id": "kid-marker",
+                "private_key": "-----BEGIN PRIVATE KEY-----\nnot-a-real-key\n-----END PRIVATE KEY-----\n",
+                "client_email": "svc@proj-marker.iam.gserviceaccount.com",
+                "token_uri": f"file://{target}",
+            }
+
+            # Signing runs before the fetch, so an unstubbed test would need a real RSA
+            # PEM plus /usr/bin/openssl to reach the code under test at all.
+            with patch("integrations_service._sign_rs256_with_openssl", return_value=b"sig"), \
+                 patch("urllib.request.urlopen", new=spy_urlopen):
+                # 1. file:// token_uri is rejected and no file contents leak.
+                with self.assertRaises(ValueError) as ctx_file:
+                    await integrations_service.verify_integration_credentials(
+                        provider="gcp", category="cloud", scope="", secret=json.dumps(sa),
+                    )
+                self.assertEqual(seen, [], f"file:// token_uri reached urlopen: {seen}")
+                self.assertNotIn(marker, str(ctx_file.exception))
+                self.assertIn("must use https", str(ctx_file.exception))
+
+                # 2. A non-allowlisted https host is rejected too — this is the SSRF and
+                #    PRIVATE-TOKEN-exfiltration half of the same defect.
+                with self.assertRaises(ValueError) as ctx_host:
+                    await integrations_service.verify_integration_credentials(
+                        provider="gitlab", category="scm", scope="",
+                        secret="glpat-dummy-token", endpoint="https://gitlab.internal:8080",
+                    )
+                self.assertEqual(seen, [], f"non-allowlisted gitlab host reached urlopen: {seen}")
+                self.assertIn("not an allowed host", str(ctx_host.exception))
+
+                # 3. A base that already carries a scheme is validated as given and never
+                #    re-prefixed: prefixing would yield "https://http://gitlab.internal",
+                #    which urlparse reads as host "http" and so slips past a scheme check.
+                self.assertEqual(
+                    integrations_service._normalize_provider_base(
+                        "http://gitlab.internal:8080", "https://gitlab.com",
+                    ),
+                    "http://gitlab.internal:8080",
+                )
+
+            # 4. Over-blocking guard — passes before AND after the fix, and is what catches
+            #    a validator that rejects everything: the documented default is still fetched
+            #    exactly once, at the provider's own host.
+            seen.clear()
+            default_sa = {k: v for k, v in sa.items() if k != "token_uri"}
+            with patch("integrations_service._sign_rs256_with_openssl", return_value=b"sig"), \
+                 patch("urllib.request.urlopen", new=spy_urlopen):
+                try:
+                    await integrations_service.verify_integration_credentials(
+                        provider="gcp", category="cloud", scope="", secret=json.dumps(default_sa),
+                    )
+                except ValueError:
+                    pass  # the stubbed fetch fails the exchange; only the URL matters here
+            self.assertEqual(seen, ["https://oauth2.googleapis.com/token"])
+
+            # 5. Same guard for gitlab with no endpoint configured.
+            seen.clear()
+            with patch("urllib.request.urlopen", new=spy_urlopen):
+                try:
+                    await integrations_service.verify_integration_credentials(
+                        provider="gitlab", category="scm", scope="", secret="glpat-dummy-token",
+                    )
+                except ValueError:
+                    pass
+            self.assertEqual(seen, ["https://gitlab.com/api/v4/user"])
+
+    async def test_integration_file_url_reflection_is_blocked_end_to_end(self):
+        """The user-visible harm: POST /api/integrations must not reflect file contents in the 400 detail."""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        import urllib.request
+
+        import auth
+        import org_context
+        import tesserak_router
+
+        real_urlopen = urllib.request.urlopen
+
+        with tempfile.TemporaryDirectory() as marker_dir:
+            target = Path(marker_dir) / "target.txt"
+            marker = "ROUTEMARKER-4b72de"
+            target.write_text(f"{marker}\nsecond line\n", encoding="utf-8")
+
+            sa = {
+                "type": "service_account",
+                "project_id": "proj-route",
+                "private_key_id": "kid-route",
+                "private_key": "-----BEGIN PRIVATE KEY-----\nnot-a-real-key\n-----END PRIVATE KEY-----\n",
+                "client_email": "svc@proj-route.iam.gserviceaccount.com",
+                "token_uri": f"file://{target}",
+            }
+
+            app = FastAPI()
+            app.include_router(org_context.router)
+            app.include_router(tesserak_router.router)
+            client = TestClient(app)
+
+            fetched = []
+
+            def _spy(req, *args, **kwargs):
+                fetched.append(getattr(req, "full_url", req))
+                # Delegate for file:// so a regression reproduces the real leak — the
+                # marker lands in the 400 detail — instead of a stub that would hide it.
+                return real_urlopen(req, *args, **kwargs)
+
+            with patch.object(org_context, "get_db", return_value=self.db_mgr), \
+                 patch.object(tesserak_router, "get_db", return_value=self.db_mgr), \
+                 patch.object(tesserak_router, "connection_manager", self.mgr), \
+                 patch.object(auth, "_require_auth_dependency", None), \
+                 patch("integrations_service._sign_rs256_with_openssl", return_value=b"sig"), \
+                 patch("urllib.request.urlopen", new=_spy):
+                org = client.post(
+                    "/api/orgs", headers={"X-User-Email": "ops@tesserak.io"}, json={"name": "Marker Org"}
+                ).json()
+
+                res = client.post(
+                    "/api/integrations",
+                    headers={"X-User-Email": "ops@tesserak.io", "X-Org-Id": org["id"]},
+                    json={
+                        "name": "gcp-marker",
+                        "provider": "gcp",
+                        "category": "cloud",
+                        "scope": "",
+                        "secret": json.dumps(sa),
+                    },
+                )
+
+            self.assertEqual(fetched, [], f"route fetched a caller-chosen URL: {fetched}")
+            self.assertEqual(res.status_code, 400, res.text)
+            detail = res.json().get("detail", "")
+            self.assertNotIn(marker, detail, f"file contents reflected to caller: {detail}")
+            self.assertIn("must use https", detail)
+
 
 class Phase3CloudFormationAndIamRoleOnboardingTests(unittest.IsolatedAsyncioTestCase):
     """Phase 3 tests for CloudFormation template, base caller resolution, onboarding metadata, role auto-discovery, PATCH, and ConnectionPublic redaction."""
