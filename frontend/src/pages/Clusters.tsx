@@ -31,6 +31,31 @@ import { apiUrl } from '../config/api';
 import { workspacePath } from '../components/ClusterWorkspace/api';
 import { invalidateSwrCache } from '../utils/swrCache';
 
+// Cobalt system tokens (frontend/src/styles/tokens.css is the source of truth)
+const cobalt = {
+  paper: '#f8fbfe',
+  paper2: '#eff3f8',
+  paper3: '#e3e8ef',
+  ink: '#111825',
+  ink2: '#363e49',
+  muted: '#5d646e',
+  rule: '#dadee4',
+  rule2: '#c2c8cf',
+  graphite: '#121823',
+  graphite2: '#1e2532',
+  graphiteInk: '#e3e8ee',
+  graphiteMuted: '#939ca9',
+  accent: '#0462d3',
+  accent2: '#75b4ff',
+  accentWash: '#e3f0ff',
+  accentDeep: '#0040bb',
+  error: '#be2323',
+  success: '#21763c',
+  warning: '#c47d04',
+  display: '"Familjen Grotesk", system-ui, sans-serif',
+  mono: '"JetBrains Mono", ui-monospace, monospace',
+};
+
 type ClusterFilter = 'all' | 'active' | 'synced' | 'drift' | 'deleted';
 
 const isClusterSynced = (c: Cluster) =>
@@ -227,18 +252,18 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
             <Typography
               variant="h4"
               component="h1"
-              sx={{ fontWeight: 800, color: '#09090b', letterSpacing: '-0.02em' }}
+              sx={{ fontWeight: 600, color: cobalt.ink, letterSpacing: '-0.028em' }}
             >
               EKS Clusters
             </Typography>
             <Chip
-              icon={<StorageIcon sx={{ color: '#60a5fa !important', fontSize: 16 }} />}
-              label="AWS EKS Control Plane · 60s Sync"
+              icon={<StorageIcon sx={{ color: `${cobalt.accent2} !important`, fontSize: 16 }} />}
+              label="AWS EKS Control Plane (60s sync)"
               size="small"
-              sx={{ bgcolor: '#09090b', color: '#ffffff', fontWeight: 600 }}
+              sx={{ bgcolor: cobalt.graphite, color: cobalt.graphiteInk, fontWeight: 500, border: 'none' }}
             />
           </Box>
-          <Typography variant="body2" sx={{ color: '#475569' }}>
+          <Typography variant="body2" sx={{ color: cobalt.ink2, maxWidth: '68ch' }}>
             Provision Amazon EKS clusters, reconcile local-to-AWS control plane drift, and inspect live Kubernetes API endpoints.
           </Typography>
         </Box>
@@ -252,7 +277,7 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
             startIcon={helpers.loading ? <CircularProgress size={16} /> : <RefreshIcon />}
             disabled={helpers.loading}
             onClick={() => helpers.refreshClusters(true)}
-            sx={{ borderColor: '#09090b', color: '#09090b' }}
+            sx={{ borderColor: cobalt.rule2, color: cobalt.ink }}
           >
             Refresh
           </Button>
@@ -279,21 +304,17 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
 
       <Grid container spacing={2.5}>
         <Grid item xs={12} sm={6} lg={3}>
-          <Perspective3DCard
-            sx={{
-              p: 2.5,
-              bgcolor: '#09090b',
-              color: '#ffffff',
-              border: '1px solid rgba(59, 130, 246, 0.45)',
-            }}
-          >
-            <Typography variant="caption" sx={{ color: '#93c5fd', fontWeight: 700 }}>
-              TRACKED EKS CLUSTERS
+          <Perspective3DCard sx={{ p: 2.5 }}>
+            <Typography variant="caption" sx={{ color: cobalt.muted, fontWeight: 500 }}>
+              Tracked EKS clusters
             </Typography>
-            <Typography variant="h4" sx={{ fontWeight: 800, mt: 0.5 }}>
+            <Typography
+              variant="h4"
+              sx={{ fontWeight: 600, fontFamily: cobalt.display, fontVariantNumeric: 'tabular-nums', mt: 0.5 }}
+            >
               {clusters.length}
             </Typography>
-            <Typography variant="caption" sx={{ color: '#cbd5e1' }}>
+            <Typography variant="caption" sx={{ color: cobalt.muted }}>
               {activeCount} active in AWS EKS
             </Typography>
           </Perspective3DCard>
@@ -301,13 +322,16 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
 
         <Grid item xs={12} sm={6} lg={3}>
           <Perspective3DCard sx={{ p: 2.5 }}>
-            <Typography variant="caption" sx={{ color: '#64748b', fontWeight: 700 }}>
-              SYNCED WITH AWS
+            <Typography variant="caption" sx={{ color: cobalt.muted, fontWeight: 500 }}>
+              Synced with AWS
             </Typography>
-            <Typography variant="h4" sx={{ fontWeight: 800, color: '#09090b', mt: 0.5 }}>
+            <Typography
+              variant="h4"
+              sx={{ fontWeight: 600, fontFamily: cobalt.display, fontVariantNumeric: 'tabular-nums', color: cobalt.ink, mt: 0.5 }}
+            >
               {syncedCount}
             </Typography>
-            <Typography variant="caption" sx={{ color: '#2563eb', fontWeight: 600 }}>
+            <Typography variant="caption" sx={{ color: cobalt.muted }}>
               Version, status &amp; endpoint match
             </Typography>
           </Perspective3DCard>
@@ -315,16 +339,16 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
 
         <Grid item xs={12} sm={6} lg={3}>
           <Perspective3DCard sx={{ p: 2.5 }}>
-            <Typography variant="caption" sx={{ color: '#64748b', fontWeight: 700 }}>
-              DRIFT / UNSYNCED
+            <Typography variant="caption" sx={{ color: cobalt.muted, fontWeight: 500 }}>
+              Drift / unsynced
             </Typography>
             <Typography
               variant="h4"
-              sx={{ fontWeight: 800, color: diffCount > 0 ? '#d97706' : '#09090b', mt: 0.5 }}
+              sx={{ fontWeight: 600, fontFamily: cobalt.display, fontVariantNumeric: 'tabular-nums', color: diffCount > 0 ? cobalt.warning : cobalt.ink, mt: 0.5 }}
             >
               {diffCount + clusters.filter((c) => c.stateStatus === 'missing_local').length}
             </Typography>
-            <Typography variant="caption" sx={{ color: '#475569' }}>
+            <Typography variant="caption" sx={{ color: cobalt.muted }}>
               {diffCount} state diff · {clusters.filter((c) => c.stateStatus === 'missing_local').length} AWS-only
             </Typography>
           </Perspective3DCard>
@@ -332,16 +356,16 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
 
         <Grid item xs={12} sm={6} lg={3}>
           <Perspective3DCard sx={{ p: 2.5 }}>
-            <Typography variant="caption" sx={{ color: '#64748b', fontWeight: 700 }}>
-              MISSING / DELETED
+            <Typography variant="caption" sx={{ color: cobalt.muted, fontWeight: 500 }}>
+              Missing / deleted
             </Typography>
             <Typography
               variant="h4"
-              sx={{ fontWeight: 800, color: deletedCount > 0 ? '#dc2626' : '#09090b', mt: 0.5 }}
+              sx={{ fontWeight: 600, fontFamily: cobalt.display, fontVariantNumeric: 'tabular-nums', color: deletedCount > 0 ? cobalt.error : cobalt.ink, mt: 0.5 }}
             >
               {deletedCount}
             </Typography>
-            <Typography variant="caption" sx={{ color: '#475569' }}>
+            <Typography variant="caption" sx={{ color: cobalt.muted }}>
               Retained 7 days for audit history
             </Typography>
           </Perspective3DCard>
@@ -351,7 +375,7 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
       <Grid container spacing={3}>
         <Grid item xs={12} md={5}>
           <Perspective3DCard sx={{ p: 2.5, height: '100%' }}>
-            <Typography variant="h6" component="h2" sx={{ fontWeight: 700, color: '#09090b', mb: 1.5 }}>
+            <Typography variant="h6" component="h2" sx={{ fontWeight: 500, color: cobalt.ink, mb: 1.5 }}>
               EKS State Health
             </Typography>
             <ClusterHealth data={healthData} />
@@ -371,18 +395,18 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
           >
             <Box>
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1 }}>
-                <SyncIcon sx={{ color: '#2563eb' }} />
-                <Typography variant="h6" component="h2" sx={{ fontWeight: 700, color: '#09090b' }}>
+                <SyncIcon sx={{ color: cobalt.accent }} />
+                <Typography variant="h6" component="h2" sx={{ fontWeight: 500, color: cobalt.ink }}>
                   Local-to-AWS State Reconciliation
                 </Typography>
               </Box>
-              <Typography variant="body2" sx={{ color: '#475569' }}>
+              <Typography variant="body2" sx={{ color: cobalt.ink2, maxWidth: '68ch' }}>
                 {clusters.length === 0
                   ? 'No active EKS clusters found yet. Connect an AWS IAM account in Integrations or launch a new EKS cluster to start live state tracking.'
                   : `Comparing ${clusters.length} tracked cluster(s) against AWS EKS describe_cluster every 60 seconds. Use Sync on any row to pull live AWS configuration into local state.`}
               </Typography>
               {helpers.lastUpdated && (
-                <Typography variant="caption" sx={{ color: '#64748b', display: 'block', mt: 1 }}>
+                <Typography variant="caption" sx={{ color: cobalt.muted, display: 'block', mt: 1 }}>
                   Last polled: {helpers.lastUpdated.toLocaleTimeString()}
                 </Typography>
               )}
@@ -394,7 +418,7 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
                 variant="outlined"
                 startIcon={<CableIcon />}
                 onClick={() => onNavigate('/integrations')}
-                sx={{ borderColor: '#09090b', color: '#09090b', fontWeight: 700 }}
+                sx={{ borderColor: cobalt.rule2, color: cobalt.ink }}
               >
                 AWS IAM Connectors
               </Button>
@@ -403,7 +427,7 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
                 variant="outlined"
                 startIcon={<GuardrailIcon />}
                 onClick={() => onNavigate('/guardrails')}
-                sx={{ borderColor: 'rgba(15,23,42,0.22)', color: '#09090b', fontWeight: 700 }}
+                sx={{ borderColor: cobalt.rule2, color: cobalt.ink }}
               >
                 EKS Guardrail Audit
               </Button>
@@ -417,8 +441,9 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
           sx={{
             px: 3,
             py: 2,
-            bgcolor: '#09090b',
-            color: '#ffffff',
+            bgcolor: cobalt.paper,
+            color: cobalt.ink,
+            borderBottom: `1px solid ${cobalt.rule}`,
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: { xs: 'flex-start', md: 'center' },
@@ -427,8 +452,8 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
           }}
         >
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-            <StorageIcon sx={{ color: '#60a5fa', fontSize: 20 }} />
-            <Typography variant="subtitle1" component="h2" sx={{ fontWeight: 700 }}>
+            <StorageIcon sx={{ color: cobalt.accent, fontSize: 20 }} />
+            <Typography variant="subtitle1" component="h2" sx={{ fontWeight: 500, color: cobalt.ink }}>
               Kubernetes Clusters Inventory
             </Typography>
           </Box>
@@ -443,19 +468,14 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
               InputProps={{
                 startAdornment: (
                   <InputAdornment position="start">
-                    <SearchIcon sx={{ color: '#94a3b8', fontSize: 18 }} />
+                    <SearchIcon sx={{ color: cobalt.muted, fontSize: 18 }} />
                   </InputAdornment>
                 ),
               }}
               sx={{
                 minWidth: { xs: '100%', sm: 240 },
-                bgcolor: '#18181b',
-                borderRadius: 1.5,
                 '& .MuiOutlinedInput-root': {
-                  color: '#ffffff',
                   fontSize: '0.84rem',
-                  '& fieldset': { borderColor: 'rgba(96, 165, 250, 0.35)' },
-                  '&:hover fieldset': { borderColor: '#60a5fa' },
                 },
               }}
             />
@@ -466,7 +486,7 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
           sx={{
             px: 3,
             py: 1.5,
-            borderBottom: '1px solid rgba(15, 23, 42, 0.08)',
+            borderBottom: `1px solid ${cobalt.rule}`,
             display: 'flex',
             gap: 1,
             flexWrap: 'wrap',
@@ -483,10 +503,10 @@ const ClustersContent: React.FC<ClustersContentProps> = ({
                 size="small"
                 onClick={() => setFilter(fc.id)}
                 sx={{
-                  fontWeight: 700,
-                  bgcolor: active ? '#09090b' : '#f1f5f9',
-                  color: active ? '#ffffff' : '#334155',
-                  border: active ? '1px solid #2563eb' : '1px solid transparent',
+                  fontWeight: 500,
+                  bgcolor: active ? cobalt.accentWash : cobalt.paper2,
+                  color: active ? cobalt.accentDeep : cobalt.ink2,
+                  border: active ? `1px solid ${cobalt.accent}` : '1px solid transparent',
                 }}
               />
             );

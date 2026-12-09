@@ -10,7 +10,8 @@ interface ClusterHealthProps {
   }>;
 }
 
-const COLORS = ['#4caf50', '#ff9800', '#f44336'];
+// Cobalt semantic status colors (tokens.css: --color-success / --color-warning / --color-error)
+const COLORS = ['#21763c', '#c47d04', '#be2323'];
 
 const ClusterHealth: React.FC<ClusterHealthProps> = ({ data }) => {
   const total = data.reduce((sum, item) => sum + item.value, 0);
@@ -42,7 +43,7 @@ const ClusterHealth: React.FC<ClusterHealthProps> = ({ data }) => {
             {chartData.map((_, index) => (
               <Cell
                 key={`cell-${index}`}
-                fill={total > 0 ? COLORS[index % COLORS.length] : '#e2e8f0'}
+                fill={total > 0 ? COLORS[index % COLORS.length] : '#e3e8ef'}
               />
             ))}
           </Pie>
@@ -57,7 +58,10 @@ const ClusterHealth: React.FC<ClusterHealthProps> = ({ data }) => {
             pointerEvents: 'none',
           }}
         >
-          <Typography variant="subtitle1" sx={{ fontWeight: 700, color: 'text.primary' }}>
+          <Typography
+          variant="subtitle1"
+          sx={{ fontWeight: 600, fontFamily: '"Familjen Grotesk", system-ui, sans-serif', fontVariantNumeric: 'tabular-nums', color: 'text.primary' }}
+        >
             {total}
           </Typography>
         </Box>
@@ -75,7 +79,7 @@ const ClusterHealth: React.FC<ClusterHealthProps> = ({ data }) => {
                 flexShrink: 0,
               }}
             />
-            <Typography variant="body2" sx={{ fontWeight: 500, color: 'text.primary' }}>
+            <Typography variant="body2" sx={{ fontWeight: 500, color: 'text.primary', fontVariantNumeric: 'tabular-nums' }}>
               {entry.name}: <strong>{entry.value}</strong>
             </Typography>
           </Box>

@@ -45,6 +45,31 @@ import { formatRelativeTime } from '../utils/dateUtils';
 import { apiUrl } from '../config/api';
 import { fetchWithSwr, invalidateSwrCache, readSwrCache } from '../utils/swrCache';
 
+// Cobalt system tokens (frontend/src/styles/tokens.css is the source of truth)
+const cobalt = {
+  paper: '#f8fbfe',
+  paper2: '#eff3f8',
+  paper3: '#e3e8ef',
+  ink: '#111825',
+  ink2: '#363e49',
+  muted: '#5d646e',
+  rule: '#dadee4',
+  rule2: '#c2c8cf',
+  graphite: '#121823',
+  graphite2: '#1e2532',
+  graphiteInk: '#e3e8ee',
+  graphiteMuted: '#939ca9',
+  accent: '#0462d3',
+  accent2: '#75b4ff',
+  accentWash: '#e3f0ff',
+  accentDeep: '#0040bb',
+  error: '#be2323',
+  success: '#21763c',
+  warning: '#c47d04',
+  display: '"Familjen Grotesk", system-ui, sans-serif',
+  mono: '"JetBrains Mono", ui-monospace, monospace',
+};
+
 type AlertFilter = 'all' | PlatformAlertSeverity;
 
 const SEVERITY_STYLES: Record<
@@ -53,24 +78,24 @@ const SEVERITY_STYLES: Record<
 > = {
   error: {
     label: 'CRITICAL',
-    bg: '#fee2e2',
-    color: '#b91c1c',
-    border: 'rgba(220, 38, 38, 0.35)',
-    icon: <ErrorOutlineIcon sx={{ fontSize: 17, color: '#dc2626' }} />,
+    bg: 'rgba(190, 35, 35, 0.08)',
+    color: '#8f1a1a',
+    border: 'rgba(190, 35, 35, 0.3)',
+    icon: <ErrorOutlineIcon sx={{ fontSize: 17, color: cobalt.error }} />,
   },
   warning: {
     label: 'WARNING',
-    bg: '#fef3c7',
-    color: '#92400e',
-    border: 'rgba(217, 119, 6, 0.35)',
-    icon: <WarningAmberIcon sx={{ fontSize: 17, color: '#d97706' }} />,
+    bg: 'rgba(196, 125, 4, 0.1)',
+    color: '#8a5a03',
+    border: 'rgba(196, 125, 4, 0.32)',
+    icon: <WarningAmberIcon sx={{ fontSize: 17, color: cobalt.warning }} />,
   },
   info: {
     label: 'INFO',
-    bg: '#eff6ff',
-    color: '#1d4ed8',
-    border: 'rgba(37, 99, 235, 0.3)',
-    icon: <InfoOutlinedIcon sx={{ fontSize: 17, color: '#2563eb' }} />,
+    bg: cobalt.accentWash,
+    color: cobalt.accentDeep,
+    border: 'rgba(4, 98, 211, 0.3)',
+    icon: <InfoOutlinedIcon sx={{ fontSize: 17, color: cobalt.accent }} />,
   },
 };
 
@@ -181,7 +206,7 @@ const Dashboard: React.FC = () => {
       value: overview ? `${overview.connectedIntegrations}/${overview.integrationsCount}` : '—',
       subtitle: 'Live AWS STS, Git, ECR & DNS',
       path: '/integrations',
-      icon: <CableIcon sx={{ color: '#2563eb' }} />,
+      icon: <CableIcon sx={{ color: cobalt.muted }} />,
     },
     {
       title: 'Live AWS Resources',
@@ -192,7 +217,7 @@ const Dashboard: React.FC = () => {
           : 'Connect AWS IAM to sync'
         : 'RDS · Redis · S3 · SQS',
       path: '/resources',
-      icon: <CloudQueueIcon sx={{ color: '#2563eb' }} />,
+      icon: <CloudQueueIcon sx={{ color: cobalt.muted }} />,
     },
     {
       title: 'CI/CD Pipelines',
@@ -203,15 +228,14 @@ const Dashboard: React.FC = () => {
           : `${overview.healthyPipelines} succeeded · Git & kubectl`
         : 'Verified GitOps workflows',
       path: '/pipelines',
-      icon: <PipelineIcon sx={{ color: '#2563eb' }} />,
+      icon: <PipelineIcon sx={{ color: cobalt.muted }} />,
     },
     {
       title: 'Policy Guardrails',
       value: overview ? `${overview.enabledGuardrails}/${overview.totalGuardrails}` : '—',
       subtitle: overview ? `${overview.pendingApprovals} pending approvals` : 'Policy engine & approvals',
       path: '/guardrails',
-      icon: <GuardrailIcon sx={{ color: '#60a5fa' }} />,
-      dark: true,
+      icon: <GuardrailIcon sx={{ color: cobalt.muted }} />,
     },
   ];
 
@@ -391,17 +415,22 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
           isRun ? (
             <CircularProgress size={13} />
           ) : isOk ? (
-            <CheckCircleIcon sx={{ color: '#2563eb !important', fontSize: 15 }} />
+            <CheckCircleIcon sx={{ color: `${cobalt.success} !important`, fontSize: 15 }} />
           ) : isFail ? (
-            <ErrorOutlineIcon sx={{ color: '#dc2626 !important', fontSize: 15 }} />
+            <ErrorOutlineIcon sx={{ color: `${cobalt.error} !important`, fontSize: 15 }} />
           ) : undefined
         }
         label={dep.runNumber > 0 ? `#${dep.runNumber} · ${dep.status}` : dep.status}
         sx={{
-          fontWeight: 700,
+          fontWeight: 500,
           fontSize: '0.73rem',
-          bgcolor: isOk || isRun ? '#eff6ff' : isFail ? '#fee2e2' : '#f1f5f9',
-          color: isOk || isRun ? '#1d4ed8' : isFail ? '#b91c1c' : '#334155',
+          bgcolor: isFail
+            ? 'rgba(190, 35, 35, 0.08)'
+            : isOk || isRun
+            ? cobalt.accentWash
+            : cobalt.paper2,
+          color: isFail ? '#8f1a1a' : isOk || isRun ? cobalt.accentDeep : cobalt.ink2,
+          border: 'none',
         }}
       />
     );
@@ -409,15 +438,15 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
 
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-      {/* Executive Header */}
+      {/* Executive header: the page's one graphite band, on the 8x16 field ground */}
       <Box
+        className="field-ground field-ground--graphite cut-panel"
         sx={{
           p: { xs: 2.5, sm: 3.5 },
-          borderRadius: '20px',
-          bgcolor: '#09090b',
-          color: '#ffffff',
-          border: '1px solid rgba(59, 130, 246, 0.35)',
-          boxShadow: '0 22px 48px -20px rgba(9, 9, 11, 0.55)',
+          bgcolor: cobalt.graphite2,
+          color: cobalt.graphiteInk,
+          border: `1px solid ${cobalt.graphite}`,
+          boxShadow: 'var(--shadow-card)',
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: { xs: 'flex-start', md: 'center' },
@@ -425,12 +454,12 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
           gap: 2,
         }}
       >
-        <Box sx={{ minWidth: 0 }}>
+        <Box sx={{ minWidth: 0, position: 'relative', zIndex: 1 }}>
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, flexWrap: 'wrap', mb: 0.5 }}>
             <Typography
               variant="h4"
               component="h1"
-              sx={{ fontWeight: 800, color: '#ffffff', letterSpacing: '-0.02em' }}
+              sx={{ fontWeight: 500, color: cobalt.graphiteInk, letterSpacing: '-0.028em' }}
             >
               Platform Overview
             </Typography>
@@ -438,19 +467,19 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
               label="Tesserak | EKS & Cloud IDP"
               size="small"
               sx={{
-                bgcolor: 'rgba(37, 99, 235, 0.2)',
-                color: '#93c5fd',
-                border: '1px solid rgba(96, 165, 250, 0.4)',
-                fontWeight: 700,
+                bgcolor: 'rgba(117, 180, 255, 0.14)',
+                color: cobalt.accent2,
+                border: '1px solid rgba(117, 180, 255, 0.35)',
+                fontWeight: 500,
               }}
             />
           </Box>
-          <Typography variant="body2" sx={{ color: '#cbd5e1' }}>
+          <Typography variant="body2" sx={{ color: cobalt.graphiteMuted, maxWidth: '68ch' }}>
             Real-time control plane visibility across active platform alerts, recent GitOps pipeline deployments, AWS resources, and EKS fleet health.
           </Typography>
         </Box>
 
-        <Box sx={{ display: 'flex', gap: 1.25, flexWrap: 'wrap', flexShrink: 0 }}>
+        <Box sx={{ display: 'flex', gap: 1.25, flexWrap: 'wrap', flexShrink: 0, position: 'relative', zIndex: 1 }}>
           <Button
             variant="outlined"
             startIcon={
@@ -462,28 +491,19 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
             }
             onClick={onRefreshAll}
             sx={{
-              color: '#ffffff',
-              borderColor: 'rgba(148, 163, 184, 0.45)',
-              '&:hover': { borderColor: '#60a5fa', bgcolor: 'rgba(37, 99, 235, 0.16)' },
+              color: cobalt.graphiteInk,
+              borderColor: 'rgba(227, 232, 238, 0.35)',
+              '&:hover': { borderColor: cobalt.accent2, color: cobalt.accent2, backgroundColor: 'rgba(117, 180, 255, 0.1)' },
             }}
           >
             Refresh
           </Button>
           <Button
             variant="contained"
+            color="primary"
             startIcon={<AddIcon />}
             onClick={() => onNavigate('/create-cluster')}
-            sx={{
-              px: 2.5,
-              py: 1.1,
-              bgcolor: '#2563eb !important',
-              background: 'linear-gradient(135deg, #2563eb 0%, #3b82f6 100%) !important',
-              color: '#ffffff',
-              fontWeight: 700,
-              '&:hover': {
-                background: 'linear-gradient(135deg, #1d4ed8 0%, #2563eb 100%) !important',
-              },
-            }}
+            sx={{ px: 2.5, py: 1.1 }}
           >
             Launch EKS Cluster
           </Button>
@@ -504,9 +524,6 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
               sx={{
                 height: '100%',
                 overflow: 'hidden',
-                bgcolor: card.dark ? '#09090b' : 'rgba(255,255,255,0.96)',
-                color: card.dark ? '#ffffff' : '#09090b',
-                border: card.dark ? '1px solid rgba(59,130,246,0.45)' : undefined,
               }}
             >
               <ButtonBase
@@ -520,34 +537,43 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                   flexDirection: 'column',
                   alignItems: 'stretch',
                   textAlign: 'left',
-                  borderRadius: '18px',
+                  borderRadius: 'calc(var(--radius-card) - 2px)',
                   '&:focus-visible': {
-                    outline: '3px solid #2563eb',
-                    outlineOffset: '-3px',
+                    outline: '2px solid var(--color-focus)',
+                    outlineOffset: '-2px',
                   },
                 }}
               >
-                <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 1 }}>
+                <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 0.5 }}>
                   <Typography
                     variant="caption"
                     sx={{
-                      fontWeight: 700,
-                      textTransform: 'uppercase',
-                      color: card.dark ? '#93c5fd' : '#64748b',
+                      fontWeight: 500,
+                      color: cobalt.muted,
                     }}
                   >
                     {card.title}
                   </Typography>
                   {card.icon}
                 </Box>
-                <Typography variant="h4" sx={{ fontWeight: 800, mb: 0.5 }}>
+                <Typography
+                  variant="h4"
+                  sx={{
+                    fontWeight: 500,
+                    fontFamily: cobalt.display,
+                    fontVariantNumeric: 'tabular-nums',
+                    letterSpacing: '-0.028em',
+                    color: cobalt.ink,
+                    mb: 0.5,
+                  }}
+                >
                   {card.value}
                 </Typography>
                 <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 1 }}>
-                  <Typography variant="caption" sx={{ color: card.dark ? '#cbd5e1' : '#475569' }}>
+                  <Typography variant="caption" sx={{ color: cobalt.muted }}>
                     {card.subtitle}
                   </Typography>
-                  <ArrowForwardIcon sx={{ fontSize: 16, color: card.dark ? '#60a5fa' : '#2563eb', flexShrink: 0 }} />
+                  <ArrowForwardIcon sx={{ fontSize: 16, color: cobalt.accent, flexShrink: 0 }} />
                 </Box>
               </ButtonBase>
             </Perspective3DCard>
@@ -579,31 +605,31 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
             >
               <Box sx={{ minWidth: 0 }}>
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                  <AlertIcon sx={{ color: criticalAlertCount > 0 ? '#dc2626' : '#2563eb' }} />
-                  <Typography variant="h6" component="h2" sx={{ fontWeight: 800, color: '#09090b' }}>
+                  <AlertIcon sx={{ color: criticalAlertCount > 0 ? cobalt.error : cobalt.accent }} />
+                  <Typography variant="h6" component="h2" sx={{ fontWeight: 500, color: cobalt.ink }}>
                     Alerts &amp; Attention
                   </Typography>
                   <Chip
                     size="small"
                     label={allAlerts.length === 0 ? 'All Clear' : `${allAlerts.length} Active`}
                     sx={{
-                      fontWeight: 700,
+                      fontWeight: 500,
                       bgcolor:
                         criticalAlertCount > 0
-                          ? '#fee2e2'
+                          ? 'rgba(190, 35, 35, 0.08)'
                           : warningAlertCount > 0
-                          ? '#fef3c7'
-                          : '#eff6ff',
+                          ? 'rgba(196, 125, 4, 0.1)'
+                          : cobalt.accentWash,
                       color:
                         criticalAlertCount > 0
-                          ? '#b91c1c'
+                          ? '#8f1a1a'
                           : warningAlertCount > 0
-                          ? '#92400e'
-                          : '#1d4ed8',
+                          ? '#8a5a03'
+                          : cobalt.accentDeep,
                     }}
                   />
                 </Box>
-                <Typography variant="caption" sx={{ color: '#64748b' }}>
+                <Typography variant="caption" sx={{ color: cobalt.muted }}>
                   Live drift, guardrail approvals, pipeline failures, and cluster state checks
                 </Typography>
               </Box>
@@ -612,7 +638,7 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                 size="small"
                 variant="outlined"
                 onClick={() => onNavigate('/guardrails')}
-                sx={{ borderColor: 'rgba(15,23,42,0.22)', color: '#09090b', fontWeight: 700 }}
+                sx={{ borderColor: cobalt.rule2, color: cobalt.ink, fontWeight: 500 }}
               >
                 Guardrails
               </Button>
@@ -634,10 +660,10 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                     label={pill.label}
                     onClick={() => setAlertFilter(pill.id)}
                     sx={{
-                      fontWeight: 700,
+                      fontWeight: 500,
                       fontSize: '0.73rem',
-                      bgcolor: selected ? '#09090b' : '#f1f5f9',
-                      color: selected ? '#ffffff' : '#334155',
+                      bgcolor: selected ? cobalt.graphite : cobalt.paper2,
+                      color: selected ? cobalt.graphiteInk : cobalt.ink2,
                     }}
                   />
                 );
@@ -652,19 +678,19 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                   py: 4,
                   px: 2,
                   textAlign: 'center',
-                  bgcolor: '#f8fafc',
+                  bgcolor: cobalt.paper,
                   borderRadius: 2.5,
-                  border: '1px dashed rgba(37, 99, 235, 0.25)',
+                  border: '1px dashed rgba(4, 98, 211, 0.3)',
                   my: 'auto',
                 }}
               >
-                <CheckCircleIcon sx={{ fontSize: 34, color: '#2563eb', mb: 0.75 }} />
-                <Typography variant="subtitle2" sx={{ fontWeight: 700, color: '#09090b' }}>
+                <CheckCircleIcon sx={{ fontSize: 34, color: cobalt.accent, mb: 0.75 }} />
+                <Typography variant="subtitle2" sx={{ fontWeight: 500, color: cobalt.ink }}>
                   {allAlerts.length === 0
                     ? 'No Active Platform Alerts'
                     : `No ${alertFilter} alerts right now`}
                 </Typography>
-                <Typography variant="caption" sx={{ color: '#64748b', display: 'block', mt: 0.5 }}>
+                <Typography variant="caption" sx={{ color: cobalt.muted, display: 'block', mt: 0.5 }}>
                   {allAlerts.length === 0
                     ? 'Connected AWS accounts, guardrails, and CI/CD pipelines report no unresolved incidents.'
                     : 'Switch filter above to view other platform notices.'}
@@ -697,7 +723,7 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                         p: 1.5,
                         borderRadius: 2.5,
                         border: `1px solid ${meta.border}`,
-                        bgcolor: '#ffffff',
+                        bgcolor: meta.bg,
                         display: 'flex',
                         flexDirection: 'column',
                         gap: 0.8,
@@ -720,7 +746,7 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                             sx={{
                               height: 20,
                               fontSize: '0.66rem',
-                              fontWeight: 800,
+                              fontWeight: 500,
                               bgcolor: meta.bg,
                               color: meta.color,
                             }}
@@ -732,28 +758,28 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                             sx={{
                               height: 20,
                               fontSize: '0.68rem',
-                              fontWeight: 600,
-                              borderColor: 'rgba(15,23,42,0.16)',
-                              color: '#334155',
+                              fontWeight: 500,
+                              borderColor: cobalt.rule2,
+                              color: cobalt.ink2,
                             }}
                           />
                         </Box>
                         <Typography
                           variant="caption"
                           title={alert.timestamp}
-                          sx={{ color: '#64748b', fontSize: '0.72rem' }}
+                          sx={{ color: cobalt.muted, fontSize: '0.72rem' }}
                         >
                           {formatRelativeTime(alert.timestamp)}
                         </Typography>
                       </Box>
 
                       <Box sx={{ minWidth: 0 }}>
-                        <Typography variant="body2" sx={{ fontWeight: 700, color: '#09090b' }}>
+                        <Typography variant="body2" sx={{ fontWeight: 500, color: cobalt.ink }}>
                           {alert.title}
                         </Typography>
                         <Typography
                           variant="caption"
-                          sx={{ color: '#475569', display: 'block', mt: 0.25, wordBreak: 'break-word' }}
+                          sx={{ color: cobalt.ink2, display: 'block', mt: 0.25, wordBreak: 'break-word' }}
                         >
                           {alert.detail}
                         </Typography>
@@ -764,7 +790,7 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                           size="small"
                           endIcon={<ArrowForwardIcon sx={{ fontSize: 14 }} />}
                           onClick={() => onNavigate(alert.actionPath)}
-                          sx={{ fontSize: '0.76rem', py: 0.25, color: '#2563eb' }}
+                          sx={{ fontSize: '0.76rem', py: 0.25, color: cobalt.accent }}
                         >
                           {alert.actionLabel}
                         </Button>
@@ -799,17 +825,17 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
             >
               <Box sx={{ minWidth: 0 }}>
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
-                  <RocketLaunchIcon sx={{ color: '#2563eb' }} />
-                  <Typography variant="h6" component="h2" sx={{ fontWeight: 800, color: '#09090b' }}>
+                  <RocketLaunchIcon sx={{ color: cobalt.accent }} />
+                  <Typography variant="h6" component="h2" sx={{ fontWeight: 500, color: cobalt.ink }}>
                     Recent Deployments
                   </Typography>
                   <Chip
                     size="small"
                     label={`${overview?.pipelinesCount ?? 0} Pipelines`}
-                    sx={{ bgcolor: '#09090b', color: '#ffffff', fontWeight: 700 }}
+                    sx={{ bgcolor: cobalt.accentWash, color: cobalt.accentDeep, fontWeight: 500 }}
                   />
                 </Box>
-                <Typography variant="caption" sx={{ color: '#64748b' }}>
+                <Typography variant="caption" sx={{ color: cobalt.muted }}>
                   Latest CI/CD pipeline runs across Git repositories, Guardrail scans, and kubectl / EKS deploys
                 </Typography>
               </Box>
@@ -820,7 +846,7 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                   variant="outlined"
                   endIcon={<ArrowForwardIcon />}
                   onClick={() => onNavigate('/pipelines')}
-                  sx={{ borderColor: '#09090b', color: '#09090b', fontWeight: 700 }}
+                  sx={{ borderColor: cobalt.ink, color: cobalt.ink, fontWeight: 500 }}
                 >
                   All Pipelines
                 </Button>
@@ -831,20 +857,20 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
               <Chip
                 size="small"
                 label={`Running: ${runningCount}`}
-                sx={{ bgcolor: '#eff6ff', color: '#1d4ed8', fontWeight: 700, fontSize: '0.73rem' }}
+                sx={{ bgcolor: cobalt.accentWash, color: cobalt.accentDeep, fontWeight: 500, fontSize: '0.73rem' }}
               />
               <Chip
                 size="small"
                 label={`Succeeded: ${succeededCount}`}
-                sx={{ bgcolor: '#dcfce7', color: '#16a34a', fontWeight: 700, fontSize: '0.73rem' }}
+                sx={{ bgcolor: 'rgba(33, 118, 60, 0.1)', color: cobalt.success, fontWeight: 500, fontSize: '0.73rem' }}
               />
               <Chip
                 size="small"
                 label={`Failed: ${failedCount}`}
                 sx={{
-                  bgcolor: failedCount > 0 ? '#fee2e2' : '#f1f5f9',
-                  color: failedCount > 0 ? '#b91c1c' : '#475569',
-                  fontWeight: 700,
+                  bgcolor: failedCount > 0 ? 'rgba(190, 35, 35, 0.08)' : cobalt.paper2,
+                  color: failedCount > 0 ? '#8f1a1a' : cobalt.ink2,
+                  fontWeight: 500,
                   fontSize: '0.73rem',
                 }}
               />
@@ -858,19 +884,19 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                   py: 4.5,
                   px: 2.5,
                   textAlign: 'center',
-                  bgcolor: '#f8fafc',
+                  bgcolor: cobalt.paper,
                   borderRadius: 2.5,
-                  border: '1px dashed rgba(15, 23, 42, 0.18)',
+                  border: '1px dashed rgba(17, 24, 37, 0.2)',
                   my: 'auto',
                 }}
               >
-                <PipelineIcon sx={{ fontSize: 38, color: '#2563eb', mb: 1 }} />
-                <Typography variant="subtitle1" sx={{ fontWeight: 700, color: '#09090b' }}>
+                <PipelineIcon sx={{ fontSize: 38, color: cobalt.accent, mb: 1 }} />
+                <Typography variant="subtitle1" sx={{ fontWeight: 500, color: cobalt.ink }}>
                   No Recent Pipeline Deployments Yet
                 </Typography>
                 <Typography
                   variant="body2"
-                  sx={{ color: '#475569', maxWidth: 460, mx: 'auto', mt: 0.5, mb: 2 }}
+                  sx={{ color: cobalt.ink2, maxWidth: 460, mx: 'auto', mt: 0.5, mb: 2 }}
                 >
                   Configure a verified GitOps pipeline (`git ls-remote`, Guardrail manifest scan, and `kubectl apply`) to track every rollout here.
                 </Typography>
@@ -910,14 +936,14 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                       sx={{
                         p: 1.75,
                         borderRadius: 2.5,
-                        border: '1px solid rgba(15, 23, 42, 0.1)',
+                        border: '1px solid rgba(17, 24, 37, 0.12)',
                         bgcolor: '#ffffff',
                         display: 'flex',
                         flexDirection: 'column',
                         gap: 1,
                         '&:hover': {
-                          borderColor: 'rgba(37, 99, 235, 0.38)',
-                          bgcolor: '#fafcff',
+                          borderColor: 'rgba(4, 98, 211, 0.4)',
+                          bgcolor: cobalt.paper2,
                         },
                       }}
                     >
@@ -931,7 +957,7 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                         }}
                       >
                         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap', minWidth: 0 }}>
-                          <Typography variant="subtitle2" sx={{ fontWeight: 800, color: '#09090b' }}>
+                          <Typography variant="subtitle2" sx={{ fontWeight: 500, color: cobalt.ink }}>
                             {dep.pipelineName}
                           </Typography>
                           {renderDeploymentStatusChip(dep)}
@@ -939,9 +965,9 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                             size="small"
                             label={`${dep.targetCluster} (${dep.namespace})`}
                             sx={{
-                              bgcolor: '#09090b',
-                              color: '#ffffff',
-                              fontWeight: 600,
+                              bgcolor: cobalt.graphite,
+                              color: cobalt.graphiteInk,
+                              fontWeight: 500,
                               fontSize: '0.71rem',
                               maxWidth: 230,
                             }}
@@ -957,8 +983,8 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                               onNavigate(`/pipelines?pipelineId=${encodeURIComponent(dep.pipelineId)}`)
                             }
                             sx={{
-                              borderColor: 'rgba(15,23,42,0.2)',
-                              color: '#09090b',
+                              borderColor: cobalt.rule2,
+                              color: cobalt.ink,
                               fontSize: '0.74rem',
                               py: 0.3,
                             }}
@@ -997,7 +1023,7 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                         <Typography
                           variant="caption"
                           sx={{
-                            color: '#475569',
+                            color: cobalt.ink2,
                             minWidth: 0,
                             overflow: 'hidden',
                             textOverflow: 'ellipsis',
@@ -1011,7 +1037,7 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                         <Typography
                           variant="caption"
                           title={dep.triggeredAt}
-                          sx={{ color: '#64748b', flexShrink: 0 }}
+                          sx={{ color: cobalt.muted, flexShrink: 0 }}
                         >
                           {formatRelativeTime(dep.triggeredAt)}
                         </Typography>
@@ -1027,19 +1053,19 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                               sx={{
                                 height: 21,
                                 fontSize: '0.68rem',
-                                fontWeight: 600,
+                                fontWeight: 500,
                                 bgcolor:
                                   st.status === 'Failed'
                                     ? '#fef2f2'
                                     : st.status === 'Succeeded'
-                                    ? '#eff6ff'
-                                    : '#f1f5f9',
+                                    ? cobalt.accentWash
+                                    : cobalt.paper2,
                                 color:
                                   st.status === 'Failed'
-                                    ? '#b91c1c'
+                                    ? '#8f1a1a'
                                     : st.status === 'Succeeded'
-                                    ? '#1d4ed8'
-                                    : '#475569',
+                                    ? cobalt.accentDeep
+                                    : cobalt.ink2,
                               }}
                             />
                           ))}
@@ -1070,8 +1096,8 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
             <Box>
               <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 1.5, flexWrap: 'wrap', gap: 1 }}>
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                  <StorageIcon sx={{ color: '#2563eb' }} />
-                  <Typography variant="h6" component="h2" sx={{ fontWeight: 700, color: '#09090b' }}>
+                  <StorageIcon sx={{ color: cobalt.accent }} />
+                  <Typography variant="h6" component="h2" sx={{ fontWeight: 500, color: cobalt.ink }}>
                     EKS Fleet Health
                   </Typography>
                 </Box>
@@ -1079,7 +1105,7 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                   size="small"
                   endIcon={<ArrowForwardIcon />}
                   onClick={() => onNavigate('/clusters')}
-                  sx={{ color: '#2563eb', fontWeight: 700 }}
+                  sx={{ color: cobalt.accent, fontWeight: 500 }}
                 >
                   Open Clusters
                 </Button>
@@ -1097,9 +1123,9 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                       onClick={() => onNavigate('/clusters')}
                       clickable
                       sx={{
-                        fontWeight: 600,
-                        bgcolor: c.status === 'ACTIVE' ? '#eff6ff' : '#fef3c7',
-                        color: c.status === 'ACTIVE' ? '#1d4ed8' : '#92400e',
+                        fontWeight: 500,
+                        bgcolor: c.status === 'ACTIVE' ? cobalt.accentWash : 'rgba(196, 125, 4, 0.1)',
+                        color: c.status === 'ACTIVE' ? cobalt.accentDeep : '#8a5a03',
                       }}
                     />
                   ))}
@@ -1110,13 +1136,13 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
             <Box sx={{ display: 'flex', gap: 1.25, flexWrap: 'wrap' }}>
               <Chip
                 label={`Total Clusters: ${clusters.length}`}
-                sx={{ bgcolor: '#09090b', color: '#ffffff', fontWeight: 700 }}
+                sx={{ bgcolor: cobalt.accentWash, color: cobalt.accentDeep, fontWeight: 500 }}
               />
               <Button
                 size="small"
                 variant="outlined"
                 onClick={() => onNavigate('/clusters')}
-                sx={{ borderColor: '#09090b', color: '#09090b', fontWeight: 700 }}
+                sx={{ borderColor: cobalt.ink, color: cobalt.ink, fontWeight: 500 }}
               >
                 Manage All EKS Clusters
               </Button>
@@ -1138,8 +1164,8 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
             <Box>
               <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 1.5, flexWrap: 'wrap', gap: 1 }}>
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                  <GuardrailIcon sx={{ color: '#2563eb' }} />
-                  <Typography variant="h6" component="h2" sx={{ fontWeight: 700, color: '#09090b' }}>
+                  <GuardrailIcon sx={{ color: cobalt.accent }} />
+                  <Typography variant="h6" component="h2" sx={{ fontWeight: 500, color: cobalt.ink }}>
                     Cloud &amp; Guardrail Posture
                   </Typography>
                 </Box>
@@ -1147,14 +1173,14 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                   size="small"
                   label={overview?.awsConnected ? 'AWS IAM Connected' : 'AWS Not Connected'}
                   sx={{
-                    fontWeight: 700,
-                    bgcolor: overview?.awsConnected ? '#eff6ff' : '#fee2e2',
-                    color: overview?.awsConnected ? '#1d4ed8' : '#b91c1c',
+                    fontWeight: 500,
+                    bgcolor: overview?.awsConnected ? cobalt.accentWash : 'rgba(190, 35, 35, 0.08)',
+                    color: overview?.awsConnected ? cobalt.accentDeep : '#8f1a1a',
                   }}
                 />
               </Box>
 
-              <Typography variant="body2" sx={{ color: '#475569', mb: 2 }}>
+              <Typography variant="body2" sx={{ color: cobalt.ink2, mb: 2 }}>
                 {overview?.awsConnected
                   ? `Monitoring ${overview.resourcesCount} live AWS resource(s) (${overview.driftedResources} drifted) against ${overview.enabledGuardrails} active policy rule(s).`
                   : 'Connect an AWS IAM account in Integrations to discover live RDS, ElastiCache, S3, SQS, and EKS resources.'}
@@ -1162,15 +1188,15 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
 
               <Grid container spacing={1.5}>
                 <Grid item xs={6}>
-                  <Box sx={{ p: 1.5, borderRadius: 2, bgcolor: '#f8fafc', border: '1px solid rgba(15,23,42,0.08)' }}>
-                    <Typography variant="caption" sx={{ color: '#64748b', fontWeight: 700 }}>
+                  <Box sx={{ p: 1.5, borderRadius: 2, bgcolor: cobalt.paper, border: '1px solid rgba(17, 24, 37, 0.1)' }}>
+                    <Typography variant="caption" sx={{ color: cobalt.muted, fontWeight: 500 }}>
                       DRIFTED RESOURCES
                     </Typography>
                     <Typography
                       variant="h5"
                       sx={{
-                        fontWeight: 800,
-                        color: (overview?.driftedResources ?? 0) > 0 ? '#d97706' : '#09090b',
+                        fontWeight: 500,
+                        color: (overview?.driftedResources ?? 0) > 0 ? cobalt.warning : cobalt.ink,
                       }}
                     >
                       {overview ? overview.driftedResources : '—'}
@@ -1178,15 +1204,15 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                   </Box>
                 </Grid>
                 <Grid item xs={6}>
-                  <Box sx={{ p: 1.5, borderRadius: 2, bgcolor: '#f8fafc', border: '1px solid rgba(15,23,42,0.08)' }}>
-                    <Typography variant="caption" sx={{ color: '#64748b', fontWeight: 700 }}>
+                  <Box sx={{ p: 1.5, borderRadius: 2, bgcolor: cobalt.paper, border: '1px solid rgba(17, 24, 37, 0.1)' }}>
+                    <Typography variant="caption" sx={{ color: cobalt.muted, fontWeight: 500 }}>
                       PENDING APPROVALS
                     </Typography>
                     <Typography
                       variant="h5"
                       sx={{
-                        fontWeight: 800,
-                        color: (overview?.pendingApprovals ?? 0) > 0 ? '#2563eb' : '#09090b',
+                        fontWeight: 500,
+                        color: (overview?.pendingApprovals ?? 0) > 0 ? cobalt.accent : cobalt.ink,
                       }}
                     >
                       {overview ? overview.pendingApprovals : '—'}
@@ -1201,7 +1227,7 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                 size="small"
                 variant="outlined"
                 onClick={() => onNavigate('/resources')}
-                sx={{ borderColor: '#09090b', color: '#09090b', fontWeight: 700 }}
+                sx={{ borderColor: cobalt.ink, color: cobalt.ink, fontWeight: 500 }}
               >
                 Cloud Resources
               </Button>
@@ -1209,7 +1235,7 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                 size="small"
                 variant="outlined"
                 onClick={() => onNavigate('/guardrails')}
-                sx={{ borderColor: 'rgba(15,23,42,0.22)', color: '#09090b', fontWeight: 700 }}
+                sx={{ borderColor: cobalt.rule2, color: cobalt.ink, fontWeight: 500 }}
               >
                 Audit &amp; Approvals
               </Button>
@@ -1217,7 +1243,7 @@ const OverviewContent: React.FC<OverviewContentProps> = ({
                 size="small"
                 variant="outlined"
                 onClick={() => onNavigate('/integrations')}
-                sx={{ borderColor: 'rgba(15,23,42,0.22)', color: '#09090b', fontWeight: 700 }}
+                sx={{ borderColor: cobalt.rule2, color: cobalt.ink, fontWeight: 500 }}
               >
                 Connectors
               </Button>

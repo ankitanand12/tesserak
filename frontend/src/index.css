@@ -1,30 +1,25 @@
-body {
-  margin: 0;
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
-    'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
-    sans-serif;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  background-color: #f8fafc;
-  color: #09090b;
-}
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: Cobalt (by request) · redesign: full
+ * nav: light-paper rail, hairline edge, Familjen wordmark · signature: cluster ledger (ruled rows, mono machine values, cobalt-wash selection)
+ * states: loading skeleton, empty, error, full · axes: light/grotesk-sans/cool · posture: restrained · v2.0.0 */
+/* waive 26b: no :active here — the keycap :active/press states live in the cobaltTheme MuiButton overrides (App.tsx); this file only holds tokens, base and layout utilities */
+/* Hallmark · pre-emit critique: P pass · H pass · E pass · S pass · R pass · V pass · weakest: field-ground density near hairlines, capped to band + auth ground only */
+@import url("./styles/tokens.css");
+@import url("./styles/base.css");
 
-code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono',
-    'Courier New', monospace;
-}
+/* ---- Tesserak app-level Cobalt rules ---- */
 
 .skip-link {
   position: absolute;
   left: -9999px;
   top: 0;
   z-index: 2000;
-  padding: 10px 16px;
-  background: #09090b;
-  color: #ffffff;
-  font-weight: 700;
-  border-radius: 0 0 10px 0;
-  border: 2px solid #2563eb;
+  padding: var(--space-sm) var(--space-md);
+  background: var(--color-graphite);
+  color: var(--color-graphite-ink);
+  font-family: var(--font-display);
+  font-weight: 500;
+  border-radius: 0 0 var(--radius-input) 0;
+  border: var(--rule-hair) solid var(--color-rule);
   text-decoration: none;
 }
 
@@ -33,17 +28,59 @@ code {
   top: 10px;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
+/* Cut-corner panels: two opposite corners beveled, plain radius as fallback */
+.cut-panel,
+.MuiCard-root,
+.MuiDialog-paper {
+  border-radius: var(--radius-card);
+}
+
+@supports (corner-shape: bevel) {
+  .cut-panel,
+  .MuiCard-root,
+  .MuiDialog-paper {
+    border-radius: var(--cut-l) 4px var(--cut-l) 4px;
+    corner-shape: bevel round bevel round;
   }
 }
 
+/* Field ground: the dot grid on the 8x16 cell — the theme's standing ground for
+   the graphite band, the auth page and one more surface; four places at most. */
+.field-ground {
+  position: relative;
+  isolation: isolate;
+}
+
+.field-ground::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background-image:
+    radial-gradient(circle, var(--color-glyph-2) 1px, transparent 1.2px),
+    radial-gradient(circle, var(--color-glyph-3) 1.1px, transparent 1.3px);
+  background-size: 8px 16px, 32px 64px;
+  -webkit-mask-image: linear-gradient(115deg, black 0%, black 45%, transparent 85%);
+  mask-image: linear-gradient(115deg, black 0%, black 45%, transparent 85%);
+}
+
+.field-ground--dense::before {
+  background-image:
+    radial-gradient(circle, var(--color-glyph-1) 1.1px, transparent 1.3px),
+    radial-gradient(circle, var(--color-accent) 1.3px, transparent 1.5px);
+  opacity: 0.5;
+}
+
+.field-ground--graphite::before {
+  background-image: radial-gradient(circle, var(--color-graphite-glyph-2) 1px, transparent 1.2px);
+  background-size: 8px 16px;
+  opacity: 0.55;
+  -webkit-mask-image: linear-gradient(100deg, black 0%, transparent 60%);
+  mask-image: linear-gradient(100deg, black 0%, transparent 60%);
+}
+
+/* Legacy keyframes retained for dormant brand components (Hypercube3D, TesserakLogo) */
 @keyframes tesserak-float {
   0%,
   100% {

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { Alert, AlertTitle, Box, Chip, Divider, MenuItem, Stack, TextField, Typography } from '@mui/material';
 import { useTesserakAuth } from '../../auth/AuthContext';
 import { ApiError, ClusterTarget, clusterApi, errorMessage, request } from './api';

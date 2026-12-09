@@ -27,21 +27,42 @@ import {
   GitHub as GitHubIcon,
   Google as GoogleIcon,
   Key as KeyIcon,
-  Layers as LayersIcon,
   MarkEmailRead as MarkEmailReadIcon,
   Person as PersonIcon,
-  Security as SecurityIcon,
-  Shield as ShieldIcon,
   Visibility,
   VisibilityOff,
 } from '@mui/icons-material';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { TesserakLogo } from '../TesserakLogo';
-import { Hypercube3D } from '../Hypercube3D';
 import { Perspective3DCard } from '../Perspective3DCard';
 import { useTesserakAuth } from '../../auth/AuthContext';
 import { apiUrl, getApiDisplayOrigin } from '../../config/api';
 import type { AccountType } from '../../types/user';
+
+// Cobalt system tokens (frontend/src/styles/tokens.css is the source of truth)
+const cobalt = {
+  paper: '#f8fbfe',
+  paper2: '#eff3f8',
+  paper3: '#e3e8ef',
+  ink: '#111825',
+  ink2: '#363e49',
+  muted: '#5d646e',
+  rule: '#dadee4',
+  rule2: '#c2c8cf',
+  graphite: '#121823',
+  graphite2: '#1e2532',
+  graphiteInk: '#e3e8ee',
+  graphiteMuted: '#939ca9',
+  accent: '#0462d3',
+  accent2: '#75b4ff',
+  accentWash: '#e3f0ff',
+  accentDeep: '#0040bb',
+  keyFaceHack: '#fcfdff',
+  error: '#be2323',
+  success: '#21763c',
+  warning: '#c47d04',
+  display: '"Familjen Grotesk", system-ui, sans-serif',
+  mono: '"JetBrains Mono", ui-monospace, monospace',
+};
 
 interface AuthPageProps {
   onLogin?: (email: string) => void;
@@ -81,46 +102,33 @@ interface PendingEmailVerification {
   };
 }
 
+// The one primary key on the page: solid cobalt on a real bottom edge.
 const AuthButton = styled(Button)({
-  borderRadius: 10,
+  borderRadius: 6,
   padding: '11px 22px',
   textTransform: 'none',
-  fontSize: '0.96rem',
-  fontWeight: 700,
+  fontSize: '0.95rem',
+  fontWeight: 500,
+  fontFamily: '"Familjen Grotesk", system-ui, sans-serif',
   boxShadow: 'none',
-  transition: 'all 0.2s cubic-bezier(0.22, 1, 0.36, 1)',
+  transition:
+    'transform 120ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 120ms cubic-bezier(0.16, 1, 0.3, 1), background-color 120ms ease',
   '&.MuiButton-contained': {
-    background: 'linear-gradient(135deg, #09090b 0%, #2563eb 100%)',
-    color: '#ffffff',
+    background: '#0462d3',
+    color: '#f8fbfe',
+    border: '1px solid #003d98',
+    boxShadow:
+      '0 3px 0 0 #003d98, 0 6px 8px -4px rgba(0, 64, 187, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.22)',
     '&:hover': {
-      background: 'linear-gradient(135deg, #000000 0%, #1d4ed8 100%)',
+      background: '#0462d3',
       transform: 'translateY(-1px)',
-      boxShadow: '0 10px 22px rgba(37, 99, 235, 0.28)',
+    },
+    '&:active': {
+      transform: 'translateY(2px)',
+      boxShadow: 'inset 0 1px 2px rgba(9, 30, 66, 0.35)',
     },
   },
 });
-
-const PillChip = ({ label, icon }: { label: string; icon: React.ReactNode }) => (
-  <Box
-    sx={{
-      display: 'inline-flex',
-      alignItems: 'center',
-      gap: 0.75,
-      px: 1.5,
-      py: 0.75,
-      borderRadius: '999px',
-      bgcolor: 'rgba(255, 255, 255, 0.08)',
-      border: '1px solid rgba(96, 165, 250, 0.35)',
-      color: '#ffffff',
-      fontSize: '0.78rem',
-      fontWeight: 600,
-      backdropFilter: 'blur(8px)',
-    }}
-  >
-    {icon}
-    <span>{label}</span>
-  </Box>
-);
 
 export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) => {
   const {
@@ -511,7 +519,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
         minHeight: '100vh',
         display: 'flex',
         alignItems: 'center',
-        background: 'linear-gradient(135deg, #f8fafc 0%, #eff6ff 55%, #ffffff 100%)',
+        background: cobalt.paper,
         position: 'relative',
         overflow: 'hidden',
         py: 4,
@@ -519,73 +527,73 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
     >
       <Container maxWidth="lg">
         <Grid container spacing={4} alignItems="center">
-          {/* Left Obsidian 3D Spatial Showcase */}
+          {/* Left: the field ground — dot grid on the 8x16 cell, one graphite card */}
           <Grid item xs={12} md={6}>
             <Box
+              className="field-ground field-ground--dense cut-panel"
               sx={{
-                borderRadius: '24px',
-                bgcolor: '#09090b',
-                color: '#ffffff',
+                bgcolor: cobalt.paper,
+                color: cobalt.ink,
                 p: { xs: 3.5, md: 5 },
-                border: '1px solid rgba(59, 130, 246, 0.35)',
-                boxShadow: '0 28px 64px -20px rgba(9, 9, 11, 0.55)',
-                position: 'relative',
-                overflow: 'hidden',
+                border: `1px solid ${cobalt.rule}`,
+                minHeight: { md: 560 },
+                display: 'flex',
+                flexDirection: 'column',
               }}
             >
-              <Box
-                sx={{
-                  position: 'absolute',
-                  top: -90,
-                  right: -90,
-                  width: 280,
-                  height: 280,
-                  borderRadius: '50%',
-                  background: 'radial-gradient(circle, rgba(37,99,235,0.28) 0%, rgba(9,9,11,0) 70%)',
-                  pointerEvents: 'none',
-                }}
-              />
-
-              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, mb: 2.5 }}>
-                <TesserakLogo size={42} variant="light" />
-                <Box>
-                  <Typography
-                    component="h1"
-                    variant="h4"
-                    sx={{ fontWeight: 800, color: '#ffffff', letterSpacing: '-0.02em', lineHeight: 1.1 }}
-                  >
-                    Tesserak
-                  </Typography>
-                  <Typography variant="caption" sx={{ color: '#93c5fd', fontWeight: 700 }}>
-                    Tesserak | EKS Cluster Manager
-                  </Typography>
-                </Box>
+              <Box sx={{ position: 'relative', zIndex: 1 }}>
+                <Typography
+                  component="h1"
+                  variant="h3"
+                  sx={{ fontWeight: 600, color: cobalt.ink, letterSpacing: '-0.028em', lineHeight: 1.1 }}
+                >
+                  Tesse<Box component="span" sx={{ color: cobalt.accent }}>rak</Box>
+                </Typography>
+                <Typography variant="caption" sx={{ color: cobalt.muted, fontWeight: 500 }}>
+                  EKS Cluster Manager
+                </Typography>
               </Box>
 
-              <Typography variant="h5" sx={{ fontWeight: 700, mb: 1.25, color: '#ffffff' }}>
+              <Typography
+                variant="h5"
+                sx={{ fontWeight: 500, mt: 3, mb: 1.25, color: cobalt.ink, position: 'relative', zIndex: 1 }}
+              >
                 Multi-dimensional Cloud &amp; Kubernetes Control Plane
               </Typography>
-              <Typography variant="body2" sx={{ color: '#cbd5e1', mb: 3, lineHeight: 1.65 }}>
+              <Typography
+                variant="body2"
+                sx={{ color: cobalt.ink2, mb: 3, lineHeight: 1.65, maxWidth: '52ch', position: 'relative', zIndex: 1 }}
+              >
                 Provision AWS EKS clusters, self-service RDS/Redis cloud resources, CI/CD preview pipelines, and policy guardrails with enterprise Auth0 SSO or email workspace access.
               </Typography>
 
-              <Box sx={{ display: 'flex', justifyContent: 'center', my: 2 }}>
-                <Hypercube3D size={156} interactive />
-              </Box>
-
-              <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, mt: 2 }}>
-                <PillChip
-                  label="Cloud Resources"
-                  icon={<LayersIcon sx={{ fontSize: 15, color: '#60a5fa' }} />}
-                />
-                <PillChip
-                  label="Guardrails Engine"
-                  icon={<ShieldIcon sx={{ fontSize: 15, color: '#60a5fa' }} />}
-                />
-                <PillChip
-                  label="CI/CD Pipelines"
-                  icon={<SecurityIcon sx={{ fontSize: 15, color: '#60a5fa' }} />}
-                />
+              <Box
+                sx={{
+                  mt: 'auto',
+                  position: 'relative',
+                  zIndex: 1,
+                  bgcolor: cobalt.graphite,
+                  color: cobalt.graphiteInk,
+                  borderRadius: 'var(--radius-card)',
+                  p: 2.5,
+                  overflow: 'hidden',
+                }}
+              >
+                <Typography
+                  variant="caption"
+                  sx={{ display: 'block', fontFamily: cobalt.mono, color: cobalt.accent2, fontSize: '0.78rem' }}
+                >
+                  $ aws eks update-kubeconfig --name prod-eks-core
+                </Typography>
+                <Typography
+                  variant="subtitle1"
+                  sx={{ fontWeight: 500, fontFamily: cobalt.display, mt: 0.75, color: cobalt.graphiteInk }}
+                >
+                  cluster/prod-eks-core synced to Tesserak state
+                </Typography>
+                <Typography variant="caption" sx={{ display: 'block', color: cobalt.graphiteMuted, mt: 0.5 }}>
+                  Kubernetes version 1.31 · managed nodes · drift watch on
+                </Typography>
               </Box>
             </Box>
           </Grid>
@@ -595,7 +603,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
             <Perspective3DCard flattenOnFocus sx={{ p: { xs: 3, sm: 4.5 } }}>
               <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 2, gap: 1, flexWrap: 'wrap' }}>
                 <Box>
-                  <Typography variant="h5" sx={{ fontWeight: 800, color: '#09090b' }}>
+                  <Typography variant="h5" sx={{ fontWeight: 500, color: cobalt.ink }}>
                     {tab === 0 ? 'Sign in to Workspace' : 'Create Platform Account'}
                   </Typography>
                   <Typography variant="caption" sx={{ color: '#475569' }}>
@@ -606,10 +614,10 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
                   size="small"
                   label={isAuth0Configured ? 'Auth0 Connected' : 'Auth0 Ready (Dev Mode)'}
                   sx={{
-                    fontWeight: 700,
-                    bgcolor: isAuth0Configured ? '#eff6ff' : '#09090b',
-                    color: isAuth0Configured ? '#1d4ed8' : '#ffffff',
-                    border: '1px solid #2563eb',
+                    fontWeight: 500,
+                    bgcolor: isAuth0Configured ? cobalt.accentWash : cobalt.graphite,
+                    color: isAuth0Configured ? cobalt.accentDeep : cobalt.graphiteInk,
+                    border: isAuth0Configured ? `1px solid ${cobalt.accent}` : 'none',
                   }}
                 />
               </Box>
@@ -669,13 +677,13 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
                     sx={{
                       py: 1,
                       px: 1.25,
-                      borderRadius: 2.5,
-                      borderColor: 'rgba(15,23,42,0.2)',
-                      color: '#09090b',
-                      fontWeight: 600,
+                      borderRadius: '6px',
+                      borderColor: cobalt.rule2,
+                      color: cobalt.ink,
+                      fontWeight: 500,
                       textTransform: 'none',
                       whiteSpace: 'nowrap',
-                      '&:hover': { borderColor: '#2563eb', bgcolor: '#eff6ff' },
+                      '&:hover': { borderColor: cobalt.accent, bgcolor: cobalt.accentWash },
                     }}
                   >
                     Google SSO
@@ -692,13 +700,13 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
                     sx={{
                       py: 1,
                       px: 1.25,
-                      borderRadius: 2.5,
-                      borderColor: 'rgba(15,23,42,0.2)',
-                      color: '#09090b',
-                      fontWeight: 600,
+                      borderRadius: '6px',
+                      borderColor: cobalt.rule2,
+                      color: cobalt.ink,
+                      fontWeight: 500,
                       textTransform: 'none',
                       whiteSpace: 'nowrap',
-                      '&:hover': { borderColor: '#2563eb', bgcolor: '#eff6ff' },
+                      '&:hover': { borderColor: cobalt.accent, bgcolor: cobalt.accentWash },
                     }}
                   >
                     GitHub SSO
@@ -712,13 +720,13 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
                       py: 1,
                       px: 1.25,
                       gridColumn: { md: '1 / -1', lg: 'auto' },
-                      borderRadius: 2.5,
-                      borderColor: 'rgba(15,23,42,0.2)',
-                      color: '#09090b',
-                      fontWeight: 600,
+                      borderRadius: '6px',
+                      borderColor: cobalt.rule2,
+                      color: cobalt.ink,
+                      fontWeight: 500,
                       textTransform: 'none',
                       whiteSpace: 'nowrap',
-                      '&:hover': { borderColor: '#2563eb', bgcolor: '#eff6ff' },
+                      '&:hover': { borderColor: cobalt.accent, bgcolor: cobalt.accentWash },
                     }}
                   >
                     Enterprise SAML
@@ -727,8 +735,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
               </Box>
 
               <Divider sx={{ my: 2 }}>
-                <Typography variant="caption" sx={{ color: '#64748b', fontWeight: 700 }}>
-                  OR EMAIL &amp; PASSWORD ACCESS
+                <Typography variant="caption" sx={{ color: cobalt.muted, fontWeight: 500 }}>
+                  or email &amp; password access
                 </Typography>
               </Divider>
 
@@ -744,8 +752,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
                 variant="fullWidth"
                 sx={{ mb: 2.25 }}
               >
-                <Tab label="Sign In" sx={{ fontWeight: 700, textTransform: 'none' }} />
-                <Tab label="Create Account" sx={{ fontWeight: 700, textTransform: 'none' }} />
+                <Tab label="Sign In" sx={{ fontWeight: 500, textTransform: 'none' }} />
+                <Tab label="Create Account" sx={{ fontWeight: 500, textTransform: 'none' }} />
               </Tabs>
 
               {tab === 1 && pendingVerification ? (
@@ -759,14 +767,14 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
                     sx={{
                       p: 2,
                       borderRadius: 2,
-                      bgcolor: '#f8fafc',
-                      border: '1px solid rgba(37, 99, 235, 0.22)',
+                      bgcolor: cobalt.paper2,
+                      border: '1px solid rgba(4, 98, 211, 0.3)',
                     }}
                   >
                     <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, flexWrap: 'wrap', mb: 0.75 }}>
                       <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
-                        <MarkEmailReadIcon fontSize="small" sx={{ color: '#2563eb' }} />
-                        <Typography variant="subtitle2" sx={{ fontWeight: 800, color: '#09090b' }}>
+                        <MarkEmailReadIcon fontSize="small" sx={{ color: cobalt.accent }} />
+                        <Typography variant="subtitle2" sx={{ fontWeight: 500, color: cobalt.ink }}>
                           Verify Email Address
                         </Typography>
                       </Box>
@@ -778,14 +786,14 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
                             : 'Individual Account'
                         }
                         sx={{
-                          fontWeight: 700,
-                          bgcolor: '#eff6ff',
-                          color: '#1d4ed8',
-                          border: '1px solid #bfdbfe',
+                          fontWeight: 500,
+                          bgcolor: cobalt.accentWash,
+                          color: cobalt.accentDeep,
+                          border: `1px solid ${cobalt.accent}`,
                         }}
                       />
                     </Box>
-                    <Typography variant="caption" sx={{ color: '#475569', display: 'block' }}>
+                    <Typography variant="caption" sx={{ color: cobalt.ink2, display: 'block' }}>
                       Enter the 6-digit verification OTP for <strong>{pendingVerification.email}</strong>
                     </Typography>
                   </Box>
@@ -799,15 +807,15 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
                           size="small"
                           variant="outlined"
                           onClick={() => setOtpCode(pendingVerification.devOtp || '')}
-                          sx={{ fontWeight: 700, textTransform: 'none', whiteSpace: 'nowrap' }}
+                          sx={{ fontWeight: 500, textTransform: 'none', whiteSpace: 'nowrap' }}
                         >
                           Use Code
                         </Button>
                       }
                     >
-                      <Typography variant="caption" sx={{ display: 'block', color: '#0f172a' }}>
+                      <Typography variant="caption" sx={{ display: 'block', color: cobalt.ink }}>
                         Local dev preview OTP:{' '}
-                        <Box component="strong" sx={{ fontFamily: 'monospace', fontSize: '0.95rem', letterSpacing: 1 }}>
+                        <Box component="strong" sx={{ fontFamily: cobalt.mono, fontSize: '0.95rem', letterSpacing: 1 }}>
                           {pendingVerification.devOtp}
                         </Box>
                       </Typography>
@@ -834,8 +842,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
                     sx={{
                       mt: 0.5,
                       py: 1.15,
-                      borderRadius: 2.5,
-                      fontWeight: 700,
+                      borderRadius: '6px',
+                      fontWeight: 500,
                       textTransform: 'none',
                     }}
                   >
@@ -848,7 +856,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
                       size="small"
                       disabled={submitting}
                       onClick={handleResendOtp}
-                      sx={{ textTransform: 'none', fontWeight: 700 }}
+                      sx={{ textTransform: 'none', fontWeight: 500 }}
                     >
                       Resend Code
                     </Button>
@@ -862,7 +870,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
                         setError('');
                         setNotice('');
                       }}
-                      sx={{ textTransform: 'none', fontWeight: 600, color: '#475569' }}
+                      sx={{ textTransform: 'none', fontWeight: 500, color: cobalt.ink2 }}
                     >
                       Edit Registration Details
                     </Button>
@@ -879,7 +887,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
                 {tab === 1 && (
                   <>
                     <Box>
-                      <Typography variant="caption" sx={{ color: '#475569', fontWeight: 700, display: 'block', mb: 0.75 }}>
+                      <Typography variant="caption" sx={{ color: cobalt.ink2, fontWeight: 500, display: 'block', mb: 0.75 }}>
                         Account Type
                       </Typography>
                       <ToggleButtonGroup
@@ -899,16 +907,14 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
                         sx={{
                           '& .MuiToggleButton-root': {
                             textTransform: 'none',
-                            fontWeight: 700,
-                            borderColor: 'rgba(15,23,42,0.18)',
-                            color: '#334155',
+                            fontWeight: 500,
+                            color: cobalt.ink2,
                             gap: 0.75,
                           },
                           '& .MuiToggleButton-root.Mui-selected': {
-                            bgcolor: '#09090b',
-                            color: '#ffffff',
-                            borderColor: '#2563eb',
-                            '&:hover': { bgcolor: '#18181b' },
+                            bgcolor: cobalt.keyFaceHack,
+                            color: cobalt.ink,
+                            '&:hover': { bgcolor: cobalt.keyFaceHack },
                           },
                         }}
                       >
@@ -1007,14 +1013,14 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
                   sx={{
                     mt: 0.5,
                     py: 1.15,
-                    borderRadius: 2.5,
-                    borderColor: '#09090b',
-                    color: '#09090b',
-                    fontWeight: 700,
+                    borderRadius: '6px',
+                    borderColor: cobalt.rule2,
+                    color: cobalt.ink,
+                    fontWeight: 500,
                     '&:hover': {
-                      bgcolor: '#09090b',
-                      color: '#ffffff',
-                      borderColor: '#09090b',
+                      bgcolor: cobalt.paper2,
+                      color: cobalt.accentDeep,
+                      borderColor: cobalt.accent,
                     },
                   }}
                 >
@@ -1039,7 +1045,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
                     component="button"
                     type="button"
                     onClick={() => handleAuth0Trigger('Auth0 Universal Login')}
-                    sx={{ color: '#2563eb', fontWeight: 700 }}
+                    sx={{ color: cobalt.accent, fontWeight: 500 }}
                   >
                     test SSO in Dev Mode
                   </Link>
@@ -1063,18 +1069,27 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onLogin, onSuccessToast }) =
             backgroundImage: 'none',
             borderRadius: '16px',
             overflow: 'hidden',
-            boxShadow: '0 28px 64px rgba(9, 9, 11, 0.48)',
+            boxShadow: '0 28px 64px rgba(18, 24, 35, 0.35)',
           },
         }}
         sx={{
           '& .MuiBackdrop-root': {
-            backgroundColor: 'rgba(9, 9, 11, 0.68)',
+            backgroundColor: 'rgba(18, 24, 35, 0.55)',
             backdropFilter: 'blur(4px)',
           },
         }}
       >
         <form onSubmit={handleDemoSsoSignIn}>
-          <DialogTitle sx={{ bgcolor: '#09090b', color: '#ffffff', fontWeight: 700 }}>
+          <DialogTitle
+            sx={{
+              bgcolor: cobalt.graphite2,
+              color: cobalt.graphiteInk,
+              fontFamily: cobalt.display,
+              fontWeight: 500,
+              fontSize: '1.05rem',
+              letterSpacing: '-0.01em',
+            }}
+          >
             {ssoProviderLabel} — Auth0 Tenant Configuration
           </DialogTitle>
           <DialogContent sx={{ bgcolor: '#ffffff', pt: '20px !important', display: 'flex', flexDirection: 'column', gap: 2 }}>

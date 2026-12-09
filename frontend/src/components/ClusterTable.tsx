@@ -8,7 +8,6 @@ import {
   TableRow,
   Button,
   Box,
-  Chip,
   CircularProgress,
   Dialog,
   DialogActions,
@@ -29,6 +28,28 @@ import {
 } from '@mui/icons-material';
 import { Cluster } from '../types/cluster';
 
+// Cobalt system tokens (frontend/src/styles/tokens.css is the source of truth)
+const cobalt = {
+  paper: '#f8fbfe',
+  paper2: '#eff3f8',
+  ink: '#111825',
+  ink2: '#363e49',
+  muted: '#5d646e',
+  rule: '#dadee4',
+  rule2: '#c2c8cf',
+  graphite: '#121823',
+  graphite2: '#1e2532',
+  graphiteInk: '#e3e8ee',
+  accent: '#0462d3',
+  accentWash: '#e3f0ff',
+  accentDeep: '#0040bb',
+  error: '#be2323',
+  success: '#21763c',
+  warning: '#c47d04',
+  display: '"Familjen Grotesk", system-ui, sans-serif',
+  mono: '"JetBrains Mono", ui-monospace, monospace',
+};
+
 interface ClusterTableProps {
   clusters: Cluster[];
   onDeleteCluster: (name: string) => void;
@@ -40,30 +61,31 @@ interface ClusterTableProps {
   emptyMessage?: string;
 }
 
-const getStatusStyle = (status: string, deletedAt?: string | null) => {
+// Status is text with one icon — never a filled chip.
+const getStatusMeta = (status: string, deletedAt?: string | null) => {
   if (deletedAt || status === 'NOT_AVAILABLE' || status === 'FAILED') {
-    return { bg: '#fee2e2', color: '#dc2626' };
+    return { color: cobalt.error };
   }
   if (status === 'ACTIVE') {
-    return { bg: '#dcfce7', color: '#16a34a' };
+    return { color: cobalt.success };
   }
-  return { bg: '#fef3c7', color: '#d97706' };
+  return { color: cobalt.warning };
 };
 
 const getStateSyncMeta = (stateStatus: string) => {
   if (stateStatus === 'synced' || stateStatus === 'in_sync') {
-    return { label: 'Synced', bg: '#eff6ff', color: '#1d4ed8' };
+    return { label: 'Synced', color: cobalt.accentDeep };
   }
   if (stateStatus === 'differences_found') {
-    return { label: 'Needs Sync', bg: '#fef3c7', color: '#92400e' };
+    return { label: 'Needs Sync', color: cobalt.warning };
   }
   if (stateStatus === 'missing_local') {
-    return { label: 'AWS Only', bg: '#f1f5f9', color: '#334155' };
+    return { label: 'AWS Only', color: cobalt.ink2 };
   }
   if (stateStatus === 'deleted') {
-    return { label: 'Deleted', bg: '#fee2e2', color: '#b91c1c' };
+    return { label: 'Deleted', color: cobalt.error };
   }
-  return { label: 'Unknown', bg: '#f1f5f9', color: '#475569' };
+  return { label: 'Unknown', color: cobalt.muted };
 };
 
 const ClusterTable: React.FC<ClusterTableProps> = ({
@@ -95,7 +117,7 @@ const ClusterTable: React.FC<ClusterTableProps> = ({
           overflowX: 'auto',
           maxBlockSize: 540,
           '&:focus-visible': {
-            outline: '2px solid #2563eb',
+            outline: '2px solid var(--color-focus)',
             outlineOffset: '2px',
             borderRadius: 1,
           },
@@ -106,10 +128,10 @@ const ClusterTable: React.FC<ClusterTableProps> = ({
             <TableRow
               sx={{
                 '& th': {
-                  bgcolor: '#f8fafc',
-                  borderBottom: '1px solid #e2e8f0',
-                  fontWeight: 700,
-                  color: '#09090b',
+                  bgcolor: cobalt.paper,
+                  borderBottom: `1px solid ${cobalt.rule2}`,
+                  fontWeight: 500,
+                  color: cobalt.muted,
                   py: 1.4,
                   whiteSpace: 'nowrap',
                 },
@@ -137,7 +159,7 @@ const ClusterTable: React.FC<ClusterTableProps> = ({
               </TableRow>
             ) : (
               clusters.map((cluster) => {
-                const statusStyle = getStatusStyle(cluster.status, cluster.deletedAt);
+                const statusMeta = getStatusMeta(cluster.status, cluster.deletedAt);
                 const syncMeta = getStateSyncMeta(cluster.stateStatus);
                 const isSyncing = syncingCluster === cluster.name;
 
@@ -147,24 +169,24 @@ const ClusterTable: React.FC<ClusterTableProps> = ({
                     onClick={onSelectCluster ? () => onSelectCluster(cluster.name) : undefined}
                     sx={{
                       opacity: cluster.deletedAt ? 0.72 : 1,
-                      backgroundColor: cluster.deletedAt ? 'rgba(0,0,0,0.03)' : 'inherit',
+                      backgroundColor: cluster.deletedAt ? 'rgba(17, 24, 37, 0.03)' : 'inherit',
                       cursor: onSelectCluster ? 'pointer' : 'default',
-                      transition: 'background-color 0.15s ease',
-                      '&:hover': { bgcolor: '#f8fafc' },
+                      transition: 'background-color 120ms ease',
+                      '&:hover': { bgcolor: cobalt.paper2 },
                       '&:hover .cluster-name-label': onSelectCluster
-                        ? { color: '#2563eb', textDecoration: 'underline' }
+                        ? { color: cobalt.accentDeep, textDecoration: 'underline', textUnderlineOffset: '0.16em' }
                         : undefined,
                       '&:hover .cluster-inspect-chevron': onSelectCluster
-                        ? { opacity: 1, transform: 'translateX(2px)', color: '#2563eb' }
+                        ? { opacity: 1, transform: 'translateX(2px)', color: cobalt.accent }
                         : undefined,
                     }}
                   >
-                    <TableCell component="th" scope="row" sx={{ fontWeight: 700, color: '#09090b', maxWidth: 260 }}>
+                    <TableCell component="th" scope="row" sx={{ fontWeight: 500, color: cobalt.ink, maxWidth: 260 }}>
                       <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
                         <Typography
                           variant="body2"
                           className="cluster-name-label"
-                          sx={{ fontWeight: 700, color: '#09090b', transition: 'color 0.15s ease' }}
+                          sx={{ fontWeight: 500, fontFamily: cobalt.display, color: cobalt.ink, transition: 'color 120ms ease' }}
                         >
                           {cluster.name}
                         </Typography>
@@ -173,9 +195,9 @@ const ClusterTable: React.FC<ClusterTableProps> = ({
                             className="cluster-inspect-chevron"
                             sx={{
                               fontSize: 16,
-                              color: '#94a3b8',
+                              color: cobalt.muted,
                               opacity: 0.75,
-                              transition: 'transform 0.15s ease, opacity 0.15s ease, color 0.15s ease',
+                              transition: 'transform 120ms ease, opacity 120ms ease, color 120ms ease',
                             }}
                           />
                         )}
@@ -184,7 +206,8 @@ const ClusterTable: React.FC<ClusterTableProps> = ({
                         <Typography
                           variant="caption"
                           sx={{
-                            color: '#64748b',
+                            fontFamily: cobalt.mono,
+                            color: cobalt.muted,
                             display: 'block',
                             overflow: 'hidden',
                             textOverflow: 'ellipsis',
@@ -196,43 +219,49 @@ const ClusterTable: React.FC<ClusterTableProps> = ({
                         </Typography>
                       )}
                     </TableCell>
-                    <TableCell sx={{ fontFamily: 'monospace', fontSize: '0.8rem' }}>
+                    <TableCell sx={{ fontFamily: cobalt.mono, fontSize: '0.78rem', color: cobalt.ink2 }}>
                       {cluster.accountId}
                     </TableCell>
-                    <TableCell>{cluster.region}</TableCell>
-                    <TableCell>{cluster.version}</TableCell>
+                    <TableCell sx={{ color: cobalt.ink2 }}>{cluster.region}</TableCell>
+                    <TableCell sx={{ fontFamily: cobalt.mono, fontSize: '0.78rem', color: cobalt.ink2 }}>
+                      {cluster.version}
+                    </TableCell>
                     <TableCell>
-                      <Chip
-                        size="small"
-                        icon={
-                          cluster.deletedAt ? (
-                            <Tooltip
-                              title={`Deleted ${
-                                cluster.deletedBy === 'aws-console'
-                                  ? 'from AWS Console'
-                                  : 'using this tool'
-                              }`}
-                            >
-                              <ErrorIcon sx={{ fontSize: 16, color: `${statusStyle.color} !important` }} />
-                            </Tooltip>
-                          ) : cluster.status === 'ACTIVE' ? (
-                            <CheckCircleIcon sx={{ fontSize: 16, color: `${statusStyle.color} !important` }} />
-                          ) : cluster.status === 'CREATING' ? (
-                            <CircularProgress size={14} />
-                          ) : cluster.status === 'NOT_AVAILABLE' || cluster.status === 'FAILED' ? (
-                            <ErrorIcon sx={{ fontSize: 16, color: `${statusStyle.color} !important` }} />
-                          ) : (
-                            <WarningIcon sx={{ fontSize: 16, color: `${statusStyle.color} !important` }} />
-                          )
-                        }
-                        label={cluster.status}
+                      <Box
+                        component="span"
                         sx={{
-                          bgcolor: statusStyle.bg,
-                          color: statusStyle.color,
-                          fontWeight: 700,
-                          fontSize: '0.73rem',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 0.75,
+                          fontFamily: cobalt.display,
+                          fontWeight: 500,
+                          fontSize: '0.8rem',
+                          color: statusMeta.color,
                         }}
-                      />
+                      >
+                        {cluster.deletedAt ? (
+                          <Tooltip
+                            title={`Deleted ${
+                              cluster.deletedBy === 'aws-console'
+                                ? 'from AWS Console'
+                                : 'using this tool'
+                            }`}
+                          >
+                            <Box component="span" sx={{ display: 'inline-flex' }}>
+                              <ErrorIcon sx={{ fontSize: 15, color: 'inherit' }} />
+                            </Box>
+                          </Tooltip>
+                        ) : cluster.status === 'ACTIVE' ? (
+                          <CheckCircleIcon sx={{ fontSize: 15, color: 'inherit' }} />
+                        ) : cluster.status === 'CREATING' ? (
+                          <CircularProgress size={13} sx={{ color: statusMeta.color }} />
+                        ) : cluster.status === 'NOT_AVAILABLE' || cluster.status === 'FAILED' ? (
+                          <ErrorIcon sx={{ fontSize: 15, color: 'inherit' }} />
+                        ) : (
+                          <WarningIcon sx={{ fontSize: 15, color: 'inherit' }} />
+                        )}
+                        {cluster.status}
+                      </Box>
                     </TableCell>
                     <TableCell>
                       <Tooltip
@@ -246,22 +275,28 @@ const ClusterTable: React.FC<ClusterTableProps> = ({
                             : ''
                         }
                       >
-                        <Chip
-                          size="small"
-                          label={syncMeta.label}
+                        <Box
+                          component="span"
                           sx={{
-                            bgcolor: syncMeta.bg,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 0.75,
+                            fontFamily: cobalt.display,
+                            fontWeight: 500,
+                            fontSize: '0.8rem',
                             color: syncMeta.color,
-                            fontWeight: 700,
-                            fontSize: '0.73rem',
                           }}
-                        />
+                        >
+                          {syncMeta.label === 'Synced' && <CheckCircleIcon sx={{ fontSize: 15, color: 'inherit' }} />}
+                          {syncMeta.label === 'Needs Sync' && <SyncIcon sx={{ fontSize: 15, color: 'inherit' }} />}
+                          {syncMeta.label}
+                        </Box>
                       </Tooltip>
                     </TableCell>
-                    <TableCell sx={{ whiteSpace: 'nowrap' }}>
+                    <TableCell sx={{ whiteSpace: 'nowrap', fontFamily: cobalt.mono, fontSize: '0.78rem', color: cobalt.ink2 }}>
                       {new Date(cluster.createdAt).toLocaleDateString()}
                       {cluster.deletedAt && (
-                        <Box component="span" sx={{ color: 'text.secondary', ml: 1 }}>
+                        <Box component="span" sx={{ color: cobalt.muted, ml: 1 }}>
                           (deleted: {new Date(cluster.deletedAt).toLocaleDateString()})
                         </Box>
                       )}
@@ -283,7 +318,6 @@ const ClusterTable: React.FC<ClusterTableProps> = ({
                                   e.stopPropagation();
                                   onOpenBrowser(cluster);
                                 }}
-                                sx={{ borderColor: 'rgba(15, 23, 42, 0.22)', color: '#09090b', fontWeight: 600 }}
                               >
                                 Browse
                               </Button>
@@ -300,7 +334,6 @@ const ClusterTable: React.FC<ClusterTableProps> = ({
                                   e.stopPropagation();
                                   onOpenTerminal(cluster);
                                 }}
-                                sx={{ borderColor: 'rgba(37, 99, 235, 0.45)', color: '#2563eb', fontWeight: 700 }}
                               >
                                 Terminal
                               </Button>
@@ -316,11 +349,6 @@ const ClusterTable: React.FC<ClusterTableProps> = ({
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onSyncCluster(cluster.name);
-                              }}
-                              sx={{
-                                borderColor: 'rgba(15, 23, 42, 0.22)',
-                                color: '#09090b',
-                                fontWeight: 600,
                               }}
                             >
                               {isSyncing ? 'Syncing' : 'Sync'}
@@ -351,17 +379,26 @@ const ClusterTable: React.FC<ClusterTableProps> = ({
       </TableContainer>
 
       <Dialog open={Boolean(confirmTarget)} onClose={() => setConfirmTarget(null)} maxWidth="xs" fullWidth>
-        <DialogTitle sx={{ bgcolor: '#09090b', color: '#ffffff', fontWeight: 700 }}>
+        <DialogTitle
+          sx={{
+            bgcolor: cobalt.graphite2,
+            color: cobalt.graphiteInk,
+            fontFamily: cobalt.display,
+            fontWeight: 500,
+            fontSize: '1.05rem',
+            letterSpacing: '-0.01em',
+          }}
+        >
           Delete EKS Cluster?
         </DialogTitle>
         <DialogContent sx={{ pt: '20px !important' }}>
-          <Typography variant="body2" sx={{ color: '#334155' }}>
+          <Typography variant="body2" sx={{ color: cobalt.ink2 }}>
             This will initiate live AWS EKS cluster deletion for{' '}
             <strong>{confirmTarget}</strong> and record the deletion event in local cluster state.
           </Typography>
         </DialogContent>
         <DialogActions sx={{ px: 3, pb: 2.5 }}>
-          <Button onClick={() => setConfirmTarget(null)} sx={{ color: '#475569' }}>
+          <Button onClick={() => setConfirmTarget(null)} sx={{ color: cobalt.ink2 }}>
             Cancel
           </Button>
           <Button variant="contained" color="error" onClick={handleConfirmDelete}>

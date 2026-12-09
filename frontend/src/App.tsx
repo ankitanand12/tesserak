@@ -63,7 +63,6 @@ import {
   useTesserakAuth,
 } from './auth/AuthContext';
 import { AuthPage } from './components/Auth/AuthPage';
-import { TesserakLogo } from './components/TesserakLogo';
 import Dashboard from './pages/Dashboard';
 import Clusters from './pages/Clusters';
 import CreateCluster from './pages/CreateCluster';
@@ -81,76 +80,324 @@ import GlobalTerminalDrawer from './components/ClusterWorkspace/GlobalTerminalDr
 const drawerWidth = 248;
 const miniDrawerWidth = 68;
 
-const obsidianBlueTheme = createTheme({
+// Cobalt system — sources of truth live in frontend/src/styles/tokens.css (oklch).
+// These are the MUI-consumable hex equivalents of the same tokens.
+const cobalt = {
+  paper: '#f8fbfe',
+  paper2: '#eff3f8',
+  paper3: '#e3e8ef',
+  ink: '#111825',
+  ink2: '#363e49',
+  muted: '#5d646e',
+  rule: '#dadee4',
+  rule2: '#c2c8cf',
+  graphite: '#121823',
+  graphite2: '#1e2532',
+  graphiteInk: '#e3e8ee',
+  graphiteMuted: '#939ca9',
+  accent: '#0462d3',
+  accent2: '#75b4ff',
+  accentWash: '#e3f0ff',
+  accentInk: '#f8fbfe',
+  accentDeep: '#0040bb',
+  accentEdge: '#003d98',
+  keyFace: '#fcfdff',
+  keyEdge: '#b7bec8',
+  error: '#be2323',
+  success: '#21763c',
+  warning: '#c47d04',
+  display: '"Familjen Grotesk", system-ui, sans-serif',
+  body: '"IBM Plex Sans", system-ui, sans-serif',
+  mono: '"JetBrains Mono", ui-monospace, monospace',
+};
+
+const keyShadow = `0 3px 0 0 ${cobalt.keyEdge}, 0 6px 8px -4px rgba(17, 24, 37, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.9)`;
+const keyShadowAccent = `0 3px 0 0 ${cobalt.accentEdge}, 0 6px 8px -4px rgba(0, 64, 187, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.22)`;
+const keyPress = 'inset 0 1px 2px rgba(17, 24, 37, 0.14)';
+
+const cobaltTheme = createTheme({
   palette: {
     mode: 'light',
     primary: {
-      main: '#2563eb',
-      light: '#60a5fa',
-      dark: '#1d4ed8',
+      main: cobalt.accent,
+      light: cobalt.accent2,
+      dark: cobalt.accentDeep,
+      contrastText: cobalt.accentInk,
     },
     secondary: {
-      main: '#09090b',
-      light: '#27272a',
-      dark: '#000000',
+      main: cobalt.graphite2,
+      contrastText: cobalt.graphiteInk,
     },
+    error: { main: cobalt.error },
+    warning: { main: cobalt.warning },
+    success: { main: cobalt.success },
     background: {
-      default: '#f8fafc',
+      default: cobalt.paper,
       paper: '#ffffff',
     },
     text: {
-      primary: '#09090b',
-      secondary: '#475569',
+      primary: cobalt.ink,
+      secondary: cobalt.muted,
     },
+    divider: cobalt.rule,
   },
   shape: {
-    borderRadius: 12,
+    borderRadius: 8,
   },
   typography: {
-    fontFamily: '"Inter", "Roboto", "Helvetica", "Arial", sans-serif',
-    h1: { fontWeight: 800 },
-    h2: { fontWeight: 700 },
-    h3: { fontWeight: 700 },
+    fontFamily: cobalt.body,
+    h1: { fontFamily: cobalt.display, fontWeight: 600, letterSpacing: '-0.028em' },
+    h2: { fontFamily: cobalt.display, fontWeight: 600, letterSpacing: '-0.028em' },
+    h3: { fontFamily: cobalt.display, fontWeight: 600, letterSpacing: '-0.028em' },
+    h4: { fontFamily: cobalt.display, fontWeight: 600, letterSpacing: '-0.028em' },
+    h5: { fontFamily: cobalt.display, fontWeight: 600, letterSpacing: '-0.02em' },
+    h6: { fontFamily: cobalt.display, fontWeight: 500, letterSpacing: '-0.01em' },
+    subtitle1: { fontFamily: cobalt.display, fontWeight: 500, letterSpacing: '-0.01em' },
+    subtitle2: { fontFamily: cobalt.display, fontWeight: 500 },
+    body2: { fontSize: '0.875rem' },
+    caption: { fontSize: '0.78rem', lineHeight: 1.5 },
+    button: { fontFamily: cobalt.display, fontWeight: 500, textTransform: 'none', letterSpacing: 0 },
+    overline: { fontFamily: cobalt.display, fontWeight: 500, textTransform: 'none', letterSpacing: 0 },
   },
   components: {
     MuiButton: {
       styleOverrides: {
         root: {
           textTransform: 'none',
-          fontWeight: 700,
-          borderRadius: 10,
+          fontWeight: 500,
+          fontFamily: cobalt.display,
+          borderRadius: 6,
+          boxShadow: 'none',
+          transition:
+            'transform 120ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 120ms cubic-bezier(0.16, 1, 0.3, 1), background-color 120ms ease, border-color 120ms ease, color 120ms ease',
         },
-        containedPrimary: {
-          background: 'linear-gradient(135deg, #09090b 0%, #2563eb 100%)',
-          color: '#ffffff',
-          boxShadow: '0 8px 18px -6px rgba(37, 99, 235, 0.42)',
+        // Keycap: a key face on a real bottom edge; the contained variant is the
+        // secondary key, containedPrimary the one cobalt key per screen.
+        contained: {
+          background: cobalt.keyFace,
+          color: cobalt.ink,
+          border: `1px solid ${cobalt.rule2}`,
+          boxShadow: keyShadow,
           '&:hover': {
-            background: 'linear-gradient(135deg, #000000 0%, #1d4ed8 100%)',
-            boxShadow: '0 12px 24px -6px rgba(37, 99, 235, 0.5)',
+            background: cobalt.keyFace,
+            transform: 'translateY(-1px)',
+          },
+          '&:active': {
+            transform: 'translateY(2px)',
+            boxShadow: keyPress,
           },
           '&.Mui-disabled': {
-            background: '#e2e8f0',
-            color: '#64748b',
+            background: cobalt.paper3,
+            color: cobalt.muted,
+            border: 'none',
             boxShadow: 'none',
           },
+        },
+        containedPrimary: {
+          background: cobalt.accent,
+          borderColor: cobalt.accentEdge,
+          color: cobalt.accentInk,
+          boxShadow: keyShadowAccent,
+          '&:hover': {
+            background: cobalt.accent,
+            transform: 'translateY(-1px)',
+          },
+          '&:active': {
+            transform: 'translateY(2px)',
+            boxShadow: 'inset 0 1px 2px rgba(9, 30, 66, 0.35)',
+          },
+          '&.Mui-disabled': {
+            background: cobalt.paper3,
+            color: cobalt.muted,
+            boxShadow: 'none',
+          },
+        },
+        containedError: {
+          background: cobalt.error,
+          borderColor: '#8f1a1a',
+          color: '#ffffff',
+          boxShadow: `0 3px 0 0 #8f1a1a, 0 6px 8px -4px rgba(143, 26, 26, 0.4)`,
+          '&:hover': { background: cobalt.error },
+        },
+        outlined: {
+          borderColor: cobalt.rule2,
+          color: cobalt.ink,
+          '&:hover': {
+            borderColor: cobalt.accent,
+            color: cobalt.accentDeep,
+            backgroundColor: 'transparent',
+          },
+        },
+        text: {
+          color: cobalt.ink2,
+          '&:hover': {
+            backgroundColor: cobalt.paper2,
+          },
+        },
+      },
+    },
+    MuiPaper: {
+      styleOverrides: {
+        root: {
+          backgroundImage: 'none',
+          boxShadow: '0 1px 2px rgba(17, 24, 37, 0.06)',
+        },
+      },
+    },
+    MuiCard: {
+      styleOverrides: {
+        root: {
+          border: `1px solid ${cobalt.rule}`,
         },
       },
     },
     MuiDialog: {
       styleOverrides: {
         paper: {
-          backgroundColor: '#ffffff',
-          backgroundImage: 'none',
-          borderRadius: 16,
-          border: '1px solid rgba(15, 23, 42, 0.14)',
-          boxShadow: '0 28px 64px -16px rgba(9, 9, 11, 0.45)',
+          border: `1px solid ${cobalt.rule}`,
         },
       },
     },
-    MuiBackdrop: {
+    MuiTableCell: {
       styleOverrides: {
         root: {
-          backgroundColor: 'rgba(9, 9, 11, 0.62)',
+          borderBottom: `1px solid ${cobalt.rule}`,
+        },
+        head: {
+          fontFamily: cobalt.display,
+          fontWeight: 500,
+          color: cobalt.muted,
+          fontSize: '0.78rem',
+          backgroundColor: cobalt.paper,
+        },
+      },
+    },
+    MuiChip: {
+      styleOverrides: {
+        root: {
+          borderRadius: 6,
+          border: `1px solid ${cobalt.rule}`,
+          fontSize: '0.78rem',
+          fontWeight: 500,
+        },
+      },
+    },
+    MuiOutlinedInput: {
+      styleOverrides: {
+        root: {
+          borderRadius: 6,
+          '&:hover .MuiOutlinedInput-notchedOutline': {
+            borderColor: cobalt.muted,
+          },
+          '&.Mui-focused .MuiOutlinedInput-notchedOutline': {
+            borderColor: cobalt.accent,
+            borderWidth: 1,
+          },
+        },
+        notchedOutline: {
+          borderColor: cobalt.rule2,
+        },
+      },
+    },
+    MuiInputLabel: {
+      styleOverrides: {
+        root: {
+          color: cobalt.muted,
+        },
+      },
+    },
+    MuiTooltip: {
+      styleOverrides: {
+        tooltip: {
+          backgroundColor: cobalt.graphite,
+          color: cobalt.graphiteInk,
+          fontFamily: cobalt.body,
+          fontSize: '0.78rem',
+          borderRadius: 6,
+          boxShadow: 'none',
+        },
+        arrow: {
+          color: cobalt.graphite,
+        },
+      },
+    },
+    MuiMenu: {
+      styleOverrides: {
+        paper: {
+          border: `1px solid ${cobalt.rule}`,
+          borderRadius: 8,
+        },
+      },
+    },
+    MuiMenuItem: {
+      styleOverrides: {
+        root: {
+          '&.Mui-selected': {
+            backgroundColor: cobalt.accentWash,
+            color: cobalt.accentDeep,
+            '&:hover': {
+              backgroundColor: cobalt.accentWash,
+            },
+          },
+        },
+      },
+    },
+    // Segmented options sit on a sunken paper-3 tray; the chosen one is pressed.
+    MuiToggleButtonGroup: {
+      styleOverrides: {
+        root: {
+          backgroundColor: cobalt.paper3,
+          borderRadius: 6,
+          padding: 4,
+          gap: 4,
+        },
+      },
+    },
+    MuiToggleButton: {
+      styleOverrides: {
+        root: {
+          fontFamily: cobalt.display,
+          fontWeight: 500,
+          textTransform: 'none',
+          color: cobalt.muted,
+          border: 'none',
+          borderRadius: 4,
+          '&.Mui-selected': {
+            backgroundColor: cobalt.keyFace,
+            color: cobalt.ink,
+            border: `1px solid ${cobalt.rule2}`,
+            boxShadow: '0 1px 2px rgba(17, 24, 37, 0.12)',
+            '&:hover': {
+              backgroundColor: cobalt.keyFace,
+            },
+          },
+        },
+      },
+    },
+    MuiTab: {
+      styleOverrides: {
+        root: {
+          textTransform: 'none',
+          fontFamily: cobalt.display,
+          fontWeight: 500,
+          '&.Mui-selected': {
+            color: cobalt.accentDeep,
+          },
+        },
+      },
+    },
+    MuiLink: {
+      styleOverrides: {
+        root: {
+          color: cobalt.accent,
+          '&:hover': { color: cobalt.accentDeep },
+        },
+      },
+    },
+    MuiSkeleton: {
+      styleOverrides: {
+        root: {
+          backgroundColor: cobalt.paper3,
         },
       },
     },
@@ -293,9 +540,9 @@ const Layout: React.FC<LayoutProps> = ({
         height: '100%',
         display: 'flex',
         flexDirection: 'column',
-        bgcolor: '#09090b',
-        color: '#ffffff',
-        borderRight: '1px solid rgba(59, 130, 246, 0.25)',
+        bgcolor: 'background.paper',
+        color: 'text.primary',
+        borderRight: `var(--rule-hair, 1px) solid ${cobalt.rule}`,
       }}
     >
       <Toolbar
@@ -323,20 +570,41 @@ const Layout: React.FC<LayoutProps> = ({
             textAlign: 'left',
           }}
         >
-          <TesserakLogo size={28} variant="light" />
           {!collapsed && (
             <Box sx={{ display: temporaryOverlay ? 'block' : { xs: 'none', md: 'block' } }}>
-              <Typography variant="subtitle1" sx={{ fontWeight: 800, color: '#ffffff', lineHeight: 1.1 }}>
-                Tesserak
+              <Typography
+                variant="subtitle1"
+                sx={{ fontWeight: 600, color: cobalt.ink, lineHeight: 1.1, letterSpacing: '-0.02em' }}
+              >
+                Tesse<Box component="span" sx={{ color: cobalt.accent }}>rak</Box>
               </Typography>
-              <Typography variant="caption" sx={{ color: '#60a5fa', fontWeight: 700, fontSize: '0.68rem' }}>
+              <Typography variant="caption" sx={{ color: cobalt.muted, fontWeight: 500, fontSize: '0.72rem' }}>
                 EKS &amp; CLOUD IDP
               </Typography>
             </Box>
           )}
+          {collapsed && (
+            <Box
+              sx={{
+                width: 30,
+                height: 30,
+                borderRadius: '6px',
+                bgcolor: cobalt.accent,
+                color: cobalt.accentInk,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontFamily: cobalt.display,
+                fontWeight: 600,
+                fontSize: '0.95rem',
+              }}
+            >
+              T
+            </Box>
+          )}
         </Box>
       </Toolbar>
-      <Divider sx={{ borderColor: 'rgba(255,255,255,0.08)' }} />
+      <Divider sx={{ borderColor: cobalt.rule }} />
       <List
         component="nav"
         aria-label="Primary navigation"
@@ -368,30 +636,30 @@ const Layout: React.FC<LayoutProps> = ({
               aria-label={item.label}
               selected={isActive}
               sx={{
-                borderRadius: 2.2,
+                borderRadius: '6px',
                 py: 1,
                 minHeight: 44,
                 px: collapsed ? 1 : temporaryOverlay ? 1.5 : { xs: 1, md: 1.5 },
                 justifyContent: collapsed ? 'center' : temporaryOverlay ? 'flex-start' : { xs: 'center', md: 'flex-start' },
-                bgcolor: isActive ? 'rgba(37, 99, 235, 0.22)' : 'transparent',
-                border: isActive ? '1px solid rgba(96, 165, 250, 0.45)' : '1px solid transparent',
-                color: isActive ? '#ffffff' : '#cbd5e1',
+                bgcolor: isActive ? cobalt.accentWash : 'transparent',
+                border: isActive ? `1px solid color-mix(in srgb, ${cobalt.accent} 25%, transparent)` : '1px solid transparent',
+                color: isActive ? cobalt.accentDeep : cobalt.ink2,
                 cursor: 'pointer',
                 '&.Mui-selected': {
-                  bgcolor: 'rgba(37, 99, 235, 0.22)',
+                  bgcolor: cobalt.accentWash,
                   '&:hover': {
-                    bgcolor: 'rgba(37, 99, 235, 0.28)',
+                    bgcolor: cobalt.accentWash,
                   },
                 },
                 '&:hover': {
-                  bgcolor: isActive ? 'rgba(37, 99, 235, 0.28)' : 'rgba(255, 255, 255, 0.06)',
-                  color: '#ffffff',
+                  bgcolor: isActive ? cobalt.accentWash : cobalt.paper2,
+                  color: isActive ? cobalt.accentDeep : cobalt.ink,
                 },
               }}
             >
               <ListItemIcon
                 sx={{
-                  color: isActive ? '#60a5fa' : '#94a3b8',
+                  color: isActive ? cobalt.accent : cobalt.muted,
                   minWidth: collapsed ? 0 : temporaryOverlay ? 38 : { xs: 0, md: 38 },
                   justifyContent: 'center',
                 }}
@@ -403,8 +671,8 @@ const Layout: React.FC<LayoutProps> = ({
                   primary={item.label}
                   sx={{ display: temporaryOverlay ? 'block' : { xs: 'none', md: 'block' }, m: 0 }}
                   primaryTypographyProps={{
-                    fontSize: '0.88rem',
-                    fontWeight: isActive ? 700 : 500,
+                    fontSize: '0.875rem',
+                    fontWeight: isActive ? 500 : 400,
                     noWrap: true,
                   }}
                 />
@@ -424,7 +692,7 @@ const Layout: React.FC<LayoutProps> = ({
       <Box
         sx={{
           p: collapsed ? 1.25 : temporaryOverlay ? 2 : { xs: 1.25, md: 2 },
-          borderTop: '1px solid rgba(255,255,255,0.08)',
+          borderTop: `1px solid ${cobalt.rule}`,
           display: 'flex',
           justifyContent: 'center',
         }}
@@ -436,10 +704,10 @@ const Layout: React.FC<LayoutProps> = ({
             sx={{
               display: temporaryOverlay ? 'inline-flex' : { xs: 'none', md: 'inline-flex' },
               width: '100%',
-              bgcolor: '#18181b',
-              color: '#93c5fd',
-              border: '1px solid rgba(59, 130, 246, 0.35)',
-              fontWeight: 700,
+              bgcolor: cobalt.paper2,
+              color: cobalt.ink2,
+              border: `1px solid ${cobalt.rule}`,
+              fontWeight: 500,
               fontSize: '0.72rem',
             }}
           />
@@ -450,13 +718,13 @@ const Layout: React.FC<LayoutProps> = ({
               sx={{
                 width: 34,
                 height: 34,
-                borderRadius: 1.5,
-                bgcolor: '#18181b',
-                border: '1px solid rgba(59, 130, 246, 0.35)',
+                borderRadius: '6px',
+                bgcolor: cobalt.paper2,
+                border: `1px solid ${cobalt.rule}`,
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                color: '#93c5fd',
+                color: cobalt.muted,
               }}
             >
               <GuardrailIcon sx={{ fontSize: 18 }} />
@@ -468,7 +736,7 @@ const Layout: React.FC<LayoutProps> = ({
   );
 
   return (
-    <Box sx={{ display: 'flex', minHeight: '100vh', bgcolor: '#f8fafc' }}>
+    <Box sx={{ display: 'flex', minHeight: '100vh', bgcolor: 'background.default' }}>
       <a href="#main-content" className="skip-link">
         Skip to main content
       </a>
@@ -477,8 +745,9 @@ const Layout: React.FC<LayoutProps> = ({
         elevation={0}
         sx={{
           zIndex: (theme) => theme.zIndex.drawer + 1,
-          bgcolor: '#09090b',
-          borderBottom: '1px solid rgba(37, 99, 235, 0.38)',
+          bgcolor: 'background.paper',
+          borderBottom: `1px solid ${cobalt.rule}`,
+          color: cobalt.ink,
         }}
       >
         <Toolbar sx={{ justifyContent: 'space-between' }}>
@@ -505,66 +774,60 @@ const Layout: React.FC<LayoutProps> = ({
             >
               <MenuIcon />
             </IconButton>
-            <IconButton
+            <Box
+              component="button"
+              type="button"
               onClick={() => handleNav('/overview')}
               aria-label="Tesserak Home"
-              sx={{ p: 0.25, borderRadius: 1.5 }}
+              sx={{
+                background: 'none',
+                border: 'none',
+                p: 0.25,
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'baseline',
+                fontFamily: cobalt.display,
+                fontWeight: 600,
+                fontSize: '1.05rem',
+                letterSpacing: '-0.02em',
+                color: cobalt.ink,
+              }}
             >
-              <TesserakLogo size={30} variant="light" />
-            </IconButton>
-            <Box>
-              <Typography
-                variant="h6"
-                component="button"
-                type="button"
-                onClick={() => handleNav('/overview')}
-                sx={{
-                  display: 'block',
-                  background: 'none',
-                  border: 'none',
-                  p: 0,
-                  fontWeight: 800,
-                  color: '#ffffff',
-                  lineHeight: 1.1,
-                  cursor: 'pointer',
-                  textAlign: 'left',
-                }}
-              >
-                Tesserak
-              </Typography>
-              <Box sx={{ display: { xs: 'none', sm: 'flex' }, alignItems: 'center', gap: 0.75 }}>
-                {[
-                  { label: 'EKS Manager', path: '/clusters' },
-                  { label: 'Resources', path: '/resources' },
-                  { label: 'Guardrails', path: '/guardrails' },
-                  { label: 'Pipelines', path: '/pipelines' },
-                ].map((link, idx) => (
-                  <React.Fragment key={link.path}>
-                    {idx > 0 && (
-                      <Typography variant="caption" sx={{ color: '#64748b' }}>
-                        ·
-                      </Typography>
-                    )}
-                    <Box
-                      component="button"
-                      type="button"
-                      onClick={() => handleNav(link.path)}
-                      sx={{
-                        background: 'none',
-                        border: 'none',
-                        p: 0,
-                        font: 'inherit',
-                        fontSize: '0.75rem',
-                        color: '#93c5fd',
-                        cursor: 'pointer',
-                        '&:hover': { textDecoration: 'underline', color: '#ffffff' },
-                      }}
-                    >
-                      {link.label}
-                    </Box>
-                  </React.Fragment>
-                ))}
-              </Box>
+              Tesse<Box component="span" sx={{ color: cobalt.accent }}>rak</Box>
+            </Box>
+            <Typography
+              variant="caption"
+              sx={{ color: cobalt.muted, display: { xs: 'none', lg: 'block' }, fontSize: '0.8rem' }}
+            >
+              {ROUTE_TITLES[location.pathname]?.split(' | ')[0] ||
+                (location.pathname.startsWith('/clusters/') ? 'Cluster Details' : 'Tesserak')}
+            </Typography>
+            <Box sx={{ display: { xs: 'none', md: 'flex' }, alignItems: 'center', gap: 1.25 }}>
+              {[
+                { label: 'EKS Manager', path: '/clusters' },
+                { label: 'Resources', path: '/resources' },
+                { label: 'Guardrails', path: '/guardrails' },
+                { label: 'Pipelines', path: '/pipelines' },
+              ].map((link) => (
+                <Box
+                  key={link.path}
+                  component="button"
+                  type="button"
+                  onClick={() => handleNav(link.path)}
+                  sx={{
+                    background: 'none',
+                    border: 'none',
+                    p: 0,
+                    font: 'inherit',
+                    fontSize: '0.78rem',
+                    color: cobalt.muted,
+                    cursor: 'pointer',
+                    '&:hover': { color: cobalt.accent, textDecoration: 'underline', textUnderlineOffset: '0.16em' },
+                  }}
+                >
+                  {link.label}
+                </Box>
+              ))}
             </Box>
           </Box>
 
@@ -577,23 +840,25 @@ const Layout: React.FC<LayoutProps> = ({
               onClick={(e) => setWorkspaceAnchorEl(e.currentTarget)}
               startIcon={
                 activeOrg?.isPersonal ? (
-                  <PersonIcon sx={{ fontSize: 16, color: '#60a5fa' }} />
+                  <PersonIcon sx={{ fontSize: 16, color: cobalt.muted }} />
                 ) : (
-                  <BusinessIcon sx={{ fontSize: 16, color: '#60a5fa' }} />
+                  <BusinessIcon sx={{ fontSize: 16, color: cobalt.muted }} />
                 )
               }
-              endIcon={<ArrowDownIcon sx={{ fontSize: 16, color: '#93c5fd' }} />}
+              endIcon={<ArrowDownIcon sx={{ fontSize: 16, color: cobalt.muted }} />}
               sx={{
-                color: '#ffffff',
-                borderColor: 'rgba(59, 130, 246, 0.45)',
-                bgcolor: 'rgba(37, 99, 235, 0.14)',
-                borderRadius: 2,
+                color: cobalt.ink,
+                borderColor: cobalt.rule2,
+                bgcolor: cobalt.keyFace,
+                borderRadius: '6px',
                 px: 1.25,
                 py: 0.45,
                 maxWidth: { xs: 170, sm: 260 },
+                boxShadow: `0 2px 0 0 ${cobalt.keyEdge}`,
                 '&:hover': {
-                  borderColor: '#60a5fa',
-                  bgcolor: 'rgba(37, 99, 235, 0.24)',
+                  borderColor: cobalt.accent,
+                  bgcolor: cobalt.keyFace,
+                  color: cobalt.accentDeep,
                 },
               }}
             >
@@ -601,7 +866,7 @@ const Layout: React.FC<LayoutProps> = ({
                 <Typography
                   variant="caption"
                   noWrap
-                  sx={{ fontWeight: 700, color: '#ffffff', fontSize: '0.78rem' }}
+                  sx={{ fontWeight: 500, color: cobalt.ink, fontSize: '0.8rem' }}
                 >
                   {workspaceLabel}
                 </Typography>
@@ -612,10 +877,11 @@ const Layout: React.FC<LayoutProps> = ({
                     sx={{
                       height: 18,
                       fontSize: '0.65rem',
-                      fontWeight: 700,
+                      fontWeight: 500,
                       textTransform: 'capitalize',
-                      bgcolor: 'rgba(96, 165, 250, 0.22)',
-                      color: '#bfdbfe',
+                      bgcolor: cobalt.accentWash,
+                      color: cobalt.accentDeep,
+                      border: 'none',
                       display: { xs: 'none', md: 'inline-flex' },
                       '& .MuiChip-label': { px: 0.75 },
                     }}
@@ -630,15 +896,15 @@ const Layout: React.FC<LayoutProps> = ({
               PaperProps={{
                 sx: {
                   minWidth: 310,
-                  borderRadius: 2.5,
-                  border: '1px solid rgba(15, 23, 42, 0.12)',
+                  borderRadius: '8px',
+                  border: `1px solid ${cobalt.rule}`,
                 },
               }}
             >
               <Box sx={{ px: 2, py: 1 }}>
                 <Typography
                   variant="overline"
-                  sx={{ fontWeight: 800, color: '#64748b', letterSpacing: '0.08em' }}
+                  sx={{ fontWeight: 500, color: cobalt.muted, letterSpacing: 0 }}
                 >
                   Workspaces
                 </Typography>
@@ -673,7 +939,7 @@ const Layout: React.FC<LayoutProps> = ({
                       <ListItemText
                         primary={org.name}
                         secondary={org.isPersonal ? 'Personal' : org.slug}
-                        primaryTypographyProps={{ fontWeight: selected ? 700 : 600, fontSize: '0.88rem' }}
+                        primaryTypographyProps={{ fontWeight: selected ? 500 : 400, fontSize: '0.875rem' }}
                         secondaryTypographyProps={{ fontSize: '0.72rem' }}
                       />
                       <Chip
@@ -682,23 +948,25 @@ const Layout: React.FC<LayoutProps> = ({
                         sx={{
                           height: 20,
                           fontSize: '0.68rem',
-                          fontWeight: 700,
+                          fontWeight: 500,
                           textTransform: 'capitalize',
-                          bgcolor: selected ? '#dbeafe' : '#f1f5f9',
-                          color: selected ? '#1d4ed8' : '#475569',
+                          bgcolor: selected ? cobalt.accentWash : cobalt.paper2,
+                          color: selected ? cobalt.accentDeep : cobalt.ink2,
+                          border: 'none',
                         }}
                       />
                       {orgs.length > 1 && org.isDefault && (
                         <Chip
                           size="small"
-                          icon={<StarIcon sx={{ fontSize: 13, color: '#b45309 !important' }} />}
+                          icon={<StarIcon sx={{ fontSize: 13, color: `${cobalt.warning} !important` }} />}
                           label="Default"
                           sx={{
                             height: 20,
                             fontSize: '0.66rem',
-                            fontWeight: 700,
-                            bgcolor: '#fef3c7',
-                            color: '#92400e',
+                            fontWeight: 500,
+                            bgcolor: 'rgba(196, 125, 4, 0.12)',
+                            color: '#8a5a03',
+                            border: 'none',
                           }}
                         />
                       )}
@@ -715,11 +983,11 @@ const Layout: React.FC<LayoutProps> = ({
                                 void handleSetDefaultOrg(org.id, org.name);
                               }}
                               sx={{
-                                color: '#94a3b8',
+                                color: cobalt.muted,
                                 p: 0.35,
                                 '&:hover': {
-                                  color: '#f59e0b',
-                                  bgcolor: 'rgba(245, 158, 11, 0.12)',
+                                  color: cobalt.warning,
+                                  bgcolor: 'rgba(196, 125, 4, 0.1)',
                                 },
                               }}
                             >
@@ -740,15 +1008,15 @@ const Layout: React.FC<LayoutProps> = ({
                   setCreateOrgError(null);
                   setCreateOrgOpen(true);
                 }}
-                sx={{ color: '#2563eb', fontWeight: 700 }}
+                sx={{ color: cobalt.accentDeep, fontWeight: 500 }}
               >
                 <ListItemIcon>
-                  <AddIcon fontSize="small" sx={{ color: '#2563eb' }} />
+                  <AddIcon fontSize="small" sx={{ color: cobalt.accent }} />
                 </ListItemIcon>
                 + Create Organization
               </MenuItem>
             </Menu>
-            <Typography variant="caption" sx={{ color: '#cbd5e1', display: { xs: 'none', sm: 'block' } }}>
+            <Typography variant="caption" sx={{ color: cobalt.muted, display: { xs: 'none', sm: 'block' } }}>
               {currentUser}
             </Typography>
             <IconButton
@@ -760,12 +1028,13 @@ const Layout: React.FC<LayoutProps> = ({
                 src={avatarSrc}
                 imgProps={{ referrerPolicy: 'no-referrer' }}
                 sx={{
-                  width: 36,
-                  height: 36,
-                  bgcolor: '#2563eb',
-                  color: '#ffffff',
-                  fontWeight: 700,
-                  border: '2px solid rgba(255,255,255,0.28)',
+                  width: 34,
+                  height: 34,
+                  bgcolor: cobalt.graphite,
+                  color: cobalt.graphiteInk,
+                  fontFamily: cobalt.display,
+                  fontWeight: 600,
+                  fontSize: '0.8rem',
                 }}
               >
                 {initials}
@@ -823,7 +1092,7 @@ const Layout: React.FC<LayoutProps> = ({
         onClose={() => setMobileOpen(false)}
         sx={{
           display: { xs: 'block', md: 'none' },
-          '& .MuiDrawer-paper': { width: drawerWidth, boxSizing: 'border-box', bgcolor: '#09090b' },
+          '& .MuiDrawer-paper': { width: drawerWidth, boxSizing: 'border-box', bgcolor: 'background.paper' },
         }}
       >
         {renderDrawerContent(false, true)}
@@ -843,8 +1112,8 @@ const Layout: React.FC<LayoutProps> = ({
           '& .MuiDrawer-paper': {
             width: { xs: miniDrawerWidth, md: desktopOpen ? drawerWidth : miniDrawerWidth },
             boxSizing: 'border-box',
-            bgcolor: '#09090b',
-            borderRight: 'none',
+            bgcolor: 'background.paper',
+            borderRight: `1px solid ${cobalt.rule}`,
             overflowX: 'hidden',
             transition: (theme) =>
               theme.transitions.create('width', {
@@ -898,7 +1167,16 @@ const Layout: React.FC<LayoutProps> = ({
         fullWidth
       >
         <form onSubmit={handleCreateOrgSubmit}>
-          <DialogTitle sx={{ bgcolor: '#09090b', color: '#ffffff', fontWeight: 700 }}>
+          <DialogTitle
+            sx={{
+              bgcolor: cobalt.graphite2,
+              color: cobalt.graphiteInk,
+              fontFamily: cobalt.display,
+              fontWeight: 500,
+              fontSize: '1.05rem',
+              letterSpacing: '-0.01em',
+            }}
+          >
             Create Organization Workspace
           </DialogTitle>
           <DialogContent sx={{ pt: '20px !important', display: 'flex', flexDirection: 'column', gap: 2 }}>
@@ -921,11 +1199,11 @@ const Layout: React.FC<LayoutProps> = ({
               fullWidth
             />
           </DialogContent>
-          <DialogActions sx={{ px: 3, pb: 2.5, bgcolor: '#f8fafc' }}>
+          <DialogActions sx={{ px: 3, pb: 2.5, bgcolor: cobalt.paper2 }}>
             <Button
               onClick={() => setCreateOrgOpen(false)}
               disabled={creatingOrg}
-              sx={{ color: '#475569' }}
+              sx={{ color: cobalt.ink2 }}
             >
               Cancel
             </Button>
@@ -1097,7 +1375,7 @@ const AppShell: React.FC = () => {
 
   if (isLoading) {
     return (
-      <ThemeProvider theme={obsidianBlueTheme}>
+      <ThemeProvider theme={cobaltTheme}>
         <CssBaseline />
         <Box
           sx={{
@@ -1105,13 +1383,18 @@ const AppShell: React.FC = () => {
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            bgcolor: '#09090b',
-            color: '#ffffff',
+            bgcolor: 'background.default',
+            color: 'text.primary',
             gap: 2,
           }}
         >
-          <TesserakLogo size={42} variant="light" />
-          <Typography variant="h6" sx={{ fontWeight: 700 }}>
+          <Typography
+            variant="h6"
+            sx={{ fontFamily: cobalt.display, fontWeight: 600, letterSpacing: '-0.02em' }}
+          >
+            Tesse<Box component="span" sx={{ color: cobalt.accent }}>rak</Box>
+          </Typography>
+          <Typography variant="body2" sx={{ color: cobalt.muted }}>
             Verifying Auth0 Session...
           </Typography>
         </Box>
@@ -1121,7 +1404,7 @@ const AppShell: React.FC = () => {
 
   if (!isAuthenticated || !userEmail) {
     return (
-      <ThemeProvider theme={obsidianBlueTheme}>
+      <ThemeProvider theme={cobaltTheme}>
         <CssBaseline />
         <Routes>
           <Route
@@ -1165,7 +1448,7 @@ const AppShell: React.FC = () => {
   const workspaceKey = sessionKey || userEmail;
 
   return (
-    <ThemeProvider theme={obsidianBlueTheme}>
+    <ThemeProvider theme={cobaltTheme}>
       <CssBaseline />
       <TerminalDockProvider key={workspaceKey} userEmail={userEmail} currentPathname={location.pathname}>
         <Layout

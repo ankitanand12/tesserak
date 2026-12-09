@@ -117,7 +117,7 @@ tesserak/
     │   ├── index.html
     │   └── runtime-config.js    # Default runtime config stub for local CRA dev
     └── src/
-        ├── App.tsx              # obsidianBlueTheme, Layout shell, BrowserRouter routes
+        ├── App.tsx              # cobaltTheme, Layout shell, BrowserRouter routes
         ├── auth/AuthContext.tsx # Auth0 + local session provider
         ├── config/api.ts        # Runtime & build-time API / Auth0 config resolution
         ├── pages/               # Dashboard, Clusters, ClusterDetails, CreateCluster,

@@ -7,81 +7,60 @@ This document captures the design system structure, conventions, and technical r
 ## 1. Token Definitions
 
 ### Where Tokens Are Defined
-Design tokens are centralized in `frontend/src/App.tsx` via Material UI's `createTheme()` (`obsidianBlueTheme`) and injected globally at the root via `<ThemeProvider theme={obsidianBlueTheme}>` and `<CssBaseline />`.
+Design tokens are centralized in `frontend/src/App.tsx` via Material UI's `createTheme()` (`cobaltTheme`) and injected globally at the root via `<ThemeProvider theme={cobaltTheme}>` and `<CssBaseline />`. The full locked spec lives in `design.md` (repo root); the oklch token source is `frontend/src/styles/tokens.css`.
 
 ```tsx
-// frontend/src/App.tsx
-const obsidianBlueTheme = createTheme({
+// frontend/src/App.tsx — the locked Cobalt system (full spec in design.md)
+const cobaltTheme = createTheme({
   palette: {
     mode: 'light',
-    primary: {
-      main: '#2563eb', // Electric Blue
-      light: '#60a5fa',
-      dark: '#1d4ed8',
-    },
-    secondary: {
-      main: '#09090b', // Obsidian Black
-      light: '#27272a',
-      dark: '#000000',
-    },
-    background: {
-      default: '#f8fafc',
-      paper: '#ffffff',
-    },
-    text: {
-      primary: '#09090b',
-      secondary: '#475569',
-    },
+    primary: { main: '#0462d3', light: '#75b4ff', dark: '#0040bb', contrastText: '#f8fbfe' }, // Electric Cobalt
+    secondary: { main: '#1e2532', contrastText: '#e3e8ee' }, // Graphite
+    error: { main: '#be2323' },
+    warning: { main: '#c47d04' },
+    success: { main: '#21763c' },
+    background: { default: '#f8fbfe', paper: '#ffffff' }, // Cool near-white paper
+    text: { primary: '#111825', secondary: '#5d646e' }, // Blue-grey ink
+    divider: '#dadee4',
   },
-  shape: {
-    borderRadius: 12,
-  },
+  shape: { borderRadius: 8 },
   typography: {
-    fontFamily: '"Inter", "Roboto", "Helvetica", "Arial", sans-serif',
-    h1: { fontWeight: 800 },
-    h2: { fontWeight: 700 },
-    h3: { fontWeight: 700 },
+    fontFamily: '"IBM Plex Sans", system-ui, sans-serif', // body
+    h1: { fontFamily: '"Familjen Grotesk", system-ui, sans-serif', fontWeight: 600, letterSpacing: '-0.028em' },
+    button: { fontFamily: '"Familjen Grotesk", system-ui, sans-serif', fontWeight: 500, textTransform: 'none' },
+    overline: { textTransform: 'none', letterSpacing: 0 }, // no tracked caps
   },
   components: {
     MuiButton: {
       styleOverrides: {
-        root: {
-          textTransform: 'none',
-          fontWeight: 700,
-          borderRadius: 10,
-        },
-        containedPrimary: {
-          background: 'linear-gradient(135deg, #09090b 0%, #2563eb 100%)',
-          color: '#ffffff',
-          boxShadow: '0 8px 18px -6px rgba(37, 99, 235, 0.42)',
-        },
+        root: { textTransform: 'none', fontWeight: 500, borderRadius: 6 },
+        // Keycap: key face on a real 3px bottom edge; one solid-cobalt primary per screen
+        contained: { background: '#fcfdff', color: '#111825', border: '1px solid #c2c8cf',
+          boxShadow: '0 3px 0 0 #b7bec8, 0 6px 8px -4px rgba(17,24,37,0.28), inset 0 1px 0 rgba(255,255,255,0.9)' },
+        containedPrimary: { background: '#0462d3', borderColor: '#003d98', color: '#f8fbfe',
+          boxShadow: '0 3px 0 0 #003d98, 0 6px 8px -4px rgba(0,64,187,0.45), inset 0 1px 0 rgba(255,255,255,0.22)' },
       },
     },
-    MuiDialog: {
-      styleOverrides: {
-        paper: {
-          backgroundColor: '#ffffff',
-          backgroundImage: 'none',
-          borderRadius: 16,
-          border: '1px solid rgba(15, 23, 42, 0.14)',
-          boxShadow: '0 28px 64px -16px rgba(9, 9, 11, 0.45)',
-        },
-      },
-    },
+    MuiTableCell: { styleOverrides: { root: { borderBottom: '1px solid #dadee4' } } }, // ruled rows
+    MuiOutlinedInput: { styleOverrides: { root: { borderRadius: 6 } } }, // cut input, cobalt focus via base.css
   },
 });
 ```
 
+The same tokens exist in oklch in `frontend/src/styles/tokens.css` (imported by `frontend/src/index.css`), which also provides the `.cut-panel` bevel-corner and `.field-ground` dot-grid utilities.
+
 ### Brand, Shell, and Status Tokens
 | Token Category | Value | Location |
 | :--- | :--- | :--- |
-| Primary CTA Gradient | `linear-gradient(135deg, #09090b 0%, #2563eb 100%)` | `frontend/src/App.tsx` |
-| Shell / Sidebar Surface | `#09090b` (Obsidian Black) with `rgba(59, 130, 246, 0.25)` border | `frontend/src/App.tsx` |
-| Active Nav Pill | `rgba(37, 99, 235, 0.22)` fill, `rgba(96, 165, 250, 0.45)` border | `frontend/src/App.tsx` |
-| Dialog Backdrop | `rgba(9, 9, 11, 0.62)` | `frontend/src/App.tsx` |
-| Chart Status Palette | `['#4caf50', '#ff9800', '#f44336']` (Synced, Needs Sync, Missing/Deleted) | `frontend/src/components/ClusterHealth.tsx` |
-| Brand Mark (`TesserakLogo`) | `variant="light" | "gradient"` (`#2563eb` / `#7c3aed` gradient option) | `frontend/src/components/TesserakLogo.tsx` |
+| Primary CTA (keycap) | solid cobalt `#0462d3` on `#003d98` bottom edge — never a gradient | `frontend/src/App.tsx` (`cobaltTheme`) |
+| Shell / Sidebar Surface | `#ffffff` paper with `#dadee4` hairline right edge | `frontend/src/App.tsx` |
+| Active Nav Item | `#e3f0ff` (accent wash) fill, `rgba(4, 98, 211, 0.25)` border | `frontend/src/App.tsx` |
+| Dialog Backdrop | `rgba(18, 24, 35, 0.55)` | `frontend/src/App.tsx` |
+| Chart Status Palette | `['#21763c', '#c47d04', '#be2323']` (success / warning / error tokens) | `frontend/src/components/ClusterHealth.tsx` |
+| Wordmark | Familjen Grotesk `Tesse` + accent `rak` (replaces `TesserakLogo`) | `frontend/src/App.tsx`, `frontend/src/components/Auth/AuthPage.tsx` |
 | Layout Constants | `drawerWidth = 248` | `frontend/src/App.tsx` |
+
+> The legacy `TesserakLogo` / `Hypercube3D` / `Perspective3DCard` 3D brand treatments are retired (no-brand decision). Their files remain on disk but are unmounted; `Perspective3DCard` is flattened into a Cobalt cut panel while keeping its prop API.
 
 ### Spacing & Radius Rules
 - MUI `sx` numeric spacing uses the `8px` base unit (`p: 3` = `24px`, `gap: 2` = `16px`).
@@ -183,5 +162,5 @@ tesserak/
 
 1. **Place new routes** in `frontend/src/pages/` and register them inside `<Routes>` (`BrowserRouter`) plus `ROUTE_TITLES` in `frontend/src/App.tsx`.
 2. **Guard every delete flow** with `<ConfirmDeleteDialog />` (`frontend/src/components/ConfirmDeleteDialog.tsx`).
-3. **Map Figma styles into `obsidianBlueTheme`** (`#09090b` / `#ffffff` / `#f8fafc` / `#2563eb`) using MUI v5 components and `sx`.
-4. **Preserve brand identity**: Use `<TesserakLogo />` and keep the `Tesserak` Obsidian/Blue palette consistent across all views.
+3. **The locked system is `design.md`** (repo root). Read it first; map new screens into `cobaltTheme` (`frontend/src/App.tsx`) and the tokens in `frontend/src/styles/tokens.css` (`#f8fbfe` paper / `#111825` ink / `#0462d3` cobalt / `#121823` graphite) using MUI v5 components and `sx`. No literal colors or font families outside the token blocks.
+4. **Status is text with one icon**, never a filled chip; one solid-cobalt primary button per screen; machine values (ARNs, endpoints, versions) in JetBrains Mono. Keep the `Tesserak` wordmark and Cobalt palette consistent across all views.

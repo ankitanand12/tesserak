@@ -47,11 +47,3 @@ When asked to document old commits, catch up changelog/feature docs from Git his
 
 # <<< repo-documenter documentation policy <<<
 
-
-## PDF Handling
-- Never use the built-in Read tool directly on `.pdf` files.
-- Always extract PDF text to Markdown first via Bash (`markitdown file.pdf > file.md` or Python `pypdf`), then read the resulting `.md` file.
-
-## Screen Recordings (.mp4 / .mov / .webm)
-- Claude Code cannot attach video files directly. When given a path to a screen recording, extract up to 8 key frames (1 frame every 2 seconds, scaled to 1280px wide) into `/tmp/video_frames`, then inspect the generated PNG frames in chronological order with the Read tool:
-  `rm -rf /tmp/video_frames && mkdir -p /tmp/video_frames && ffmpeg -i <video_path> -vf "fps=0.5,scale=1280:-1" -frames:v 8 /tmp/video_frames/frame_%02d.png`
