@@ -12,9 +12,9 @@ Living inventory of implemented features and capabilities in **Tesserak** (`/Use
 | Amazon EKS Launch Wizard & Hybrid Catalog Cache | Active | `frontend/src/pages/CreateCluster.tsx`, `frontend/src/components/CreateCluster/*`, `backend/main.py`, `backend/db.py` (`AwsCatalogCacheRecord`) | 2026-11-27 |
 | EKS Cluster Inventory, Reconciliation & Deep Inspector | Active | `frontend/src/pages/Clusters.tsx`, `frontend/src/pages/ClusterDetails.tsx`, `frontend/src/components/Clusters/{NodeDetailsDialog,NodeGroupDetailsDialog,PodDetailsDialog,AddOnDetailsDialog}.tsx`, `backend/main.py` | 2026-11-28 |
 | Kubernetes Fleet, Resource Browser & Cluster Terminal | Active (Connector & Enterprise modes) | `frontend/src/pages/ClusterWorkspace.tsx`, `frontend/src/components/ClusterWorkspace/*`, `backend/cache_backend.py`, `backend/cluster_access.py`, `backend/cluster_explorer.py`, `backend/toolbox.py`, `backend/toolbox_connector.py`, `backend/toolbox/pod_manifest.yaml`, `backend/k8s_ws.py`, `backend/db.py` (`ClusterAccessAuditRecord`) | 2026-12-09 |
-| Live AWS Cloud Resources & Drift Remediation | Active | `frontend/src/pages/CloudResources.tsx`, `backend/resources_service.py`, `backend/tesserak_router.py` | 2026-12-06 |
+| Live AWS Cloud Resources & Drift Remediation | Active | `frontend/src/pages/CloudResources.tsx`, `backend/resources_service.py`, `backend/tesserak_router.py` | 2026-12-10 |
 | GitOps CI/CD Pipelines Runner | Active | `frontend/src/pages/Pipelines.tsx`, `backend/pipelines_service.py`, `backend/tesserak_router.py` | 2026-12-06 |
-| Policy Guardrails & Approval Workflows | Active | `frontend/src/pages/Guardrails.tsx`, `backend/resources_service.py`, `backend/tesserak_router.py` | 2026-12-06 |
+| Policy Guardrails & Approval Workflows | Active | `frontend/src/pages/Guardrails.tsx`, `backend/resources_service.py`, `backend/tesserak_router.py` | 2026-12-10 |
 | Third-Party Integrations Hub | Active | `frontend/src/pages/Integrations.tsx`, `backend/integrations_service.py`, `backend/tesserak_router.py` | 2026-12-06 |
 | PostgreSQL Persistence & Encrypted Secrets | Active | `backend/db.py` (`enc:v2:` per-org DEK, `migrate_legacy_user_tenants`), `backend/migrate_json_to_pg.py` | 2026-12-07 |
 | Multi-Tenant Organizations & Workspace Portability | Active | `backend/db.py`, `backend/org_context.py`, `backend/org_portability.py`, `backend/test_multitenant_orgs.py`, `frontend/src/auth/AuthContext.tsx`, `frontend/src/utils/swrCache.ts`, `frontend/src/App.tsx`, `frontend/src/pages/Settings.tsx` | 2026-12-07 |
@@ -193,11 +193,13 @@ Living inventory of implemented features and capabilities in **Tesserak** (`/Use
 - **Purpose**: Discovers live AWS S3 buckets, SQS queues, ElastiCache Redis clusters, and RDS instances, provisions resources via blueprints, checks encryption/public-access drift, and triggers one-click remediation.
 - **Entrypoints & Implementation**:
   - `frontend/src/pages/CloudResources.tsx` (`/resources`, alias `/infrastructure` -> `Infrastructure.tsx`).
-  - `backend/resources_service.py`: `discover_live_aws_resources` (paginated S3/SQS newest-first discovery), `execute_aws_provision`, `execute_aws_reconcile`, `execute_aws_delete`.
+  - `backend/resources_service.py`: `discover_live_aws_resources` (paginated S3/SQS newest-first discovery), `execute_aws_provision`, `execute_aws_reconcile`, `execute_aws_delete`, `live_resource_environment` / `_environment_for_name` (the single-source-of-truth `prod`/`staging` classifier shared by all four live scanners and the delete route).
   - `backend/tesserak_router.py`: `GET /api/resources`, `POST /api/resources`, `POST /api/resources/{resource_id}/drift-check`, `DELETE /api/resources/{resource_id}`.
 - **Configuration & Usage**:
   - `POST /api/resources` evaluates active guardrail rules (encryption, public access, sovereignty regions, FinOps monthly cost ceiling) before calling AWS APIs.
+  - `DELETE /api/resources/{resource_id}` accepts **no** `environment` query parameter — the platform derives the target's environment from its own identifier. Undeclared query keys are ignored, so an older client still sending one is unaffected.
 - **Recent Updates**:
+  - **2026-12-10**: `DELETE /api/resources/{resource_id}` no longer takes a caller-supplied `environment` parameter; the `gr-prod-delete-lock` guardrail now classifies the target through `live_resource_environment()` (see Policy Guardrails below). Residual: `resource_id` is still not bound to the workspace's discovered inventory.
   - **2026-11-26**: Switched S3 listing to paginated full discovery sorted newest-first (`test_scan_s3_handles_more_than_15_paginated_buckets_and_sorts_newest` and `PipelinesAndCloudResources.test.tsx`).
 
 ---
@@ -227,7 +229,10 @@ Living inventory of implemented features and capabilities in **Tesserak** (`/Use
   - `backend/tesserak_router.py`: `GET /api/guardrails`, `POST /api/guardrails/rules`, `PATCH /api/guardrails/rules/{rule_id}`, `POST /api/approvals/{approval_id}/decision`.
 - **Configuration & Usage**:
   - Built-in rule enforcement in `POST /api/resources` and `DELETE /api/resources/{resource_id}` (`gr-encryption`, `gr-public-access`, `gr-region-allowlist`, `gr-cost-ceiling`, `gr-prod-delete-lock`).
+  - `gr-prod-delete-lock` classifies the **target**, never the request: `delete_cloud_resource` reads the environment through `live_resource_environment()` / `_environment_for_name()` (`backend/resources_service.py`) — a `"prod"` substring of the resource identifier, the same rule the four live scanners use — and returns `409` when the rule is enabled. It no longer reads a client-supplied `environment` query parameter, and it evaluates the lock before any AWS call. Unlocking the rule requires `guardrails:write`, which the `operator` base role does not hold.
+  - Pending-approval rows (`pending-*`, created by `POST /api/resources` when a request exceeds the FinOps ceiling) are deliberately exempt: cancelling one is org-scoped database cleanup that reaches no AWS API, and `resources:write` holders who lack `approvals:decide` would otherwise have no way to cancel a request they queued.
 - **Recent Updates**:
+  - **2026-12-10**: `gr-prod-delete-lock` no longer decides on a caller-supplied `environment` query parameter (whose `staging` default made an enabled block-severity rule inert for any request omitting it). It now derives the classification from the target identifier. Pending-request cancellation moved ahead of the lock. See `CHANGELOG.md` → Security.
   - **2026-11-25**: Migrated guardrail rules, audit state, and approval records to PostgreSQL (`GuardrailRuleRecord`, `ApprovalRecord`, `PendingResourceRecord`).
 
 ---

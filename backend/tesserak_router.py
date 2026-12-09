@@ -51,6 +51,7 @@ from resources_service import (
     execute_aws_provision,
     execute_aws_reconcile,
     invalidate_resource_cache,
+    live_resource_environment,
     run_live_guardrail_audit,
 )
 
@@ -1392,17 +1393,11 @@ async def reconcile_resource_drift(resource_id: str, request: Request):
 async def delete_cloud_resource(
     resource_id: str,
     request: Request,
-    environment: str = "staging",
 ):
     tenant = await resolve_tenant_context(request, allow_default_email=True)
     await _require_scope(tenant, "resources:write")
     state = await asyncio.to_thread(_load_state, tenant.user_email, tenant.org_id)
     delete_rule = next((r for r in state["guardrailRules"] if r["id"] == "gr-prod-delete-lock"), None)
-    if delete_rule and delete_rule["enabled"] and environment == "prod":
-        raise HTTPException(
-            status_code=409,
-            detail="Blocked by Guardrail [Production Resource Deletion Lock]: Disable lock in Guardrails to delete prod resources.",
-        )
 
     pending_match = next((r for r in state["pendingResources"] if r["id"] == resource_id), None)
     if pending_match:
@@ -1422,9 +1417,29 @@ async def delete_cloud_resource(
         await asyncio.to_thread(_delete_pending)
         return {"status": "deleted", "message": "Removed pending request."}
 
+    # The deletion lock must decide on the target's own classification, never on request
+    # state. Deriving the environment from the identifier itself means an omitted, spoofed
+    # or absent query value cannot turn an enabled block-severity rule off. The identifier
+    # check below is defence in depth rather than the control: execute_aws_delete already
+    # refuses any identifier outside the four aws-* namespaces. Both checks run before any
+    # AWS call so a blocked deletion never spends an STS round trip and still answers 409
+    # rather than the less informative 400 from a missing connector.
+    target_environment = live_resource_environment(resource_id)
+    if target_environment is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Resource identifier is not a platform-managed AWS resource.",
+        )
+    if delete_rule and delete_rule["enabled"] and target_environment == "prod":
+        raise HTTPException(
+            status_code=409,
+            detail="Blocked by Guardrail [Production Resource Deletion Lock]: Disable lock in Guardrails to delete prod resources.",
+        )
+
     conn = await connection_manager.get_valid_connection(tenant.user_email, org_id=tenant.org_id)
     if not conn:
         raise HTTPException(status_code=400, detail="No valid AWS IAM connection found.")
+
     try:
         msg = await asyncio.to_thread(execute_aws_delete, conn, resource_id)
         invalidate_resource_cache(tenant.user_email, org_id=tenant.org_id)

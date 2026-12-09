@@ -252,7 +252,10 @@ export const CloudResources: React.FC = () => {
     setSuccessMsg('');
     try {
       const res = await fetch(
-        apiUrl(`/api/resources/${encodeURIComponent(deleteTarget.id)}?environment=${encodeURIComponent(deleteTarget.environment)}`),
+        // No `environment` query parameter: the backend derives the classification from the
+        // resource identifier itself, so sending one would only imply the client influences
+        // the Production Resource Deletion Lock. It does not.
+        apiUrl(`/api/resources/${encodeURIComponent(deleteTarget.id)}`),
         {
           method: 'DELETE',
           headers: { 'x-user-email': userEmail },

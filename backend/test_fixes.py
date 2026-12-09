@@ -1352,6 +1352,353 @@ class RegressionFixesTest(unittest.TestCase):
                 "https://vjlqwwj3-3000.inc1.devtunnels.ms",
             )
 
+    # ------------------------------------------------------------------
+    # gr-prod-delete-lock: the Production Resource Deletion Lock must decide
+    # on the target resource's own platform-derived environment, never on a
+    # caller-supplied query parameter, and must fail closed for identifiers
+    # the platform does not manage.
+    # ------------------------------------------------------------------
+
+    def _delete_lock_client(self, db, tmpdir):
+        """Build a TestClient wired to `db` with an operator, a viewer and a fake AWS layer.
+
+        Returns (client, headers_operator, headers_viewer, calls) where `calls` records
+        every boto3 client method invocation the delete path attempts.
+        """
+        import os
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        import auth as backend_auth
+        import connections as connections_mod
+        import org_context as org_context_mod
+        import tesserak_router
+        from db import OrganizationRecord, OrgMembershipRecord
+
+        env_patch = patch.dict(
+            os.environ, {"TESSERAK_ALLOW_DEV_HEADER_AUTH": "true"}, clear=False
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+        with db.session_scope() as session:
+            session.add(OrganizationRecord(
+                id="org-dl", slug="org-dl", name="Delete Lock Org",
+                account_type="organization", dek_enc=db.generate_wrapped_dek(),
+                created_by="owner@dl.example",
+            ))
+            session.add_all([
+                OrgMembershipRecord(org_id="org-dl", user_email="owner@dl.example", base_role="owner"),
+                OrgMembershipRecord(org_id="org-dl", user_email="op@dl.example", base_role="operator"),
+                OrgMembershipRecord(org_id="org-dl", user_email="view@dl.example", base_role="viewer"),
+            ])
+
+        app = FastAPI()
+        app.include_router(tesserak_router.router)
+        app.include_router(org_context_mod.router)
+        client = TestClient(app)
+
+        calls = []
+
+        def _recording_service_client(name):
+            service = MagicMock(name=f"svc-{name}")
+            for attr in ("delete_bucket", "delete_queue", "get_queue_url",
+                         "delete_db_instance", "delete_cache_cluster"):
+                def _make(attr_name=attr):
+                    def _call(**kwargs):
+                        calls.append((name, attr_name, kwargs))
+                        if attr_name == "get_queue_url":
+                            return {"QueueUrl": "https://sqs.local/q"}
+                        return {}
+                    return _call
+                setattr(service, attr, _make())
+            return service
+
+        fake_session = MagicMock(name="aws-session")
+        fake_session.client.side_effect = _recording_service_client
+
+        fake_conn = SimpleNamespace(
+            id="conn-dl", authMethod="iam_role", accountId="111111111111",
+            roleArn="arn:aws:iam::111111111111:role/TesserakRole-dl",
+            region="us-east-1", orgId="org-dl", status="connected",
+        )
+
+        async def _fake_get_valid_connection(user_email, org_id=None):
+            return fake_conn
+
+        mgr = MagicMock()
+        mgr.get_valid_connection = _fake_get_valid_connection
+
+        stack = [
+            patch.object(tesserak_router, "get_db", return_value=db),
+            patch.object(tesserak_router, "connection_manager", mgr),
+            patch.object(org_context_mod, "get_db", return_value=db),
+            patch.object(backend_auth, "_require_auth_dependency", None),
+            patch.object(resources_service, "_aws_session", return_value=fake_session),
+        ]
+        for p in stack:
+            p.start()
+            self.addCleanup(p.stop)
+
+        connections_mod._ACCOUNT_CONN_CACHE.clear()
+        resources_service.invalidate_resource_cache()
+        self.addCleanup(connections_mod._ACCOUNT_CONN_CACHE.clear)
+        self.addCleanup(resources_service.invalidate_resource_cache)
+
+        op_hdrs = {"X-User-Email": "op@dl.example", "X-Org-Id": "org-dl"}
+        view_hdrs = {"X-User-Email": "view@dl.example", "X-Org-Id": "org-dl"}
+        return client, op_hdrs, view_hdrs, calls
+
+    def test_prod_delete_lock_ignores_caller_supplied_environment(self):
+        """The lock blocks on the target's classification, not on a query parameter.
+
+        Before the fix the handler read `environment: str = "staging"` off the request, so
+        omitting the parameter (or sending ?environment=staging) turned an enabled
+        block-severity rule off and an operator — who is denied guardrails:write and so
+        cannot unlock the rule — could destroy a production RDS instance with
+        SkipFinalSnapshot=True.
+        """
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = DatabaseManager(f"sqlite:///{tmpdir}/prod_delete_lock.db")
+            db.init_schema()
+            client, op_hdrs, view_hdrs, calls = self._delete_lock_client(db, tmpdir)
+
+            # The seeded rule is enabled and block-severity for every workspace. Seeding
+            # happens lazily on the first _load_state, which the first DELETE below triggers.
+            client.delete("/api/resources/aws-rds-prod-payroll-db", headers=op_hdrs)
+            from db import GuardrailRuleRecord
+
+            with db.session_scope() as session:
+                rule = (
+                    session.query(GuardrailRuleRecord)
+                    .filter(
+                        GuardrailRuleRecord.org_id == "org-dl",
+                        GuardrailRuleRecord.id == "gr-prod-delete-lock",
+                    )
+                    .first()
+                )
+                self.assertIsNotNone(rule, "gr-prod-delete-lock was not seeded for the workspace")
+                self.assertTrue(rule.enabled)
+                self.assertEqual(rule.severity, "block")
+            calls.clear()
+
+            # Control: the value the shipped SPA sends is still blocked.
+            blocked = client.delete(
+                "/api/resources/aws-rds-prod-payroll-db?environment=prod", headers=op_hdrs
+            )
+            self.assertEqual(blocked.status_code, 409, blocked.text)
+            self.assertEqual(calls, [])
+
+            # Bypass: omitting the parameter must not delete a prod-classified resource.
+            omitted = client.delete("/api/resources/aws-rds-prod-payroll-db", headers=op_hdrs)
+            self.assertEqual(omitted.status_code, 409, omitted.text)
+            self.assertEqual(calls, [])
+
+            # Spoofed non-production value must not either.
+            spoofed = client.delete(
+                "/api/resources/aws-rds-prod-payroll-db?environment=staging", headers=op_hdrs
+            )
+            self.assertEqual(spoofed.status_code, 409, spoofed.text)
+            self.assertEqual(calls, [])
+
+            # The bypass is not RDS-only: SQS, ElastiCache and S3 prod names are blocked too.
+            for resource_id in (
+                "aws-sqs-prod-jobs",
+                "aws-ec-prod-session-store",
+                "aws-s3-prod-payroll-archive",
+            ):
+                scoped = client.delete(f"/api/resources/{resource_id}", headers=op_hdrs)
+                self.assertEqual(scoped.status_code, 409, f"{resource_id}: {scoped.text}")
+            self.assertEqual(calls, [])
+
+            # A staging-classified resource still deletes, with no environment parameter.
+            staging_ok = client.delete("/api/resources/aws-rds-staging-reports", headers=op_hdrs)
+            self.assertEqual(staging_ok.status_code, 200, staging_ok.text)
+            self.assertEqual(
+                [(svc, attr) for svc, attr, _ in calls],
+                [("rds", "delete_db_instance")],
+            )
+            self.assertEqual(
+                calls[0][2],
+                {"DBInstanceIdentifier": "staging-reports",
+                 "SkipFinalSnapshot": True, "DeleteAutomatedBackups": True},
+            )
+
+            # The S3 branch still deletes a staging bucket, and the 2026-12-07 cross-account
+            # pinning (ExpectedBucketOwner) survives on the delete path.
+            calls.clear()
+            s3_ok = client.delete("/api/resources/aws-s3-team-assets", headers=op_hdrs)
+            self.assertEqual(s3_ok.status_code, 200, s3_ok.text)
+            self.assertEqual(
+                calls,
+                [("s3", "delete_bucket",
+                  {"Bucket": "team-assets", "ExpectedBucketOwner": "111111111111"})],
+            )
+
+            # An identifier the platform does not manage fails closed instead of reaching AWS.
+            # Note the boundary is the prefix, not inventory: an `aws-rds-` id with no "prod"
+            # in it classifies as staging and does delete, which is why the residual
+            # inventory-binding gap is documented rather than fixed here.
+            calls.clear()
+            unknown = client.delete("/api/resources/not-a-platform-id", headers=op_hdrs)
+            self.assertEqual(unknown.status_code, 400, unknown.text)
+            self.assertEqual(calls, [])
+
+            # The route's scope gate is unchanged: a viewer cannot delete at all.
+            viewer = client.delete("/api/resources/aws-rds-staging-reports", headers=view_hdrs)
+            self.assertEqual(viewer.status_code, 403, viewer.text)
+
+            # And the operator still cannot unlock the rule they bypass.
+            unlock = client.patch(
+                "/api/guardrails/rules/gr-prod-delete-lock",
+                headers=op_hdrs,
+                json={"enabled": False},
+            )
+            self.assertEqual(unlock.status_code, 403, unlock.text)
+
+            # The ignored query key is genuinely inert in BOTH directions: sending
+            # environment=prod on a staging-classified target must not block it. Pins that the
+            # parameter is really gone rather than re-purposed, so a stale client that keeps
+            # sending the old value cannot change any outcome.
+            calls.clear()
+            stale = client.delete(
+                "/api/resources/aws-rds-staging-reports?environment=prod", headers=op_hdrs
+            )
+            self.assertEqual(stale.status_code, 200, stale.text)
+            self.assertEqual([(s, a) for s, a, _ in calls], [("rds", "delete_db_instance")])
+
+            # An owner CAN unlock it, and the unlock actually clears the block — the lock is
+            # a governance control with a sanctioned escape hatch, not a dead end.
+            owner_hdrs = {"X-User-Email": "owner@dl.example", "X-Org-Id": "org-dl"}
+            owner_unlock = client.patch(
+                "/api/guardrails/rules/gr-prod-delete-lock",
+                headers=owner_hdrs,
+                json={"enabled": False},
+            )
+            self.assertEqual(owner_unlock.status_code, 200, owner_unlock.text)
+            calls.clear()
+            unlocked = client.delete("/api/resources/aws-rds-prod-payroll-db", headers=op_hdrs)
+            self.assertEqual(unlocked.status_code, 200, unlocked.text)
+            self.assertEqual(
+                calls,
+                [("rds", "delete_db_instance",
+                  {"DBInstanceIdentifier": "prod-payroll-db",
+                   "SkipFinalSnapshot": True, "DeleteAutomatedBackups": True})],
+            )
+
+    def test_prod_delete_lock_blocks_before_resolving_the_aws_connector(self):
+        """The lock is evaluated before get_valid_connection, not after.
+
+        Ordering matters for two reasons the audit report's own proposal got wrong: resolving
+        the connector first spends an STS get_caller_identity / AssumeRole round trip on a
+        request that is going to be rejected, and in a workspace with no valid connector the
+        caller would get 400 "No valid AWS IAM connection found." instead of the informative
+        409 block — reversing the pre-fix error precedence.
+        """
+        import tempfile
+
+        import tesserak_router
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = DatabaseManager(f"sqlite:///{tmpdir}/lock_ordering.db")
+            db.init_schema()
+            client, op_hdrs, _view_hdrs, calls = self._delete_lock_client(db, tmpdir)
+
+            # Drop the connector entirely: a blocked delete must not need one.
+            async def _no_connection(user_email, org_id=None):
+                return None
+
+            with patch.object(tesserak_router.connection_manager, "get_valid_connection", _no_connection):
+                blocked = client.delete("/api/resources/aws-rds-prod-payroll-db", headers=op_hdrs)
+                self.assertEqual(blocked.status_code, 409, blocked.text)
+                self.assertIn("Production Resource Deletion Lock", blocked.text)
+                self.assertEqual(calls, [])
+
+                # A non-platform identifier still fails closed with 400 ahead of the connector
+                # lookup, so the two pure checks both precede any AWS work.
+                unknown = client.delete("/api/resources/not-a-platform-id", headers=op_hdrs)
+                self.assertEqual(unknown.status_code, 400, unknown.text)
+                self.assertEqual(calls, [])
+
+                # But an allowed delete on a connectorless workspace still reports the
+                # missing-connector 400 rather than silently proceeding.
+                staging = client.delete("/api/resources/aws-rds-staging-reports", headers=op_hdrs)
+                self.assertEqual(staging.status_code, 400, staging.text)
+                self.assertIn("No valid AWS IAM connection found", staging.text)
+                self.assertEqual(calls, [])
+
+    def test_pending_prod_request_stays_cancellable_under_delete_lock(self):
+        """The pending branch is org-scoped DB cleanup, not AWS destruction.
+
+        Reordering the pending branch above the deletion lock is load-bearing: pending ids
+        are `pending-{uuid8}`, which `live_resource_environment()` classifies as None, so a
+        pending branch placed after the classifier would make every queued request
+        uncancellable. It also closes a real dead end — an operator holds resources:write
+        but neither guardrails:write (409 on the DELETE) nor approvals:decide (403 on the
+        reject route), so before the fix they had no route at all to cancel an over-cost
+        prod request they had queued.
+        """
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = DatabaseManager(f"sqlite:///{tmpdir}/pending_cancel.db")
+            db.init_schema()
+            client, op_hdrs, _view_hdrs, calls = self._delete_lock_client(db, tmpdir)
+
+            # Over the seeded gr-cost-ceiling ($250), so POST queues rather than provisions
+            # and mints a pending-{uuid8} id through the real code path.
+            queued = client.post("/api/resources", headers=op_hdrs, json={
+                "name": "prod-payroll-db", "serviceType": "RDS PostgreSQL",
+                "region": "us-east-1", "environment": "prod", "estimatedMonthlyCost": 900.0,
+            })
+            self.assertEqual(queued.status_code, 200, queued.text)
+            pending_id = queued.json()["id"]
+            self.assertTrue(pending_id.startswith("pending-"), pending_id)
+
+            # The live-resource classifier would reject this id; the pending branch must win.
+            self.assertIsNone(resources_service.live_resource_environment(pending_id))
+
+            cancelled = client.delete(f"/api/resources/{pending_id}", headers=op_hdrs)
+            self.assertEqual(cancelled.status_code, 200, cancelled.text)
+            self.assertEqual(cancelled.json()["message"], "Removed pending request.")
+            self.assertEqual(calls, [], "cancelling a queued request must reach no AWS call")
+
+            from db import ApprovalRecord, PendingResourceRecord
+
+            with db.session_scope() as session:
+                self.assertIsNone(session.get(PendingResourceRecord, pending_id))
+                self.assertEqual(
+                    session.query(ApprovalRecord)
+                    .filter(ApprovalRecord.resource_id == pending_id)
+                    .count(),
+                    0,
+                )
+
+            # A non-member cannot cancel it: the row delete is org-scoped.
+            intruder = client.delete(
+                f"/api/resources/{pending_id}",
+                headers={"X-User-Email": "intruder@other.example", "X-Org-Id": "org-dl"},
+            )
+            self.assertEqual(intruder.status_code, 403, intruder.text)
+
+    def test_live_resource_environment_is_single_source_of_truth(self):
+        """The delete route and the live scanners must classify a name identically."""
+        self.assertEqual(resources_service.live_resource_environment("aws-rds-prod-x"), "prod")
+        self.assertEqual(resources_service.live_resource_environment("aws-s3-PROD-x"), "prod")
+        self.assertEqual(resources_service.live_resource_environment("aws-sqs-staging-x"), "staging")
+        self.assertEqual(resources_service.live_resource_environment("aws-ec-prod-x"), "prod")
+        self.assertIsNone(resources_service.live_resource_environment("pending-deadbeef"))
+        self.assertIsNone(resources_service.live_resource_environment("gr-prod-delete-lock"))
+
+        # The scanner expression and the route helper agree on the same bare name.
+        for name in ("prod-payroll-db", "staging-reports", "ProdMixedCase", ""):
+            self.assertEqual(
+                resources_service._environment_for_name(name),
+                resources_service.live_resource_environment(f"aws-rds-{name}"),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,33 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(tzinfo=None).isoformat() + "Z"
 
 
+_LIVE_RESOURCE_PREFIXES = ("aws-s3-", "aws-sqs-", "aws-rds-", "aws-ec-")
+
+
+def _environment_for_name(name: str) -> str:
+    """Single source of truth for the prod/staging classification of a live AWS resource.
+
+    Every live scanner and every guardrail that reasons about a resource's environment
+    must call this instead of repeating the expression, so the classification cannot
+    drift between the inventory the console shows and the control that protects it.
+    """
+    return "prod" if "prod" in (name or "").lower() else "staging"
+
+
+def live_resource_environment(resource_id: str) -> Optional[str]:
+    """Environment of a platform live-resource identifier.
+
+    Returns None when ``resource_id`` is not one of the platform's own live-resource ids
+    (``aws-s3-`` / ``aws-sqs-`` / ``aws-rds-`` / ``aws-ec-`` prefixes), so callers can fail
+    closed instead of assuming a non-production environment for an identifier the platform
+    does not manage.
+    """
+    for prefix in _LIVE_RESOURCE_PREFIXES:
+        if resource_id.startswith(prefix):
+            return _environment_for_name(resource_id[len(prefix):])
+    return None
+
+
 def _extract_role_account_id(conn: Any) -> str:
     role_arn = (getattr(conn, "roleArn", None) or "").strip()
     if role_arn.startswith("arn:"):
@@ -191,7 +218,7 @@ def _scan_rds_sync(conn: Any, region: str, now: str) -> Tuple[List[Dict[str, Any
                     "provider": "aws",
                     "serviceType": f"RDS {db.get('Engine', 'postgres')}",
                     "region": region,
-                    "environment": "prod" if "prod" in db["DBInstanceIdentifier"].lower() else "staging",
+                    "environment": _environment_for_name(db["DBInstanceIdentifier"]),
                     "spec": f"{db.get('DBInstanceClass')} · {db.get('AllocatedStorage', 20)}GB",
                     "encrypted": enc,
                     "publicAccess": pub,
@@ -223,7 +250,7 @@ def _scan_elasticache_sync(conn: Any, region: str, now: str) -> Tuple[List[Dict[
                     "provider": "aws",
                     "serviceType": f"ElastiCache {cc.get('Engine', 'redis').title()}",
                     "region": region,
-                    "environment": "prod" if "prod" in cc["CacheClusterId"].lower() else "staging",
+                    "environment": _environment_for_name(cc["CacheClusterId"]),
                     "spec": f"{cc.get('CacheNodeType')} · {cc.get('NumCacheNodes', 1)} node(s)",
                     "encrypted": enc,
                     "publicAccess": False,
@@ -274,7 +301,7 @@ def _inspect_s3_bucket_sync(conn: Any, b: Dict[str, Any], region: str, now: str)
         "provider": "aws",
         "serviceType": "S3 Bucket",
         "region": region,
-        "environment": "prod" if "prod" in b_name.lower() else "staging",
+        "environment": _environment_for_name(b_name),
         "spec": "S3 Standard Object Store",
         "encrypted": enc,
         "publicAccess": pub,
@@ -334,7 +361,7 @@ def _inspect_sqs_queue_sync(conn: Any, q_url: str, region: str, now: str) -> Dic
         "provider": "aws",
         "serviceType": "SQS Standard Queue",
         "region": region,
-        "environment": "prod" if "prod" in q_name.lower() else "staging",
+        "environment": _environment_for_name(q_name),
         "spec": "AWS SQS Managed Queue",
         "encrypted": enc,
         "publicAccess": False,
