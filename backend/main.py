@@ -3247,6 +3247,16 @@ async def sync_cluster_state(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _community_addon_namespace(addon_id: str) -> str:
+    """Namespace a community addon installs into.
+
+    Mirrors the resolution in `_install_community_addon_sync` so the authorization
+    gate and the helm sink can never disagree about the target namespace.
+    """
+    cfg = _COMMUNITY_ADDON_REPOS.get(addon_id, {})
+    return str(cfg.get("namespace") or "kube-system")
+
+
 @app.post("/clusters/{cluster_name}/community-addons", dependencies=[Depends(require_auth_if_configured)])
 async def install_cluster_community_addon(
     cluster_name: str,
@@ -3255,7 +3265,17 @@ async def install_cluster_community_addon(
     account_id: Optional[str] = None,
 ):
     tenant = await resolve_tenant_context(request, allow_default_email=False)
-    await _require_platform_scope(tenant, "clusters:addons")
+    eff = await _require_platform_scope(tenant, "clusters:addons")
+    addon_id = payload.addonId.strip()
+    # `helm upgrade --install` runs with the org connector's cluster authority, not the
+    # caller's k8s identity, so the caller must also hold the matching k8s permission in
+    # the addon's target namespace (deny-first engine, as the sibling pod routes do).
+    # Both edit and delete are gated because `_clear_stuck_helm_release` can `helm
+    # uninstall` a pending-install release or `helm rollback 0` a pending-upgrade one on
+    # the same code path.
+    target_ns = _community_addon_namespace(addon_id)
+    require_k8s_permission(eff, cluster_name, target_ns, "deployments", "edit")
+    require_k8s_permission(eff, cluster_name, target_ns, "deployments", "delete")
     connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
     region = connection.region or "us-east-1"
     addon = AddonModel(
@@ -3734,7 +3754,24 @@ async def get_cluster_community_addon_details(
     refresh: bool = False,
 ):
     tenant = await resolve_tenant_context(request, allow_default_email=False)
-    await _require_platform_scope(tenant, "clusters:read")
+    eff = await _require_platform_scope(tenant, "clusters:read")
+    clean_ns = _validate_k8s_name(namespace, "namespace") if namespace else None
+    clean_release = _validate_k8s_name(release_name, "release name") if release_name else None
+    # Resolve the target exactly as `_fetch_community_addon_details_sync` does, so the
+    # caller-supplied namespace/release overrides are gated on the namespace actually read.
+    _release, target_ns, _cfg, _preset, _tracked, _base = _resolve_community_addon_target(
+        tenant.user_email,
+        cluster_name,
+        addon_id,
+        namespace_override=clean_ns,
+        release_override=clean_release,
+        org_id=tenant.org_id,
+    )
+    # `helm get values` / `helm status` read the release's stored sh.helm.release.v1.*
+    # Secret and return the values unredacted, so secrets access is required as well as
+    # pod/event reads — can_k8s_permission does no resource subsumption.
+    require_k8s_permission(eff, cluster_name, target_ns, "pods", "view")
+    require_k8s_permission(eff, cluster_name, target_ns, "secrets", "view")
     connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
     return await asyncio.to_thread(
         _fetch_community_addon_details_sync,
@@ -3742,8 +3779,8 @@ async def get_cluster_community_addon_details(
         tenant.user_email,
         cluster_name,
         addon_id,
-        namespace,
-        release_name,
+        clean_ns,
+        clean_release,
         refresh,
         tenant.org_id,
     )
@@ -3845,7 +3882,13 @@ async def uninstall_cluster_community_addon(
     account_id: Optional[str] = None,
 ):
     tenant = await resolve_tenant_context(request, allow_default_email=False)
-    await _require_platform_scope(tenant, "clusters:addons")
+    eff = await _require_platform_scope(tenant, "clusters:addons")
+    # Resolve with no overrides, matching `_uninstall_community_addon_sync`, so the gated
+    # namespace is the one handed to `helm uninstall ... -n <namespace>`.
+    _release, namespace, _cfg, _preset, _tracked, _base = _resolve_community_addon_target(
+        tenant.user_email, cluster_name, addon_id, org_id=tenant.org_id
+    )
+    require_k8s_permission(eff, cluster_name, namespace, "deployments", "delete")
     connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
     return await asyncio.to_thread(
         _uninstall_community_addon_sync,

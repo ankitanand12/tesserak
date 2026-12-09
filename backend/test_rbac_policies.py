@@ -1795,6 +1795,210 @@ class RbacPoliciesPhase3Tests(unittest.TestCase):
 
             db.engine.dispose()
 
+    def test_community_addon_routes_enforce_k8s_permission(self):
+        """Community-addon helm routes must enforce the deny-first per-cluster/namespace
+        k8s engine, not just the platform-scope layer.
+
+        The helm/kubectl sinks run with the org connector's cluster authority, so a caller
+        denied the target cluster/namespace must get 403 before execution. Regression guard
+        for `main.py:community-addons-routes:missing-require_k8s_permission`.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(f"sqlite:///{tmp}/addons_routes.db")
+            db.init_schema()
+            mgr = connections.ConnectionManager(db=db)
+            sm = StateManager(db=db)
+            client = self._build_full_client(db, mgr, sm)
+
+            with patch.object(org_context, "get_db", return_value=db), \
+                 patch.object(rbac_policy, "get_db", return_value=db), \
+                 patch.object(tesserak_router, "get_db", return_value=db), \
+                 patch.object(tesserak_router, "connection_manager", mgr), \
+                 patch.object(backend_main, "get_db", return_value=db), \
+                 patch.object(backend_main, "connection_manager", mgr), \
+                 patch.object(backend_main, "state_manager", sm), \
+                 patch.object(ca, "get_db", return_value=db), \
+                 patch.object(explorer, "get_db", return_value=db), \
+                 patch.object(auth, "_require_auth_dependency", None):
+
+                with db.session_scope() as session:
+                    session.add(OrganizationRecord(
+                        id="org-a", slug="org-a", name="Org Addons", account_type="organization",
+                        dek_enc=db.generate_wrapped_dek(), created_by="owner@r.io",
+                    ))
+                    session.flush()
+                    session.add_all([
+                        OrgMembershipRecord(org_id="org-a", user_email="owner@r.io", base_role="owner"),
+                        # k8s denied everywhere, but keeps operator platform scopes
+                        OrgMembershipRecord(org_id="org-a", user_email="deny@r.io", base_role="operator"),
+                        # addon platform scope with zero k8s rules
+                        OrgMembershipRecord(org_id="org-a", user_email="addononly@r.io", base_role="custom"),
+                        # pods/deployments view in app-ns, secrets denied
+                        OrgMembershipRecord(org_id="org-a", user_email="nosecret@r.io", base_role="custom"),
+                    ])
+                    session.add_all([
+                        OrgAccessPolicyRecord(
+                            id="pol-deny-all", org_id="org-a", name="deny-all-k8s",
+                            rules_json=[{
+                                "effect": "deny", "clusters": ["*"], "namespaces": ["*"],
+                                "k8sResources": ["*"], "actions": ["*"], "platformScopes": [],
+                            }],
+                        ),
+                        OrgAccessPolicyRecord(
+                            id="pol-addon-only", org_id="org-a", name="addon-scope-no-k8s",
+                            rules_json=[{
+                                "effect": "allow", "clusters": [], "namespaces": [],
+                                "k8sResources": [], "actions": [],
+                                "platformScopes": ["clusters:addons", "clusters:read"],
+                            }],
+                        ),
+                        OrgAccessPolicyRecord(
+                            id="pol-no-secret", org_id="org-a", name="app-ns-no-secrets",
+                            rules_json=[
+                                {
+                                    "effect": "allow", "clusters": ["*"], "namespaces": ["app-ns"],
+                                    "k8sResources": ["pods", "deployments"], "actions": ["view"],
+                                    "platformScopes": ["clusters:read"],
+                                },
+                                {
+                                    "effect": "deny", "clusters": ["*"], "namespaces": ["*"],
+                                    "k8sResources": ["secrets"], "actions": ["*"], "platformScopes": [],
+                                },
+                            ],
+                        ),
+                    ])
+                    session.flush()
+                    session.add_all([
+                        OrgPolicyBindingRecord(
+                            id="b-deny", org_id="org-a", policy_id="pol-deny-all",
+                            subject_type="user", subject_id="deny@r.io",
+                        ),
+                        OrgPolicyBindingRecord(
+                            id="b-addon", org_id="org-a", policy_id="pol-addon-only",
+                            subject_type="user", subject_id="addononly@r.io",
+                        ),
+                        OrgPolicyBindingRecord(
+                            id="b-nosec", org_id="org-a", policy_id="pol-no-secret",
+                            subject_type="user", subject_id="nosecret@r.io",
+                        ),
+                    ])
+
+                # install_community_addon is awaited; the two *_sync helpers run in a thread.
+                rec_install = AsyncMock(return_value={"id": "ingress-nginx"})
+                rec_uninstall = MagicMock(return_value={"id": "ingress-nginx"})
+                rec_details = MagicMock(return_value={"releaseName": "argocd"})
+
+                # Stub only the AWS boundary and the execution helpers — never the gate.
+                with patch.object(backend_main, "_resolve_account_connection",
+                                  AsyncMock(return_value=SimpleNamespace(region="us-east-1"))), \
+                     patch.object(backend_main, "install_community_addon", new=rec_install), \
+                     patch.object(backend_main, "_uninstall_community_addon_sync", new=rec_uninstall), \
+                     patch.object(backend_main, "_fetch_community_addon_details_sync", new=rec_details):
+
+                    deny_hdr = {"X-User-Email": "deny@r.io", "X-Org-Id": "org-a"}
+                    addon_hdr = {"X-User-Email": "addononly@r.io", "X-Org-Id": "org-a"}
+                    owner_hdr = {"X-User-Email": "owner@r.io", "X-Org-Id": "org-a"}
+
+                    # --- Engine cross-check: the platform layer passes, the k8s layer does not.
+                    eff_deny = rbac_policy.resolve_effective_permissions("org-a", "deny@r.io", db=db)
+                    self.assertTrue(rbac_policy.can_platform_permission(eff_deny, "clusters:addons"))
+                    with self.assertRaises(HTTPException) as ctx:
+                        rbac_policy.require_k8s_permission(
+                            eff_deny, "prod", "ingress-nginx", "deployments", "edit")
+                    self.assertEqual(ctx.exception.status_code, 403)
+
+                    # --- k8s-denied operator is blocked on all three routes, sink never reached.
+                    for hdr in (deny_hdr, addon_hdr):
+                        rec_install.reset_mock(); rec_uninstall.reset_mock(); rec_details.reset_mock()
+
+                        r = client.post(
+                            "/clusters/prod/community-addons", headers=hdr,
+                            json={"addonId": "ingress-nginx"},
+                        )
+                        self.assertEqual(r.status_code, 403, msg=f"install: {r.text}")
+                        self.assertEqual(rec_install.call_count, 0)
+
+                        r = client.delete("/clusters/prod/community-addons/ingress-nginx", headers=hdr)
+                        self.assertEqual(r.status_code, 403, msg=f"uninstall: {r.text}")
+                        self.assertEqual(rec_uninstall.call_count, 0)
+
+                        r = client.get(
+                            "/clusters/prod/community-addons/ingress-nginx/details"
+                            "?namespace=ingress-nginx&release_name=ingress-nginx",
+                            headers=hdr,
+                        )
+                        self.assertEqual(r.status_code, 403, msg=f"details: {r.text}")
+                        self.assertEqual(rec_details.call_count, 0)
+
+                    # --- Positive control: the owner passes the same three routes.
+                    r = client.post(
+                        "/clusters/prod/community-addons", headers=owner_hdr,
+                        json={"addonId": "ingress-nginx"},
+                    )
+                    self.assertNotEqual(r.status_code, 403, msg=f"owner install: {r.text}")
+                    self.assertEqual(rec_install.call_count, 1)
+
+                    r = client.delete("/clusters/prod/community-addons/ingress-nginx", headers=owner_hdr)
+                    self.assertNotEqual(r.status_code, 403, msg=f"owner uninstall: {r.text}")
+                    self.assertEqual(rec_uninstall.call_count, 1)
+
+                    r = client.get(
+                        "/clusters/prod/community-addons/ingress-nginx/details"
+                        "?namespace=ingress-nginx&release_name=ingress-nginx",
+                        headers=owner_hdr,
+                    )
+                    self.assertNotEqual(r.status_code, 403, msg=f"owner details: {r.text}")
+                    self.assertEqual(rec_details.call_count, 1)
+
+                # --- Secrets case: pods/deployments view is NOT enough for the details read.
+                # `helm get values` reads the release's stored Secret, so gating only on
+                # pods/view would leave the credential-bearing read open.
+                with patch.object(backend_main, "_resolve_account_connection",
+                                  AsyncMock(return_value=SimpleNamespace(region="us-east-1"))), \
+                     patch.object(backend_main, "install_community_addon", new=rec_install), \
+                     patch.object(backend_main, "_uninstall_community_addon_sync", new=rec_uninstall), \
+                     patch.object(backend_main, "_fetch_community_addon_details_sync", new=rec_details):
+                    nosecret_hdr = {"X-User-Email": "nosecret@r.io", "X-Org-Id": "org-a"}
+                    eff_ns = rbac_policy.resolve_effective_permissions("org-a", "nosecret@r.io", db=db)
+                    self.assertTrue(
+                        rbac_policy.can_k8s_permission(eff_ns, "prod", "app-ns", "pods", "view"))
+                    self.assertFalse(
+                        rbac_policy.can_k8s_permission(eff_ns, "prod", "app-ns", "secrets", "view"))
+
+                    rec_details.reset_mock()
+                    r = client.get(
+                        "/clusters/prod/community-addons/ingress-nginx/details"
+                        "?namespace=app-ns&release_name=argocd",
+                        headers=nosecret_hdr,
+                    )
+                    self.assertEqual(r.status_code, 403, msg=f"secrets gate: {r.text}")
+                    self.assertEqual(rec_details.call_count, 0)
+
+                # --- Default-role users are NOT newly blocked: operator wildcard allow rules pass.
+                with patch.object(backend_main, "_resolve_account_connection",
+                                  AsyncMock(return_value=SimpleNamespace(region="us-east-1"))), \
+                     patch.object(backend_main, "install_community_addon", new=rec_install), \
+                     patch.object(backend_main, "_uninstall_community_addon_sync", new=rec_uninstall), \
+                     patch.object(backend_main, "_fetch_community_addon_details_sync", new=rec_details):
+                    with db.session_scope() as session:
+                        session.add(OrgMembershipRecord(
+                            org_id="org-a", user_email="plainop@r.io", base_role="operator"))
+                    plain_hdr = {"X-User-Email": "plainop@r.io", "X-Org-Id": "org-a"}
+                    rec_install.reset_mock(); rec_details.reset_mock()
+                    r = client.post(
+                        "/clusters/prod/community-addons", headers=plain_hdr,
+                        json={"addonId": "ingress-nginx"},
+                    )
+                    self.assertNotEqual(r.status_code, 403, msg=f"plain operator install: {r.text}")
+                    r = client.get(
+                        "/clusters/prod/community-addons/ingress-nginx/details"
+                        "?namespace=ingress-nginx&release_name=ingress-nginx",
+                        headers=plain_hdr,
+                    )
+                    self.assertNotEqual(r.status_code, 403, msg=f"plain operator details: {r.text}")
+
+            db.engine.dispose()
+
 
 if __name__ == "__main__":
     unittest.main()
