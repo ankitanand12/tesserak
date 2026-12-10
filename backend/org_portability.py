@@ -481,7 +481,7 @@ def import_org_bundle(
             requested_iterations = (
                 PBKDF2_ITERATIONS if raw_iterations in (None, 0) else int(raw_iterations)
             )
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise HTTPException(
                 status_code=422,
                 detail="Bundle crypto.iterations is not a valid integer.",

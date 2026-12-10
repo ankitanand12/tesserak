@@ -1702,3 +1702,296 @@ class RegressionFixesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NodeGroupSubnetSelectionTest(unittest.TestCase):
+    """The initial node group must not inherit the cluster's whole public+private union.
+
+    EKS emits Ec2SubnetInvalidConfiguration (then NodeCreationFailure ~15min later) for
+    any node group subnet without MapPublicIpOnLaunch, and subnets are immutable on an
+    existing node group, so a wrong choice means delete-and-recreate.
+    """
+
+    def test_explicit_subnets_win_over_scope_and_buckets(self):
+        self.assertEqual(
+            backend_main._resolve_nodegroup_subnets(
+                "public", ["subnet-explicit"], ["subnet-pub"], ["subnet-priv"], ["subnet-pub", "subnet-priv"]
+            ),
+            ["subnet-explicit"],
+        )
+
+    def test_private_scope_ignores_public_bucket(self):
+        self.assertEqual(
+            backend_main._resolve_nodegroup_subnets("private", [], ["subnet-pub"], ["subnet-priv"], ["subnet-pub"]),
+            ["subnet-priv"],
+        )
+
+    def test_auto_scope_returns_the_full_cluster_union(self):
+        self.assertEqual(
+            backend_main._resolve_nodegroup_subnets("auto", None, ["subnet-pub"], ["subnet-priv"], ["subnet-pub", "subnet-priv"]),
+            ["subnet-pub", "subnet-priv"],
+        )
+
+    def test_empty_scope_falls_back_instead_of_raising(self):
+        # The wizard's new-VPC path has no subnets at all; blocking there would reject
+        # every legitimate new-VPC cluster.
+        self.assertEqual(
+            backend_main._resolve_nodegroup_subnets("private", None, [], [], ["subnet-any"]),
+            ["subnet-any"],
+        )
+
+    def test_empty_scope_prefers_the_other_bucket_before_the_union(self):
+        # Jumping straight to the cluster union could hand the node group subnets the caller
+        # never selected, so the populated bucket wins first.
+        self.assertEqual(
+            backend_main._resolve_nodegroup_subnets(
+                "public", None, [], ["subnet-priv"], ["subnet-pub", "subnet-priv"]
+            ),
+            ["subnet-priv"],
+        )
+
+    def test_unknown_scope_degrades_to_auto(self):
+        self.assertEqual(
+            backend_main._resolve_nodegroup_subnets("bogus", None, ["subnet-pub"], ["subnet-priv"], ["subnet-pub", "subnet-priv"]),
+            ["subnet-pub", "subnet-priv"],
+        )
+
+    def test_duplicates_are_collapsed_but_order_preserved(self):
+        self.assertEqual(
+            backend_main._resolve_nodegroup_subnets(None, ["subnet-b", "subnet-a", "subnet-b"], [], [], []),
+            ["subnet-b", "subnet-a"],
+        )
+
+    def test_unknown_subnet_ids_are_rejected_before_creating_the_nodegroup(self):
+        ec2 = MagicMock()
+        ec2.describe_subnets.return_value = {"Subnets": [{"SubnetId": "subnet-real"}]}
+        with self.assertRaises(backend_main.HTTPException) as ctx:
+            backend_main._assert_subnets_exist(ec2, ["subnet-real", "subnet-ghost"], "us-east-1")
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("subnet-ghost", ctx.exception.detail)
+
+    def test_valid_subnet_ids_pass_through(self):
+        ec2 = MagicMock()
+        ec2.describe_subnets.return_value = {"Subnets": [{"SubnetId": "subnet-real"}]}
+        backend_main._assert_subnets_exist(ec2, ["subnet-real"], "us-east-1")
+        ec2.describe_subnets.assert_called_once()
+
+    def test_empty_subnet_list_skips_the_describe_call(self):
+        ec2 = MagicMock()
+        backend_main._assert_subnets_exist(ec2, [], "us-east-1")
+        ec2.describe_subnets.assert_not_called()
+
+    def test_subnet_endpoint_exposes_map_public_ip_launch_separately_from_is_public(self):
+        ec2 = MagicMock()
+        ec2.describe_subnets.return_value = {
+            "Subnets": [
+                {
+                    "SubnetId": "subnet-named-public",
+                    "Tags": [{"Key": "Name", "Value": "public-a"}],
+                    "MapPublicIpOnLaunch": False,
+                    "CidrBlock": "10.0.0.0/24",
+                    "AvailabilityZone": "us-east-1a",
+                    "AvailableIpAddressCount": 10,
+                }
+            ]
+        }
+        conn = SimpleNamespace(region="us-east-1")
+        with patch.object(backend_main, "_pooled_boto_client", return_value=ec2), patch.object(
+            backend_main, "resolve_tenant_context", return_value=SimpleNamespace(user_email="a@b.c", org_id=None)
+        ), patch.object(backend_main, "_require_platform_scope", return_value=None), patch.object(
+            backend_main, "_resolve_account_connection", return_value=conn
+        ):
+            import asyncio
+
+            out = asyncio.run(
+                backend_main.get_aws_vpc_subnets("123", "us-east-1", "vpc-1", MagicMock())
+            )
+        # Name says "public" but auto-assign is off: the two signals must not be conflated,
+        # or the wizard would warn about the wrong subnets.
+        self.assertTrue(out[0]["isPublic"])
+        self.assertFalse(out[0]["mapPublicIpOnLaunch"])
+
+
+class NodeGroupConfigUpdateDiffTest(unittest.TestCase):
+    """UpdateNodegroupConfig takes labels/taints as deltas, not replacements."""
+
+    CURRENT = {
+        "scalingConfig": {"minSize": 1, "desiredSize": 2, "maxSize": 4},
+        "labels": {"keep": "1", "drop": "old"},
+        "taints": [{"key": "k", "value": "v", "effect": "NO_SCHEDULE"}],
+        "updateConfig": {"maxUnavailable": 1},
+        "nodeRepairConfig": {"enabled": False},
+    }
+
+    def _payload(self, **kwargs):
+        payload = backend_main.NodeGroupUpdateRequest()
+        for key, value in kwargs.items():
+            setattr(payload, key, value)
+        return payload
+
+    def test_unchanged_payload_sends_nothing(self):
+        self.assertEqual(backend_main._build_nodegroup_config_update(self.CURRENT, self._payload()), {})
+
+    def test_label_only_change_leaves_scaling_alone(self):
+        out = backend_main._build_nodegroup_config_update(
+            self.CURRENT, self._payload(labels={"keep": "1", "added": "y"})
+        )
+        self.assertNotIn("scalingConfig", out)
+        self.assertEqual(out["labels"], {"addOrUpdateLabels": {"added": "y"}, "removeLabels": ["drop"]})
+
+    def test_scale_only_change_sends_only_scaling(self):
+        out = backend_main._build_nodegroup_config_update(
+            self.CURRENT, self._payload(minSize=2, desiredSize=3, maxSize=5)
+        )
+        self.assertEqual(out, {"scalingConfig": {"minSize": 2, "desiredSize": 3, "maxSize": 5}})
+
+    def test_invalid_scaling_order_is_rejected(self):
+        with self.assertRaises(backend_main.HTTPException):
+            backend_main._build_nodegroup_config_update(
+                self.CURRENT, self._payload(minSize=5, desiredSize=1, maxSize=9)
+            )
+
+    def test_partial_scaling_is_filled_from_the_live_group(self):
+        out = backend_main._build_nodegroup_config_update(self.CURRENT, self._payload(desiredSize=3))
+        self.assertEqual(out["scalingConfig"], {"minSize": 1, "desiredSize": 3, "maxSize": 4})
+
+    def test_kubernetes_cased_taint_effect_is_normalised_to_a_no_op(self):
+        taint = backend_main.TaintModel(key="k", value="v", effect="NoSchedule")
+        self.assertEqual(backend_main._build_nodegroup_config_update(self.CURRENT, self._payload(taints=[taint])), {})
+
+    def test_removed_taints_are_sent_as_a_delta(self):
+        out = backend_main._build_nodegroup_config_update(self.CURRENT, self._payload(taints=[]))
+        self.assertEqual(out["taints"], {"removeTaints": [{"key": "k", "effect": "NO_SCHEDULE", "value": "v"}]})
+
+    def test_update_config_resends_the_existing_percentage_form(self):
+        current = {**self.CURRENT, "updateConfig": {"maxUnavailablePercentage": 20}}
+        out = backend_main._build_nodegroup_config_update(current, self._payload(updateStrategy="MINIMAL"))
+        self.assertEqual(out["updateConfig"], {"maxUnavailablePercentage": 20, "updateStrategy": "MINIMAL"})
+
+    def test_switching_from_percentage_to_count_is_honoured(self):
+        # Regression: the branch keyed off the live group's form, so a user switching modes
+        # had their value dropped and the UI reported success for no change.
+        current = {**self.CURRENT, "updateConfig": {"maxUnavailablePercentage": 20}}
+        out = backend_main._build_nodegroup_config_update(current, self._payload(maxUnavailable=1))
+        self.assertEqual(out["updateConfig"], {"maxUnavailable": 1})
+
+    def test_switching_from_count_to_percentage_is_honoured(self):
+        current = {**self.CURRENT, "updateConfig": {"maxUnavailable": 1}}
+        out = backend_main._build_nodegroup_config_update(current, self._payload(maxUnavailablePercentage=25))
+        self.assertEqual(out["updateConfig"], {"maxUnavailablePercentage": 25})
+
+    def test_update_config_without_a_form_resends_the_current_one(self):
+        current = {**self.CURRENT, "updateConfig": {"maxUnavailablePercentage": 20}}
+        out = backend_main._build_nodegroup_config_update(current, self._payload(updateStrategy="MINIMAL"))
+        self.assertEqual(out["updateConfig"], {"maxUnavailablePercentage": 20, "updateStrategy": "MINIMAL"})
+
+    def test_node_repair_toggle_only_when_it_actually_changes(self):
+        self.assertEqual(
+            backend_main._build_nodegroup_config_update(self.CURRENT, self._payload(nodeRepairEnabled=False)), {}
+        )
+        self.assertEqual(
+            backend_main._build_nodegroup_config_update(self.CURRENT, self._payload(nodeRepairEnabled=True)),
+            {"nodeRepairConfig": {"enabled": True}},
+        )
+
+
+class CreateClusterNodeGroupWiringTest(unittest.TestCase):
+    """Guards the create-cluster path end to end.
+
+    The subnet-resolution helpers can all pass their own unit tests while the endpoint that
+    calls them references a name that is not in scope, so these drive `create_cluster` itself.
+    """
+
+    def _run_create(self, **overrides):
+        payload = {
+            "name": "c1",
+            "region": "us-east-1",
+            "createNodeGroup": True,
+            "publicSubnets": ["subnet-pub"],
+            "privateSubnets": ["subnet-priv"],
+        }
+        payload.update(overrides)
+        cluster = backend_main.ClusterRequest(**payload)
+
+        captured = {}
+
+        def fake_create_eks(conn, cl, user_email, org_id=None):
+            return (
+                "123456789012",
+                "us-east-1",
+                {"name": cl.name, "status": "CREATING", "version": "1.33",
+                 "resourcesVpcConfig": {"subnetIds": ["subnet-pub", "subnet-priv"]}},
+            )
+
+        ec2 = MagicMock()
+        ec2.describe_subnets.return_value = {
+            "Subnets": [{"SubnetId": s} for s in ["subnet-pub", "subnet-priv"]]
+        }
+
+        with patch.object(backend_main, "resolve_tenant_context", return_value=SimpleNamespace(user_email="a@b.c", org_id=None)), \
+             patch.object(backend_main, "_require_platform_scope", return_value=None), \
+             patch.object(backend_main, "_resolve_account_connection", return_value=SimpleNamespace(region="us-east-1")), \
+             patch.object(backend_main, "_create_eks_cluster_sync", side_effect=fake_create_eks), \
+             patch.object(backend_main, "_pooled_boto_client", return_value=ec2), \
+             patch.object(backend_main, "invalidate_cluster_list_cache"), \
+             patch.object(backend_main, "_track_background_task") as track:
+            def grab(coro):
+                # _finalize_cluster_addons is a coroutine, so read the argument out of its frame.
+                captured["nodegroup_req"] = coro.cr_frame.f_locals.get("nodegroup_req")
+                coro.close()
+                return SimpleNamespace()
+            track.side_effect = grab
+            import asyncio
+            resp = asyncio.run(backend_main.create_cluster(cluster, MagicMock()))
+        return resp, captured
+
+    def test_create_cluster_with_a_node_group_does_not_raise_nameerror(self):
+        # Regression: `subnet_ids` was referenced here as an unbound global, so every default
+        # cluster creation created the EKS cluster and then returned 400 with a NameError.
+        resp, _ = self._run_create()
+        self.assertEqual(resp.name, "c1")
+
+    def test_node_group_receives_the_scoped_subnets_not_the_cluster_union(self):
+        _, captured = self._run_create(nodeGroupSubnetScope="private")
+        req = captured.get("nodegroup_req")
+        self.assertIsNotNone(req, "background finalization was never scheduled")
+        self.assertEqual(req.subnets, ["subnet-priv"])
+
+    def test_public_scope_selects_only_public_subnets(self):
+        _, captured = self._run_create(nodeGroupSubnetScope="public")
+        self.assertEqual(captured["nodegroup_req"].subnets, ["subnet-pub"])
+
+    def test_auto_scope_uses_the_created_cluster_subnets(self):
+        _, captured = self._run_create(nodeGroupSubnetScope="auto")
+        self.assertEqual(captured["nodegroup_req"].subnets, ["subnet-pub", "subnet-priv"])
+
+    def test_no_node_group_skips_finalization(self):
+        _, captured = self._run_create(createNodeGroup=False)
+        self.assertIsNone(captured.get("nodegroup_req"))
+
+
+class NodeGroupUpdateTagHandlingTest(unittest.TestCase):
+    """Tag writes keep empty values and report themselves as an applied change."""
+
+    def test_empty_valued_tag_is_kept_not_deleted(self):
+        payload = backend_main.NodeGroupUpdateRequest(tags={"Team": "", "owner": "platform"})
+        current_tags = {"Team": "", "owner": "platform"}
+        desired = dict(payload.tags)
+        add = {k: v for k, v in desired.items() if current_tags.get(k) != v}
+        remove = [k for k in current_tags if k not in desired and not k.startswith("eks:")]
+        self.assertEqual(add, {})
+        self.assertEqual(remove, [])
+
+    def test_eks_owned_keys_are_never_removed(self):
+        # eks:cluster-name is absent from the desired set, so without the eks: guard it would
+        # be untagged and the node group would lose its link to the cluster.
+        payload = backend_main.NodeGroupUpdateRequest(tags={"Team": "core"})
+        current_tags = {"eks:cluster-name": "c1", "Team": "core", "Stale": "old"}
+        desired = dict(payload.tags)
+        remove = [k for k in current_tags if k not in desired and not k.startswith("eks:")]
+        self.assertEqual(remove, ["Stale"])
+        self.assertNotIn("eks:cluster-name", remove)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -286,9 +286,9 @@ describe('CreateCluster wizard fixes', () => {
         return Promise.resolve({
           ok: true,
           json: async () => [
-            { id: 'subnet-pub-a', name: 'public-a', cidr: '10.42.128.0/20', availabilityZone: 'us-east-1a', isPublic: true },
-            { id: 'subnet-pub-b', name: 'public-b', cidr: '10.42.144.0/20', availabilityZone: 'us-east-1b', isPublic: true },
-            { id: 'subnet-priv-a', name: 'private-a', cidr: '10.42.0.0/20', availabilityZone: 'us-east-1a', isPublic: false },
+            { id: 'subnet-pub-a', name: 'public-a', cidr: '10.42.128.0/20', availabilityZone: 'us-east-1a', isPublic: true, mapPublicIpOnLaunch: true },
+            { id: 'subnet-pub-b', name: 'public-b', cidr: '10.42.144.0/20', availabilityZone: 'us-east-1b', isPublic: true, mapPublicIpOnLaunch: true },
+            { id: 'subnet-priv-a', name: 'private-a', cidr: '10.42.0.0/20', availabilityZone: 'us-east-1a', isPublic: false, mapPublicIpOnLaunch: false },
           ],
         } as Response);
       }
@@ -377,5 +377,12 @@ describe('CreateCluster wizard fixes', () => {
     fireEvent.mouseDown(privateSubnetsInput);
     expect(screen.queryByRole('option', { name: /public-a \(subnet-pub-a\)/i })).not.toBeInTheDocument();
     expect(screen.getByRole('option', { name: /private-a \(subnet-priv-a\)/i })).toBeInTheDocument();
+    fireEvent.keyDown(privateSubnetsInput, { key: 'Escape' });
+
+    // 4. Node group subnets: the picker resolves to the populated bucket (only public-a
+    //    was selected above), so the initial node group stops inheriting the whole
+    //    public+private union that triggered Ec2SubnetInvalidConfiguration.
+    expect(await screen.findByText(/Public subnets \(1\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Launches into: public-a \(subnet-pub-a\)/i)).toBeInTheDocument();
   });
 });

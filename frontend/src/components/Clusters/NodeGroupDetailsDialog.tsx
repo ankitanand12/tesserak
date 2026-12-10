@@ -26,6 +26,7 @@ import {
   Close as CloseIcon,
   ContentCopy as CopyIcon,
   DeleteOutline as DeleteIcon,
+  Edit as EditIcon,
   Tune as TuneIcon,
 } from '@mui/icons-material';
 import { ClusterWorkerNode, formatClusterDateTime } from './NodeDetailsDialog';
@@ -60,7 +61,13 @@ export interface ClusterNodegroup {
     updateStrategy?: string;
   };
   launchTemplate?: { name?: string; id?: string; version?: string };
-  nodeRepairConfig?: { enabled?: boolean };
+  nodeRepairConfig?: {
+    enabled?: boolean;
+    maxParallelNodesRepairedCount?: number;
+    maxParallelNodesRepairedPercentage?: number;
+    maxUnhealthyNodeThresholdCount?: number;
+    maxUnhealthyNodeThresholdPercentage?: number;
+  };
   tags?: Record<string, string>;
   updateHistory?: Array<{
     id: string;
@@ -93,6 +100,7 @@ interface NodeGroupDetailsDialogProps {
   subnets?: ClusterSubnetInfo[];
   onClose: () => void;
   onScale?: (ng: ClusterNodegroup) => void;
+  onEdit?: (ng: ClusterNodegroup) => void;
   onDelete?: (nodegroupName: string) => void;
   onSelectNode?: (node: ClusterWorkerNode) => void;
 }
@@ -150,6 +158,7 @@ export const NodeGroupDetailsDialog: React.FC<NodeGroupDetailsDialogProps> = ({
   subnets = [],
   onClose,
   onScale,
+  onEdit,
   onDelete,
   onSelectNode,
 }) => {
@@ -211,7 +220,18 @@ export const NodeGroupDetailsDialog: React.FC<NodeGroupDetailsDialogProps> = ({
               onClick={() => onScale(nodegroup)}
               sx={{ color: '#ffffff', borderColor: 'rgba(255,255,255,0.35)' }}
             >
-              Scale / Edit
+              Scale
+            </Button>
+          )}
+          {onEdit && (
+            <Button
+              size="small"
+              variant="contained"
+              startIcon={<EditIcon fontSize="small" />}
+              onClick={() => onEdit(nodegroup)}
+              sx={{ bgcolor: '#ffffff', color: '#09090b', fontWeight: 700 }}
+            >
+              Edit
             </Button>
           )}
           {onDelete && (

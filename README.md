@@ -16,7 +16,7 @@ Tesserak is a full-stack Kubernetes and AWS cloud internal developer platform (I
   - Polls live AWS EKS cluster state every 60 seconds, detects state drift (`Synced`, `Needs Sync`, `Missing / Deleted`), and triggers one-click state synchronization (`POST /clusters/{cluster_name}/sync`).
   - Retains deleted clusters for **7 days** (`DELETED_CLUSTER_RETENTION_DAYS = 7`) for audit history before pruning.
 - **Cluster Deep Inspection (`/clusters/:clusterName`, `NodeDetailsDialog`, `NodeGroupDetailsDialog`, `PodDetailsDialog`, `AddOnDetailsDialog`)**:
-  - Inspects VPC/networking, access mode, nodegroups (create, scale, delete, clickable 8-tab inspector), merged EC2 + Kubernetes nodes (`NodeDetailsDialog`), live running pods with auto-refreshing `5s` Kubernetes events and Restart/Delete actions (`PodDetailsDialog`), and AWS EKS / Helm community add-ons (`AddOnDetailsDialog` with execution logs, domain/access guides, custom `values.yaml` overrides, and Helm uninstall).
+  - Inspects VPC/networking, access mode, nodegroups (create, scale, edit labels/taints/tags/update-config/auto-repair, delete, clickable 8-tab inspector), merged EC2 + Kubernetes nodes (`NodeDetailsDialog`), live running pods with auto-refreshing `5s` Kubernetes events and Restart/Delete actions (`PodDetailsDialog`), and AWS EKS / Helm community add-ons (`AddOnDetailsDialog` with execution logs, domain/access guides, custom `values.yaml` overrides, and Helm uninstall).
 
 ### 2. Multi-Account Connector Scoping & Hybrid AWS Catalog Caching
 - **Strict Account Scoping (`backend/connections.py`)**: Account-scoped AWS endpoints (`/api/aws/regions/{account_id}`, `/vpcs`, `/zones`, `/subnets`, `POST /api/vpc`, and `/clusters*`) resolve the authenticated user's specific AWS connector matching `account_id`.
@@ -270,13 +270,13 @@ CI=true npm test -- --watchAll=false
 | `GET /api/aws/regions/{account_id}` | Regions for the selected AWS connector |
 | `GET /api/aws/vpcs/{account_id}/{region}` | VPCs in account/region |
 | `GET /api/aws/zones/{account_id}/{region}` | Availability Zones in account/region |
-| `GET /api/aws/subnets/{account_id}/{region}/{vpc_id}` | Subnets for a VPC |
+| `GET /api/aws/subnets/{account_id}/{region}/{vpc_id}` | Subnets for a VPC (`isPublic` plus the raw `mapPublicIpOnLaunch` attribute EKS keys its public-IP rule off) |
 | `POST /api/vpc` | Create VPC + subnets + Internet Gateway |
 | `GET /.well-known/openid-configuration` / `GET /.well-known/jwks.json` | Public OIDC discovery & RS256 JWKS for AWS IAM Web Identity Federation |
 | `GET /api/connections/onboarding-config` / `oidc-bundle` / `cloudformation-template` | Guided IAM Role & OIDC onboarding metadata, static OIDC bundle, and CFN YAML download |
 | `POST /api/connections` / `GET /api/connections` / `PATCH /api/connections/{connection_id}` / `POST /api/connections/test` / `GET /api/connections/status` / `DELETE /api/connections/{connection_id}` | Manage and test multi-method AWS connectors (`ConnectionPublic`). One connector per AWS account is enforced globally: `409` when the verified account already backs a connector in this workspace or another one. `POST /api/connections/test` also accepts `?connectionId=<id>` and returns `alreadyConnected` / `conflictScope` / `conflictMessage` so the form warns before saving |
 | `GET /clusters` / `POST /clusters` / `GET /clusters/{cluster_name}` / `POST /clusters/{cluster_name}/sync` / `DELETE /clusters/{cluster_name}` | EKS cluster CRUD, reconciliation, and 7-day soft-delete audit list |
-| `POST /clusters/{cluster_name}/nodegroups` / `PATCH /clusters/{cluster_name}/nodegroups/{nodegroup_name}` / `DELETE /clusters/{cluster_name}/nodegroups/{nodegroup_name}` | Managed node group creation, scaling, and deletion |
+| `POST /clusters/{cluster_name}/nodegroups` / `PATCH /clusters/{cluster_name}/nodegroups/{nodegroup_name}` / `DELETE /clusters/{cluster_name}/nodegroups/{nodegroup_name}` | Managed node group creation, partial update (scaling, labels, taints, tags, update config, auto repair), and deletion |
 | `POST /clusters/{cluster_name}/pods/{namespace}/{pod_name}/restart` / `DELETE /clusters/{cluster_name}/pods/{namespace}/{pod_name}` / `GET /clusters/{cluster_name}/pods/{namespace}/{pod_name}/events` | Restart, delete, or stream live Kubernetes events for a pod in an EKS cluster |
 | `POST /clusters/{cluster_name}/community-addons` / `GET /clusters/{cluster_name}/community-addons/{addon_id}/details` / `DELETE /clusters/{cluster_name}/community-addons/{addon_id}` | Install, inspect logs/events/values/ingress endpoints, or uninstall Helm community add-ons |
 | `GET /api/resources` / `POST /api/resources` / `DELETE /api/resources/{id}` / `POST /api/resources/{id}/drift-check` | Live AWS resource discovery, provisioning, and drift remediation. `DELETE` classifies the target from its own identifier and returns `409` when the `gr-prod-delete-lock` guardrail is enabled; it accepts no `environment` query parameter |

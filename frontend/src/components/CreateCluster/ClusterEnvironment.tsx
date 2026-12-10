@@ -74,6 +74,35 @@ interface VpcSubnetItem {
   cidr: string;
   availabilityZone: string;
   isPublic: boolean;
+  /** EKS's real public-IP rule keys off this attribute alone; isPublic also matches a "public" Name tag. */
+  mapPublicIpOnLaunch?: boolean;
+}
+
+export type NodeGroupSubnetScope = 'auto' | 'public' | 'private';
+
+const SCOPE_LABELS: Record<NodeGroupSubnetScope, string> = {
+  private: 'Private subnets',
+  public: 'Public subnets',
+  auto: 'Auto (all cluster subnets)',
+};
+
+/** Private first: it is the AWS-recommended home for worker nodes and avoids
+ *  handing every node a public IP. Public is the fallback, auto the last resort. */
+export function defaultNodeGroupScope(publicSubnets: string[], privateSubnets: string[]): NodeGroupSubnetScope {
+  if (privateSubnets.length > 0) return 'private';
+  if (publicSubnets.length > 0) return 'public';
+  return 'auto';
+}
+
+export function resolveNodeGroupSubnets(
+  scope: NodeGroupSubnetScope | undefined,
+  publicSubnets: string[],
+  privateSubnets: string[],
+): { scope: NodeGroupSubnetScope; ids: string[] } {
+  const picked = scope ?? defaultNodeGroupScope(publicSubnets, privateSubnets);
+  const bucket =
+    picked === 'public' ? publicSubnets : picked === 'private' ? privateSubnets : [...publicSubnets, ...privateSubnets];
+  return { scope: picked, ids: Array.from(new Set(bucket)) };
 }
 
 const ClusterEnvironment: React.FC<Props> = ({ config, onChange }) => {
@@ -278,6 +307,42 @@ const ClusterEnvironment: React.FC<Props> = ({ config, onChange }) => {
     if (config.amiManual) return;
     fetchRecommendedAmi(activeAmiType, config.environment.kubernetesVersion, false);
   }, [config.accountId, config.region, activeAmiType, config.environment.kubernetesVersion, config.amiManual, userEmail, fetchRecommendedAmi]);
+
+  const selectedPublic = config.publicSubnets || [];
+  const selectedPrivate = config.privateSubnets || [];
+  const { scope: ngScope, ids: ngSubnetIds } = resolveNodeGroupSubnets(
+    config.nodeGroupSubnetScope,
+    selectedPublic,
+    selectedPrivate
+  );
+  const ngSubnetItems = vpcSubnets.filter((s) => ngSubnetIds.includes(s.id));
+  const ngNoAutoAssign = ngSubnetItems.filter((s) => s.mapPublicIpOnLaunch === false);
+
+  // Persist the resolved scope so the backend never has to guess. An explicit choice aimed at
+  // a still-populated bucket is never overwritten, but a scope left pointing at a bucket that
+  // has since emptied is stale — switching VPCs or clearing a selection would otherwise ship
+  // it to the server, where it silently falls back and hides the mismatch.
+  useEffect(() => {
+    const resolved = defaultNodeGroupScope(selectedPublic, selectedPrivate);
+    const current = config.nodeGroupSubnetScope;
+
+    if (!current) {
+      if (resolved !== 'auto') {
+        onChange({ ...configRef.current, nodeGroupSubnetScope: resolved });
+      }
+      return;
+    }
+
+    const bucketSize =
+      current === 'public' ? selectedPublic.length : current === 'private' ? selectedPrivate.length : 1;
+    if (bucketSize > 0) return;
+
+    onChange({
+      ...configRef.current,
+      nodeGroupSubnetScope: resolved === 'auto' ? undefined : resolved,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedPublic.length, selectedPrivate.length]);
 
   const updateSubnetsAndZones = (nextPublic: string[], nextPrivate: string[]) => {
     const selectedSet = new Set([...nextPublic, ...nextPrivate]);
@@ -600,6 +665,77 @@ const ClusterEnvironment: React.FC<Props> = ({ config, onChange }) => {
                       onChange={(val) => onChange({ ...config, maxNodes: val })}
                     />
                   </Grid>
+
+                  <Grid item xs={12}>
+                    {config.vpc.isNew || vpcSubnets.length === 0 ? (
+                      <Typography variant="caption" color="text.secondary">
+                        Node group subnets are chosen when the VPC and its subnets exist. AWS creates this VPC's
+                        subnets with auto-assign public IP enabled.
+                      </Typography>
+                    ) : (
+                      <>
+                        <FormControl fullWidth size="small">
+                          <InputLabel>Node Group Subnets</InputLabel>
+                          <Select<NodeGroupSubnetScope>
+                            value={ngScope}
+                            label="Node Group Subnets"
+                            onChange={(e) =>
+                              onChange({
+                                ...config,
+                                nodeGroupSubnetScope: e.target.value as NodeGroupSubnetScope,
+                              })
+                            }
+                          >
+                            {(['private', 'public', 'auto'] as NodeGroupSubnetScope[]).map((opt) => {
+                              const count =
+                                opt === 'private'
+                                  ? selectedPrivate.length
+                                  : opt === 'public'
+                                  ? selectedPublic.length
+                                  : selectedPublic.length + selectedPrivate.length;
+                              return (
+                                <MenuItem key={opt} value={opt} disabled={count === 0 && opt !== 'auto'}>
+                                  {count === 0 && opt !== 'auto'
+                                    ? `${SCOPE_LABELS[opt]} (none selected)`
+                                    : `${SCOPE_LABELS[opt]} (${count})`}
+                                </MenuItem>
+                              );
+                            })}
+                          </Select>
+                        </FormControl>
+                        <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 0.5 }}>
+                          {ngSubnetIds.length > 0
+                            ? `Launches into: ${ngSubnetItems
+                                .map((s) => s.name && s.name !== s.id ? `${s.name} (${s.id})` : s.id)
+                                .join(', ')}`
+                            : 'No subnets selected yet — pick subnets below, or this falls back to every subnet in the VPC.'}
+                        </Typography>
+                        {ngScope === 'auto' && selectedPublic.length > 0 && selectedPrivate.length > 0 && (
+                          <Typography variant="caption" color="warning.main" display="block">
+                            Auto uses every subnet you selected ({selectedPublic.length} public,{' '}
+                            {selectedPrivate.length} private). EKS reports Ec2SubnetInvalidConfiguration for any
+                            subnet that does not auto-assign public IPs — choose Private or Public to be safe.
+                          </Typography>
+                        )}
+                        {/* Only the public scope is a misconfiguration worth flagging. Private
+                            subnets never set MapPublicIpOnLaunch, so warning there would fire on
+                            every private-subnet cluster and bury the real signal. */}
+                        {ngScope === 'public' && ngNoAutoAssign.length > 0 && (
+                          <Typography variant="caption" color="warning.main" display="block">
+                            {ngNoAutoAssign.length} of these public subnets do not auto-assign public IPs, so EKS will
+                            report Ec2SubnetInvalidConfiguration for them. Enable auto-assign on the subnet, or use
+                            private subnets with a NAT gateway.
+                          </Typography>
+                        )}
+                        {ngScope === 'private' && ngSubnetIds.length > 0 && (
+                          <Typography variant="caption" color="text.secondary" display="block">
+                            Private subnets need a route to a NAT gateway so nodes can reach the EKS endpoint and pull
+                            images.
+                          </Typography>
+                        )}
+                      </>
+                    )}
+                  </Grid>
                 </Grid>
               )}
             </Box>
@@ -732,7 +868,9 @@ const ClusterEnvironment: React.FC<Props> = ({ config, onChange }) => {
                   multiple
                   filterSelectedOptions
                   loading={loadingSubnets}
-                  options={vpcSubnets.filter((s) => !(config.privateSubnets || []).includes(s.id))}
+                  options={vpcSubnets.filter(
+                    (s) => s.isPublic && !(config.privateSubnets || []).includes(s.id)
+                  )}
                   isOptionEqualToValue={(opt, val) => opt.id === val.id}
                   getOptionLabel={(s) => `${s.name} (${s.id}) · ${s.cidr} · ${s.availabilityZone}`}
                   value={vpcSubnets.filter((s) => (config.publicSubnets || []).includes(s.id))}
@@ -754,7 +892,9 @@ const ClusterEnvironment: React.FC<Props> = ({ config, onChange }) => {
                   multiple
                   filterSelectedOptions
                   loading={loadingSubnets}
-                  options={vpcSubnets.filter((s) => !(config.publicSubnets || []).includes(s.id))}
+                  options={vpcSubnets.filter(
+                    (s) => !s.isPublic && !(config.publicSubnets || []).includes(s.id)
+                  )}
                   isOptionEqualToValue={(opt, val) => opt.id === val.id}
                   getOptionLabel={(s) => `${s.name} (${s.id}) · ${s.cidr} · ${s.availabilityZone}`}
                   value={vpcSubnets.filter((s) => (config.privateSubnets || []).includes(s.id))}

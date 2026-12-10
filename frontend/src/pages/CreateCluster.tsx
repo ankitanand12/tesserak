@@ -45,6 +45,9 @@ export interface ClusterConfig {
   diskSize?: number;
   publicSubnets?: string[];
   privateSubnets?: string[];
+  // Which of the two lists above the initial managed node group launches into.
+  // Undefined until the wizard resolves it, so the backend never receives a guess.
+  nodeGroupSubnetScope?: 'auto' | 'public' | 'private';
   enableClusterLogs?: boolean;
   authenticationMode?: 'API_AND_CONFIG_MAP' | 'API';
   bootstrapClusterAdmin?: boolean;

@@ -68,6 +68,8 @@ import {
   NodeGroupDetailsDialog,
   isClusterSubnetPublic,
 } from '../components/Clusters/NodeGroupDetailsDialog';
+import { NodeGroupEditDialog } from '../components/Clusters/NodeGroupEditDialog';
+import { applyEditToNodegroup, NodeGroupUpdatePayload } from '../components/Clusters/nodegroupEditUtils';
 import { PodDetailsDialog } from '../components/Clusters/PodDetailsDialog';
 import {
   AddOnDetailsDialog,
@@ -247,6 +249,9 @@ export const ClusterDetails: React.FC = () => {
   } | null>(null);
   const [scaleSubmitting, setScaleSubmitting] = useState(false);
 
+  const [editTarget, setEditTarget] = useState<ClusterNodegroup | null>(null);
+  const [editSubmitting, setEditSubmitting] = useState(false);
+
   const [deleteNgTarget, setDeleteNgTarget] = useState<string | null>(null);
   const [deleteNgSubmitting, setDeleteNgSubmitting] = useState(false);
   const [selectedNode, setSelectedNode] = useState<ClusterWorkerNode | null>(null);
@@ -373,7 +378,13 @@ export const ClusterDetails: React.FC = () => {
     setNgDesiredSize(2);
     setNgMaxSize(4);
     setNgDiskSize(20);
-    setNgSubnets((detail?.networking.subnets || []).map((s) => s.subnetId));
+    // Prefer private subnets: preselecting every cluster subnet reproduces
+    // Ec2SubnetInvalidConfiguration whenever any of them lacks auto-assign public IP.
+    const clusterSubnets = detail?.networking.subnets || [];
+    const privateOnes = clusterSubnets.filter((s) => !isClusterSubnetPublic(s));
+    const publicOnes = clusterSubnets.filter((s) => isClusterSubnetPublic(s));
+    const preferred = privateOnes.length > 0 ? privateOnes : publicOnes;
+    setNgSubnets(preferred.map((s) => s.subnetId));
     setNgDialogError('');
     setNgDialogOpen(true);
     void fetchNodegroupAmi(defaultType, true);
@@ -458,6 +469,48 @@ export const ClusterDetails: React.FC = () => {
       setError(err?.message || 'Unable to scale node group');
     } finally {
       setScaleSubmitting(false);
+    }
+  };
+
+  const handleSaveNodegroupEdit = async (
+    ng: ClusterNodegroup,
+    payload: NodeGroupUpdatePayload
+  ) => {
+    setEditSubmitting(true);
+    setError('');
+    try {
+      const res = await fetch(
+        apiUrl(`/clusters/${encodeURIComponent(decodedName)}/nodegroups/${encodeURIComponent(ng.nodegroupName)}`),
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', 'x-user-email': userEmail },
+          body: JSON.stringify(payload),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'Failed to update node group');
+      }
+      const applied: string[] = data.applied || [];
+      setNotice(
+        applied.length > 0
+          ? `Update started for node group "${ng.nodegroupName}" (${applied.join(', ')}). EKS applies this asynchronously.`
+          : `No changes to apply for node group "${ng.nodegroupName}".`
+      );
+
+      // Reflect the change in the details popup without waiting for a full refetch.
+      const patched = applyEditToNodegroup(ng, payload);
+      setEditTarget(null);
+      setSelectedNodegroup(patched);
+      invalidateSwrCache(userEmail, cacheKey);
+      await loadDetails(true);
+      // loadDetails clears the error banner on entry, so this has to be set afterwards or
+      // a failed tag write would be silently swallowed while the config change succeeded.
+      if (data.tagWarning) setError(data.tagWarning);
+    } catch (err: any) {
+      setError(err?.message || 'Unable to update node group');
+    } finally {
+      setEditSubmitting(false);
     }
   };
 
@@ -2119,6 +2172,10 @@ export const ClusterDetails: React.FC = () => {
             maxSize: ng.scalingConfig?.maxSize ?? 4,
           });
         }}
+        onEdit={(ng) => {
+          setSelectedNodegroup(null);
+          setEditTarget(ng);
+        }}
         onDelete={(ngNameToDelete) => {
           setSelectedNodegroup(null);
           setDeleteNgTarget(ngNameToDelete);
@@ -2127,6 +2184,14 @@ export const ClusterDetails: React.FC = () => {
           setSelectedNodegroup(null);
           setSelectedNode(node);
         }}
+      />
+
+      {/* Edit Managed Node Group Dialog */}
+      <NodeGroupEditDialog
+        nodegroup={editTarget}
+        submitting={editSubmitting}
+        onClose={() => setEditTarget(null)}
+        onSave={handleSaveNodegroupEdit}
       />
 
       {/* Clickable AWS EKS Pod Details Dialog */}

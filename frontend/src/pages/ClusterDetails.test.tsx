@@ -684,11 +684,18 @@ describe('ClusterDetails page', () => {
     render(<ClusterDetails />);
     fireEvent.click(await screen.findByRole('tab', { name: /Compute & Add-ons/i }));
 
-    // 1. Add Node Group dialog labels Public/Private worker subnets clearly
+    // 1. Add Node Group dialog labels Public/Private worker subnets clearly,
+    //    and preselects only the private ones (preselecting all of them reproduces
+    //    Ec2SubnetInvalidConfiguration whenever a subnet lacks auto-assign public IP).
     fireEvent.click(screen.getByRole('button', { name: 'Add Node Group' }));
     const ngDialog = await screen.findByRole('dialog');
     expect(within(ngDialog).getByText('private-a (subnet-111aaa) · Private')).toBeInTheDocument();
-    expect(within(ngDialog).getByText('public-a (subnet-222bbb) · Public')).toBeInTheDocument();
+    expect(within(ngDialog).queryByText('public-a (subnet-222bbb) · Public')).not.toBeInTheDocument();
+
+    fireEvent.mouseDown(within(ngDialog).getByLabelText('Worker Subnets'));
+    expect(await screen.findByText('public-a (subnet-222bbb)')).toBeInTheDocument();
+    expect(screen.getByText('Public')).toBeInTheDocument();
+
     fireEvent.click(within(ngDialog).getByRole('button', { name: 'Cancel' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument(), { timeout: 10000 });
 

@@ -84,6 +84,18 @@ const ClusterPreview: React.FC<Props> = ({ config }) => {
           {config.privateSubnets && config.privateSubnets.length > 0 && (
             <Field label="Private Subnets" value={config.privateSubnets.join(', ')} />
           )}
+          {config.createNodeGroup !== false && (
+            <Field
+              label="Node Group Subnets"
+              value={
+                config.nodeGroupSubnetScope === 'public'
+                  ? 'Public subnets'
+                  : config.nodeGroupSubnetScope === 'private'
+                  ? 'Private subnets'
+                  : 'Auto (all cluster subnets)'
+              }
+            />
+          )}
           <Field
             label="Cluster Access"
             value={`${

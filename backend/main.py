@@ -1128,6 +1128,10 @@ class ClusterRequest(BaseModel):
     diskSize: int = 20
     publicSubnets: Optional[List[str]] = []
     privateSubnets: Optional[List[str]] = []
+    # Which of the two bucket lists above the initial managed node group should launch into.
+    # "auto" preserves the historical behaviour (all cluster subnets); explicit ids win over both.
+    nodeGroupSubnetScope: Optional[str] = "auto"
+    nodeGroupSubnets: Optional[List[str]] = []
     enableClusterLogs: bool = False
     authenticationMode: str = "API_AND_CONFIG_MAP"
     bootstrapClusterAdmin: bool = True
@@ -1160,10 +1164,32 @@ class NodeGroupCreateRequest(BaseModel):
     nodeRoleArn: Optional[str] = None
 
 
-class NodeGroupScaleRequest(BaseModel):
-    minSize: int = 1
-    desiredSize: int = 2
-    maxSize: int = 4
+class TaintModel(BaseModel):
+    key: str
+    value: str = ""
+    effect: str
+
+
+class NodeGroupUpdateRequest(BaseModel):
+    """Desired end-state for a managed node group update.
+
+    Every field is optional and unset means "leave alone", so one Save can carry a
+    scaling change, a label change, or both. The server diffs against the live node
+    group before calling EKS: UpdateNodegroupConfig takes labels/taints as deltas
+    (addOrUpdate*/remove*), not replacements, so sending a full set every time would
+    make removals impossible.
+    """
+
+    minSize: Optional[int] = None
+    desiredSize: Optional[int] = None
+    maxSize: Optional[int] = None
+    labels: Optional[Dict[str, str]] = None
+    taints: Optional[List[TaintModel]] = None
+    tags: Optional[Dict[str, str]] = None
+    maxUnavailable: Optional[int] = None
+    maxUnavailablePercentage: Optional[int] = None
+    updateStrategy: Optional[str] = None
+    nodeRepairEnabled: Optional[bool] = None
 
 class CommunityAddonInstallRequest(BaseModel):
     addonId: str
@@ -1332,6 +1358,95 @@ def _resolve_cluster_subnets(ec2_client, vpc_id: Optional[str], availability_zon
     if len(seen_az) < 2:
         raise ValueError("AWS EKS requires subnets in at least 2 distinct Availability Zones.")
     return selected
+
+
+NODE_GROUP_SUBNET_SCOPES = {"auto", "public", "private"}
+
+
+def _resolve_nodegroup_subnets(
+    scope: Optional[str],
+    explicit: Optional[List[str]],
+    public_subnets: Optional[List[str]],
+    private_subnets: Optional[List[str]],
+    cluster_subnets: List[str],
+) -> List[str]:
+    """Pick the subnets a managed node group should launch into.
+
+    A node group must NOT silently inherit the cluster's whole public+private subnet
+    union: EKS emits Ec2SubnetInvalidConfiguration (and then NodeCreationFailure ~15min
+    later) for any subnet without MapPublicIpOnLaunch. Subnets are immutable on an
+    existing node group, so a wrong choice here means delete-and-recreate.
+
+    Precedence: explicit ids -> requested scope -> the cluster union ("auto").
+    When the requested scope resolves to nothing we fall back to the union rather
+    than raising: the wizard's new-VPC path has no subnets at all, and blocking there
+    would reject every legitimate new-VPC cluster.
+    """
+    explicit_ids = [s.strip() for s in (explicit or []) if s and s.strip()]
+    if explicit_ids:
+        return list(dict.fromkeys(explicit_ids))
+
+    normalized = (scope or "auto").strip().lower()
+    if normalized not in NODE_GROUP_SUBNET_SCOPES:
+        logger.warning("Unknown node group subnet scope %r; falling back to 'auto'", _sanitize_log_value(scope))
+        normalized = "auto"
+
+    scoped = public_subnets if normalized == "public" else private_subnets if normalized == "private" else []
+    scoped_ids = [s.strip() for s in scoped if s and s.strip()]
+    if scoped_ids:
+        return list(dict.fromkeys(scoped_ids))
+
+    if normalized != "auto":
+        # The requested bucket is empty. Prefer the other one before falling back to the
+        # cluster union, which may include subnets the caller never selected (when fewer than
+        # two explicit subnets exist, _resolve_cluster_subnets picks from the whole VPC).
+        other = private_subnets if normalized == "public" else public_subnets
+        other_ids = [s.strip() for s in other if s and s.strip()]
+        if other_ids:
+            logger.warning(
+                "Node group subnet scope '%s' resolved to no subnets; using the %s subnets instead",
+                _sanitize_log_value(normalized),
+                _sanitize_log_value("private" if normalized == "public" else "public"),
+            )
+            return list(dict.fromkeys(other_ids))
+        logger.warning(
+            "Node group subnet scope '%s' resolved to no subnets; using all cluster subnets",
+            _sanitize_log_value(normalized),
+        )
+    return list(cluster_subnets)
+
+
+def _error_code_of(exc: BaseException) -> str:
+    """Best-effort AWS error code, so callers can branch on the fault without botocore's shape."""
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        return str((response.get("Error") or {}).get("Code") or "")
+    return ""
+
+
+def _assert_subnets_exist(ec2_client, subnet_ids: List[str], region: str) -> None:
+    """Fail fast with a clear 400 when a caller names subnets that do not exist."""
+    ids = [s for s in (subnet_ids or []) if s]
+    if not ids:
+        return
+    try:
+        found = ec2_client.describe_subnets(SubnetIds=ids).get("Subnets", [])
+    except Exception as exc:  # noqa: BLE001 - surfaced to the caller as a validation error
+        # EC2 raises InvalidSubnetID.NotFound rather than returning a partial list, so an
+        # unknown id arrives here rather than reaching the `missing` computation below.
+        if _error_code_of(exc) == "InvalidSubnetID.NotFound":
+            raise HTTPException(
+                status_code=400,
+                detail=f"Node group subnet(s) not found in region {region}: {', '.join(ids)}",
+            )
+        raise HTTPException(status_code=400, detail=f"Unable to validate node group subnets in {region}: {exc}")
+    known = {s.get("SubnetId") for s in found}
+    missing = [s for s in ids if s not in known]
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Node group subnet(s) not found in region {region}: {', '.join(missing)}",
+        )
 
 
 def _create_eks_cluster_sync(
@@ -1557,6 +1672,21 @@ async def create_cluster(cluster: ClusterRequest, request: Request):
         tenant = await resolve_tenant_context(request, allow_default_email=False)
         await _require_platform_scope(tenant, "clusters:write")
         conn = await _resolve_account_connection(tenant.user_email, cluster.accountId, org_id=tenant.org_id)
+        pre_region = cluster.region or conn.region or "us-east-1"
+
+        # Validate caller-supplied subnet ids BEFORE the cluster exists: a bad id here would
+        # otherwise surface as a 400 after eks.create_cluster already succeeded, orphaning a
+        # provisioned cluster with no node group and no add-ons.
+        await asyncio.to_thread(
+            _assert_subnets_exist,
+            _pooled_boto_client("ec2", conn, region=pre_region, config=AWS_FAST_CFG),
+            [
+                *(cluster.nodeGroupSubnets or []),
+                *(cluster.publicSubnets or []),
+                *(cluster.privateSubnets or []),
+            ],
+            pre_region,
+        )
 
         account_id, region, aws_cluster = await asyncio.to_thread(
             _create_eks_cluster_sync,
@@ -1569,6 +1699,15 @@ async def create_cluster(cluster: ClusterRequest, request: Request):
 
         initial_ng_req = None
         if cluster.createNodeGroup:
+            # The created cluster's own subnets are authoritative for the "auto" fallback.
+            cluster_subnets = (aws_cluster.get("resourcesVpcConfig", {}) or {}).get("subnetIds") or []
+            ng_subnets = _resolve_nodegroup_subnets(
+                cluster.nodeGroupSubnetScope,
+                cluster.nodeGroupSubnets,
+                cluster.publicSubnets,
+                cluster.privateSubnets,
+                cluster_subnets,
+            )
             initial_ng_req = NodeGroupCreateRequest(
                 nodegroupName=cluster.nodeGroupName or f"{cluster.name}-ng",
                 amiType=cluster.amiType or "amazon-linux-2023/x86_64/standard",
@@ -1580,6 +1719,7 @@ async def create_cluster(cluster: ClusterRequest, request: Request):
                 desiredSize=max(1, int(cluster.desiredNodes)),
                 maxSize=max(1, int(cluster.maxNodes)),
                 diskSize=max(20, int(cluster.diskSize)),
+                subnets=ng_subnets,
             )
 
         if cluster.addons or initial_ng_req:
@@ -2798,7 +2938,7 @@ def _create_nodegroup_sync(
             updated = state_data.record_state_change(
                 current_state,
                 "nodegroup_created",
-                {"nodegroupName": req.nodegroupName.strip(), "instanceTypes": instance_types, "amiType": ng_kwargs.get("amiType"), "amiId": req.amiId},
+                {"nodegroupName": req.nodegroupName.strip(), "instanceTypes": instance_types, "amiType": ng_kwargs.get("amiType"), "amiId": req.amiId, "subnets": subnets},
             )
             if org_id is not None:
                 state_manager.save_cluster_state(user_email, cluster_name, updated, org_id=org_id)
@@ -2836,40 +2976,170 @@ async def create_cluster_nodegroup(
         raise HTTPException(status_code=400, detail=f"Node group creation failed: {str(e)}")
 
 
+_TAINT_EFFECT_TO_EKS = {
+    "noschedule": "NO_SCHEDULE",
+    "prefernotschedule": "PREFER_NO_SCHEDULE",
+    "prefernoschedule": "PREFER_NO_SCHEDULE",
+    "noexecute": "NO_EXECUTE",
+}
+
+
+def _build_nodegroup_config_update(current: Dict[str, Any], payload: NodeGroupUpdateRequest) -> Dict[str, Any]:
+    """Diff desired state against the live node group and return UpdateNodegroupConfig kwargs.
+
+    Only sections with a real delta are sent. An unchanged scalingConfig would otherwise be
+    re-submitted on every label-only save, and an updateConfig without a count-or-percentage
+    is rejected by EKS.
+    """
+    kwargs: Dict[str, Any] = {}
+    current_scaling = current.get("scalingConfig") or {}
+
+    if payload.minSize is not None or payload.desiredSize is not None or payload.maxSize is not None:
+        min_size = payload.minSize if payload.minSize is not None else int(current_scaling.get("minSize", 1))
+        desired_size = payload.desiredSize if payload.desiredSize is not None else int(current_scaling.get("desiredSize", 2))
+        max_size = payload.maxSize if payload.maxSize is not None else int(current_scaling.get("maxSize", 4))
+        if min_size > desired_size or desired_size > max_size:
+            raise HTTPException(
+                status_code=400,
+                detail="Scaling config must satisfy minSize <= desiredSize <= maxSize.",
+            )
+        if (min_size, desired_size, max_size) != (
+            int(current_scaling.get("minSize", min_size)),
+            int(current_scaling.get("desiredSize", desired_size)),
+            int(current_scaling.get("maxSize", max_size)),
+        ):
+            kwargs["scalingConfig"] = {"minSize": min_size, "desiredSize": desired_size, "maxSize": max_size}
+
+    if payload.labels is not None:
+        current_labels = current.get("labels") or {}
+        add_or_update = {k: v for k, v in payload.labels.items() if current_labels.get(k) != v}
+        remove_labels = [k for k in current_labels if k not in payload.labels]
+        if add_or_update or remove_labels:
+            labels_payload: Dict[str, Any] = {}
+            if add_or_update:
+                labels_payload["addOrUpdateLabels"] = add_or_update
+            if remove_labels:
+                labels_payload["removeLabels"] = remove_labels
+            kwargs["labels"] = labels_payload
+
+    if payload.taints is not None:
+        def _taint_tuple(t: Any) -> tuple:
+            return (str(t.get("key", "")), str(t.get("value", "") or ""), str(t.get("effect", "")).upper())
+
+        current_taints = {_taint_tuple(t) for t in (current.get("taints") or [])}
+        desired_taints = set()
+        for t in payload.taints:
+            normalized = _TAINT_EFFECT_TO_EKS.get(str(t.effect).strip().lower(), str(t.effect).strip().upper())
+            desired_taints.add((str(t.key), str(t.value or ""), normalized))
+        add_or_update_taints = [
+            {"key": k, "value": v, "effect": e} for (k, v, e) in sorted(desired_taints - current_taints)
+        ]
+        remove_taints = [
+            {"key": k, "value": v, "effect": e} for (k, v, e) in sorted(current_taints - desired_taints)
+        ]
+        if add_or_update_taints or remove_taints:
+            taints_payload: Dict[str, Any] = {}
+            if add_or_update_taints:
+                taints_payload["addOrUpdateTaints"] = add_or_update_taints
+            if remove_taints:
+                taints_payload["removeTaints"] = remove_taints
+            kwargs["taints"] = taints_payload
+
+    if (
+        payload.maxUnavailable is not None
+        or payload.maxUnavailablePercentage is not None
+        or payload.updateStrategy is not None
+    ):
+        current_update = current.get("updateConfig") or {}
+        update_config: Dict[str, Any] = {}
+        # EKS requires a count or a percentage. Honour whichever the payload supplies so a
+        # user can switch modes; fall back to the group's current form only when the payload
+        # names neither, because sending updateConfig without one is rejected.
+        if payload.maxUnavailable is not None:
+            update_config["maxUnavailable"] = int(payload.maxUnavailable)
+        elif payload.maxUnavailablePercentage is not None:
+            update_config["maxUnavailablePercentage"] = int(payload.maxUnavailablePercentage)
+        elif current_update.get("maxUnavailablePercentage") is not None:
+            update_config["maxUnavailablePercentage"] = int(current_update["maxUnavailablePercentage"])
+        else:
+            update_config["maxUnavailable"] = int(current_update.get("maxUnavailable", 1))
+        if payload.updateStrategy is not None:
+            update_config["updateStrategy"] = str(payload.updateStrategy).strip().upper()
+        elif current_update.get("updateStrategy"):
+            update_config["updateStrategy"] = current_update["updateStrategy"]
+        kwargs["updateConfig"] = update_config
+
+    if payload.nodeRepairEnabled is not None:
+        current_repair = current.get("nodeRepairConfig") or {}
+        if bool(current_repair.get("enabled")) != bool(payload.nodeRepairEnabled):
+            kwargs["nodeRepairConfig"] = {"enabled": bool(payload.nodeRepairEnabled)}
+
+    return kwargs
+
+
 @app.patch("/clusters/{cluster_name}/nodegroups/{nodegroup_name}", dependencies=[Depends(require_auth_if_configured)])
-async def scale_cluster_nodegroup(
+async def update_cluster_nodegroup(
     cluster_name: str,
     nodegroup_name: str,
-    payload: NodeGroupScaleRequest,
+    payload: NodeGroupUpdateRequest,
     request: Request,
     account_id: Optional[str] = None,
 ):
-    if payload.minSize > payload.desiredSize or payload.desiredSize > payload.maxSize:
-        raise HTTPException(status_code=400, detail="Scaling config must satisfy minSize <= desiredSize <= maxSize.")
     try:
         tenant = await resolve_tenant_context(request, allow_default_email=False)
         await _require_platform_scope(tenant, "clusters:nodegroups")
         connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
 
-        def _scale_sync():
+        def _update_sync():
             eks = _pooled_boto_client("eks", connection, region=connection.region or "us-east-1", config=AWS_FAST_CFG)
-            resp = eks.update_nodegroup_config(
-                clusterName=cluster_name,
-                nodegroupName=nodegroup_name,
-                scalingConfig={
-                    "minSize": payload.minSize,
-                    "desiredSize": payload.desiredSize,
-                    "maxSize": payload.maxSize,
-                },
-            )
-            return json.loads(json.dumps(resp.get("update", {}), default=str))
+            current = eks.describe_nodegroup(clusterName=cluster_name, nodegroupName=nodegroup_name)["nodegroup"]
+            config_kwargs = _build_nodegroup_config_update(current, payload)
+
+            update = {}
+            if config_kwargs:
+                resp = eks.update_nodegroup_config(
+                    clusterName=cluster_name,
+                    nodegroupName=nodegroup_name,
+                    **config_kwargs,
+                )
+                update = resp.get("update", {}) or {}
+
+            # Tags are a separate resource API. A tag failure must not hide a successful
+            # config change, so it is reported alongside rather than raised.
+            tag_warning = None
+            tags_applied = False
+            if payload.tags is not None:
+                try:
+                    current_tags = current.get("tags") or {}
+                    # Key presence, not value truthiness, decides what stays: filtering on
+                    # `if v` would silently delete every empty-valued tag on save.
+                    desired_tags = dict(payload.tags)
+                    add_tags = {k: v for k, v in desired_tags.items() if current_tags.get(k) != v}
+                    # eks:* keys are owned by EKS (e.g. eks:cluster-name) and must never be removed.
+                    remove_keys = [k for k in current_tags if k not in desired_tags and not k.startswith("eks:")]
+                    tags_applied = bool(add_tags or remove_keys)
+                    if add_tags:
+                        eks.tag_resource(resourceArn=current["nodegroupArn"], tags=add_tags)
+                    if remove_keys:
+                        eks.untag_resource(resourceArn=current["nodegroupArn"], keyNames=remove_keys)
+                except Exception as tag_exc:  # noqa: BLE001
+                    tag_warning = f"Node group updated, but tags were not applied: {tag_exc}"
+
+            result = json.loads(json.dumps(update, default=str))
+            result["tagWarning"] = tag_warning
+            applied = sorted(config_kwargs.keys())
+            # A tags-only edit still changes the node group, so it must not read as a no-op.
+            if tags_applied and "tags" not in applied:
+                applied.append("tags")
+            result["applied"] = applied
+            return result
 
         invalidate_cluster_list_cache(tenant.user_email, org_id=tenant.org_id)
-        return await asyncio.to_thread(_scale_sync)
+        return await asyncio.to_thread(_update_sync)
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Node group scaling failed: {str(e)}")
+        raise HTTPException(status_code=400, detail=f"Node group update failed: {str(e)}")
 
 
 @app.delete("/clusters/{cluster_name}/nodegroups/{nodegroup_name}", dependencies=[Depends(require_auth_if_configured)])
@@ -4287,6 +4557,9 @@ async def get_aws_vpc_subnets(account_id: str, region: str, vpc_id: str, request
                     "cidr": sub.get("CidrBlock", ""),
                     "availabilityZone": sub.get("AvailabilityZone", ""),
                     "isPublic": is_public,
+                    # Separate from is_public: EKS keys its public-IP rule off this attribute
+                    # alone, while is_public also matches a "public" substring in the Name tag.
+                    "mapPublicIpOnLaunch": map_public,
                     "availableIpAddressCount": sub.get("AvailableIpAddressCount"),
                 })
             subnets.sort(key=lambda s: (not s["isPublic"], s["availabilityZone"], s["name"]))
