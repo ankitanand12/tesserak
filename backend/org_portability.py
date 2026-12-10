@@ -476,12 +476,33 @@ def import_org_bundle(
             )
         crypto_meta = bundle.get("crypto") or {}
         salt_b64 = crypto_meta.get("saltB64") or ""
-        iterations = int(crypto_meta.get("iterations") or PBKDF2_ITERATIONS)
+        raw_iterations = crypto_meta.get("iterations")
+        try:
+            requested_iterations = (
+                PBKDF2_ITERATIONS if raw_iterations in (None, 0) else int(raw_iterations)
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="Bundle crypto.iterations is not a valid integer.",
+            ) from exc
+        # The bundle crypto header is untrusted metadata. The platform fixes the KDF
+        # cost (export always writes PBKDF2_ITERATIONS, and the bundle format is
+        # documented as 600,000 iterations), so a caller-supplied cost is never
+        # honoured and an oversized value can never buy attacker-chosen server CPU.
+        if requested_iterations != PBKDF2_ITERATIONS:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Unsupported bundle KDF cost: expected exactly "
+                    f"{PBKDF2_ITERATIONS} iterations."
+                ),
+            )
         try:
             salt = base64.b64decode(salt_b64)
             if len(salt) < 8:
                 raise ValueError("Invalid salt")
-            bundle_fernet = _derive_bundle_fernet(passphrase, salt, iterations)
+            bundle_fernet = _derive_bundle_fernet(passphrase, salt, PBKDF2_ITERATIONS)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid bundle crypto header: {exc}") from exc
 

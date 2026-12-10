@@ -58,6 +58,8 @@ Open **Resource Browser** in the left navigation bar (`/clusters/workspaces/flee
 python -m org_portability import <bundle.json> [--passphrase ...] [--owner ...] [--name ...] [--slug ...]
 ```
 
+Import treats the bundle's `crypto` header as untrusted: a bundle whose `crypto.iterations` is not exactly `600,000` is rejected with `422` rather than having its cost honoured, so a bundle cannot make the server run an attacker-chosen amount of PBKDF2 work. Absent or zero iterations fall back to `600,000`, and redacted exports (which carry `iterations: 0`) import normally.
+
 ### 7. Team Invites, 4 Base Roles, Custom Policies & Dynamic Terminal Pod RBAC
 - **4 Base Roles + Custom (`backend/rbac_policy.py`)**: Organization memberships assign `owner`, `admin`, `operator`, `viewer`, or `custom` (zero-preset policy-only access), combined with reusable user groups (`org_groups`, `org_group_members`) and fine-grained allow/deny policies (`org_access_policies`, `org_policy_bindings`).
 - **Explicit-Deny Policy Engine**: `resolve_effective_permissions` evaluates `explicit deny > allow > default deny` across platform scopes (`connectors:*`, `clusters:*`, `resources:*`, `guardrails:*`, `approvals:*`, `pipelines:*`, `integrations:*`, `org:*`, `members:*`, `groups:*`, `policies:*`) and Kubernetes rules (`clusters`, `namespaces`, `k8sResources`, `VALID_K8S_ACTIONS` = `view`/`logs`/`exec`/`create`/`edit`/`delete`/`admin`), computing a deterministic `sha256` `policy_fingerprint` included in explorer cache keys (`_caller_scope`).

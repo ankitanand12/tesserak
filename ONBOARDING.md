@@ -6,8 +6,9 @@ Based on Ankit Anand's usage over the last 30 days:
 
 Work Type Breakdown:
   Improve Quality   ████████░░░░░░░░░░░░  40%
-  Plan & Design     ███████░░░░░░░░░░░░░  35%
-  Build Feature     █████░░░░░░░░░░░░░░░  25%
+  Plan & Design     ██████░░░░░░░░░░░░░░  30%
+  Build Feature     ████░░░░░░░░░░░░░░░░  20%
+  Debug Fix         ██░░░░░░░░░░░░░░░░░░  10%
 
 Top Skills & Commands:
   /egm:egm-brainstorm                    ████████████████████  5x/month
@@ -16,6 +17,7 @@ Top Skills & Commands:
   /frontend-design:frontend-design       ████████░░░░░░░░░░░░  2x/month
   /hallmark                              ████████░░░░░░░░░░░░  2x/month
   /agents                                ████████░░░░░░░░░░░░  2x/month
+  /workflow-authoring                    ████████░░░░░░░░░░░░  2x/month
   /skill-doctor                          ████░░░░░░░░░░░░░░░░  1x/month
   /aws-ai-ml                             ████░░░░░░░░░░░░░░░░  1x/month
 
@@ -25,8 +27,8 @@ Top MCP Servers:
 ## Your Setup Checklist
 
 ### Codebases
-- [ ] tesserak — github.com/ankitanand12/tesserak
-- [ ] repo-documenter — local checkout at `~/TW/repo-documenter` (remote URL to be filled in)
+- [ ] tesserak — https://github.com/ankitanand12/tesserak (the main app: `backend/`, `frontend/`, `docs/`)
+- [ ] repo-documenter — https://github.com/ankitanand12/repo-documenter (the documentation plugin shipped in `tesserak/.agents/plugins/repo-documenter`; clone only if you plan to change the plugin itself)
 
 ### MCP Servers to Activate
 - [ ] chrome-devtools — browser automation and inspection: DOM snapshots, console messages, network requests, computed CSS/layout. It is **local-scoped on Ankit's machine** (stored in `~/.claude.json`, not committed to a `.mcp.json`), so it will *not* arrive when you clone the repo. Add it with:
@@ -41,8 +43,9 @@ Top MCP Servers:
 - [/security-review] — built-in. Runs a complete security review of the pending changes on the current branch. Used 4x.
 - [/egm:egm-review] — multi-reviewer review loop from the EGM plugin: correctness, design, style, structure and implementation-readiness passes. Used 4x.
 - [/frontend-design:frontend-design] — visual design guidance for distinctive, intentional UI instead of templated defaults. Used 2x.
-- [/hallmark] — _TODO: one-line description from Ankit._
+- [/hallmark] — makes generated UIs look made rather than generated: a floor against templated defaults, plus `redesign <path>` and `audit <path>` modes. Use it when building something new. Used 2x.
 - [/agents] — list and manage the agent teams available in a session. Used 2x.
+- [/workflow-authoring] — reference for writing a Workflow tool script (multi-agent orchestration). Used 2x, for the security-finding validation workflow.
 - [/skill-doctor] — audits installed skills for problems. Used 1x.
 - [/aws-ai-ml] — routes AWS AI/ML questions (model choice, Bedrock, SageMaker, migration) to the right skill. Used 1x.
 

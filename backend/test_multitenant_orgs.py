@@ -684,6 +684,71 @@ class MultiTenantOrgsTests(unittest.TestCase):
                         self.assertEqual(red_int.secret_payload_enc, "")
                         self.assertEqual(red_int.status, "needs_credentials")
 
+                    # Regression: the bundle crypto header is untrusted metadata, so a
+                    # caller-chosen PBKDF2 cost must be rejected BEFORE any KDF work.
+                    # Without this, one small request could ask the server to run
+                    # attacker-chosen rounds of hashlib.pbkdf2_hmac on the shared
+                    # single-process default executor. See
+                    # org-portability/import/unbounded-pbkdf2-iterations.
+                    for hostile_iterations in (1, 100_000, 600_001, 1_000_000_000):
+                        tampered = json.loads(json.dumps(sec_bundle))
+                        tampered["crypto"]["iterations"] = hostile_iterations
+                        with patch.object(hashlib, "pbkdf2_hmac") as kdf:
+                            resp = dst_client.post(
+                                "/api/orgs/import",
+                                headers={"X-User-Email": "importer@dst.io"},
+                                json={"bundle": tampered, "passphrase": "export-passphrase-123"},
+                            )
+                        self.assertEqual(resp.status_code, 422, msg=f"iterations={hostile_iterations}")
+                        self.assertIn("Unsupported bundle KDF cost", resp.json()["detail"])
+                        kdf.assert_not_called()
+                    with dst_db.session_scope() as session:
+                        self.assertEqual(session.query(OrganizationRecord).count(), 3)
+
+                    # A non-integer cost is a clean 422, not an unhandled 500.
+                    for bad_iterations in ("notanint", [], {}):
+                        tampered = json.loads(json.dumps(sec_bundle))
+                        tampered["crypto"]["iterations"] = bad_iterations
+                        with patch.object(hashlib, "pbkdf2_hmac") as kdf:
+                            resp = dst_client.post(
+                                "/api/orgs/import",
+                                headers={"X-User-Email": "importer@dst.io"},
+                                json={"bundle": tampered, "passphrase": "export-passphrase-123"},
+                            )
+                        self.assertEqual(resp.status_code, 422, msg=f"iterations={bad_iterations!r}")
+                        kdf.assert_not_called()
+
+                    # The platform's own cost still imports, and an absent/zero cost
+                    # still falls back to PBKDF2_ITERATIONS rather than being refused.
+                    for ok_iterations in (600_000, None, 0):
+                        tampered = json.loads(json.dumps(sec_bundle))
+                        if ok_iterations is None:
+                            tampered["crypto"].pop("iterations")
+                        else:
+                            tampered["crypto"]["iterations"] = ok_iterations
+                        resp = dst_client.post(
+                            "/api/orgs/import",
+                            headers={"X-User-Email": "importer@dst.io"},
+                            json={"bundle": tampered, "passphrase": "export-passphrase-123"},
+                        )
+                        self.assertEqual(resp.status_code, 201, msg=f"iterations={ok_iterations!r}")
+
+                    # A redacted export carries crypto.iterations == 0 (export only
+                    # writes the real cost when includeSecrets is true). The equality
+                    # check lives inside the includeSecrets branch, so that bundle must
+                    # still import instead of being rejected as a bad KDF cost.
+                    self.assertEqual(red_bundle["crypto"]["iterations"], 0)
+                    with patch.object(hashlib, "pbkdf2_hmac") as kdf:
+                        self.assertEqual(
+                            dst_client.post(
+                                "/api/orgs/import",
+                                headers={"X-User-Email": "importer@dst.io"},
+                                json={"bundle": red_bundle},
+                            ).status_code,
+                            201,
+                        )
+                        kdf.assert_not_called()
+
         # CLI import verification under target secret
                 bundle_file = Path(tmp) / "export.json"
                 bundle_file.write_text(json.dumps(sec_bundle), encoding="utf-8")
