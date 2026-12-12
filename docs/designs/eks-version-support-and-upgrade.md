@@ -450,6 +450,11 @@ Sixteen items were flagged during the pass; the load-bearing ones beyond those a
 
 ### Known gaps, deliberately open
 
+*   **`rollbackConfig.timeoutMinutes` may be below AWS's minimum.** The implementation sends `30`;
+    one review lens reported a documented minimum of `120`. The bundled botocore model carries no
+    `min`/`max` for the field and the documentation server was unreachable, so this is **unverified
+    and left as-is rather than guessed at**. If the minimum is real, every Tesserak rollback is
+    refused at the API call. Settle it first in the live test.
 *   **No `UPGRADE_READINESS` insight reading.** The plan derives readiness locally instead of
     reading AWS's own check, which the connector is already permitted to make.
 *   **The concurrency guard is per-process.** A multi-worker deployment needs a shared lock;
@@ -478,7 +483,7 @@ paginator: that `include_all` reaches the wire, that the default path does not p
 `UNSUPPORTED` rows survive only in the wide mode, that `latest` is stable across both, and that
 both failure paths set `degraded`.
 
-`backend/test_cluster_upgrade.py` — 78 tests covering the upgrade plan, the one-hop target,
+`backend/test_cluster_upgrade.py` — 81 tests covering the upgrade plan, the one-hop target,
 the write guards, the node group and add-on endpoints, the concurrency guards, the rollback plan
 and execution, and the wire contract that keeps fields the UI depends on from being silently
 dropped.
@@ -486,9 +491,40 @@ dropped.
 Frontend — `ClusterUpgradeDialog.test.tsx` (24) covers the plan target, the posted body,
 polling to a terminal state, eligibility refusals, the extended-support cost warning and the
 node-group confirmation gate. `ClusterEnvironmentBilling.test.tsx` (6) covers the create-flow
-disclosure. `OverviewAndClusters.test.tsx` covers the list render.
+disclosure. `CapacityVersion.test.ts` (10) covers the version comparator against both input
+shapes. `OverviewAndClusters.test.tsx` covers the list render.
 
 `npx tsc --noEmit` is clean across the frontend.
+
+### What a pre-live-test review found, and why it matters more than the counts
+
+A review run before the first commit hunted one thing: **places where the code and its fakes
+agree on something AWS does not do.** It found five. None of them were visible to a test suite
+that runs entirely against stubs, and four of the five would have failed in ways that looked
+like something else:
+
+| Defect | Why no test caught it | What it broke |
+| --- | --- | --- |
+| `describe_update(clusterName=…)` — the real member is `name` | Every fake takes `**kwargs`, so it cannot fail on an invented parameter name | The in-flight guard always returned `None`; the status poll 400'd forever, and the dialog's empty `catch {}` hid it |
+| `UpdateType` matched on `"VersionUpgrade"`; the enum says `"VersionUpdate"` | The **fixture used the same wrong string**, so code and test were wrong together | The 7-day rollback window was never enforced from AWS data |
+| Add-on guard read `compatibleAt`, which `Compatibility` does not have; `defaultVersion` is a Boolean | The fake returned a shape the test authored | Accepted incompatible add-on versions, and could reject valid ones |
+| `compareVersions` parsed `v1.33.13-eks-…`, where `parseInt("v1")` is `NaN → 0` | No test fed it a gitVersion | Every cluster looked older than every catalog version, so the button offered a **downgrade** as an upgrade |
+| Rollback audit lookup filtered on `cluster_name` only | Single-tenant test data | Cross-tenant read: one org's plan could anchor on another's upgrade |
+
+Two lessons are recorded rather than fixed. First, **a fake that takes `**kwargs` cannot check a
+parameter contract**, so `WireContractTests` now includes a `_ModelStrictEks` fake that reads
+accepted member names out of the bundled botocore service model and raises on anything outside
+them — the check the other fakes structurally cannot make. Each regression test was verified by
+reverting its fix and confirming the test fails. Second, **a fixture encodes a belief about the
+API just as the code does**; the `VersionUpgrade` fixture is why 78 tests passed against a string
+AWS never returns.
+
+The review also raised a sixth item that is **not** fixed, because it could not be verified:
+`rollbackConfig.timeoutMinutes` is sent as `30`, and one lens reported AWS documents a minimum of
+`120`. The bundled botocore model carries no `min`/`max` for that field, and the AWS documentation
+server was unreachable at the time. If `120` is right, **every Tesserak rollback fails at the API
+call**. This is the first thing the live test will settle, and it is cheap to settle — a rollback
+attempt either is accepted or is refused with a validation error naming the minimum.
 
 ---
 

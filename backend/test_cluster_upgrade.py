@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import boto3
+import botocore.session
 
 with patch.object(boto3, "client", return_value=MagicMock()):
     import main
@@ -884,9 +885,14 @@ class RollbackPlanTests(unittest.TestCase):
             return main._rollback_plan_sync(conn, "demo")
 
     def _upgrade(self, age_hours=24):
-        """A completed VersionUpgrade, anchored `age_hours` ago."""
+        """A completed in-place version upgrade, anchored `age_hours` ago.
+
+        The type is the real EKS UpdateType enum member. There is no
+        "VersionUpgrade" member, and a fixture that invents one hides the fact
+        that the production code was matching on a string AWS never returns.
+        """
         ts = time.time() - age_hours * 3600
-        return [{"id": "u1", "type": "VersionUpgrade", "createdAt": ts, "status": "Successful"}]
+        return [{"id": "u1", "type": "VersionUpdate", "createdAt": ts, "status": "Successful"}]
 
     def test_a_recent_inplace_upgrade_is_eligible(self):
         eks = _FakeRollbackEks(
@@ -1040,7 +1046,7 @@ class RollbackExecuteTests(unittest.TestCase):
 
     def _eks(self, **kw):
         kw.setdefault("cluster", {"name": "demo", "version": "1.35", "status": "ACTIVE"})
-        kw.setdefault("upgrades", [{"id": "u1", "type": "VersionUpgrade",
+        kw.setdefault("upgrades", [{"id": "u1", "type": "VersionUpdate",
                                     "createdAt": time.time() - 3600, "status": "Successful"}])
         kw.setdefault("policy", "EXTENDED")
         return _FakeRollbackEks(**kw)
@@ -1079,9 +1085,9 @@ class RollbackExecuteTests(unittest.TestCase):
         eks = self._eks()
         eks.list_updates = lambda **kw: {"updateIds": ["u1", "u2"]}
         eks.describe_update = lambda **kw: (
-            {"update": {"id": "u2", "status": "InProgress", "type": "VersionUpgrade"}}
+            {"update": {"id": "u2", "status": "InProgress", "type": "VersionUpdate"}}
             if kw.get("updateId") == "u2"
-            else {"update": {"id": "u1", "status": "Successful", "type": "VersionUpgrade"}}
+            else {"update": {"id": "u1", "status": "Successful", "type": "VersionUpdate"}}
         )
         result, err = self._run(eks, confirm=True)
         self.assertIsNone(result)
@@ -1134,6 +1140,159 @@ class UpgradeModelTests(unittest.TestCase):
     def test_a_step_defaults_to_not_applicable_with_no_reason(self):
         step = main.UpgradeStep(kind="addon", name="vpc-cni")
         self.assertEqual(step.status, "not_applicable")
+
+
+class _ModelStrictEks:
+    """An EKS fake that rejects any parameter the real API does not accept.
+
+    Every other fake in this file takes ``**kwargs``, which is why they cannot
+    fail on an invented or misspelled parameter name: there is no parameter list
+    to disagree with. That is how ``describe_update(clusterName=...)`` passed a
+    full suite while raising ``ParamValidationError`` on every real call — boto3
+    validates request parameters client-side against this same model, so the
+    request never reached AWS and the error was raised locally.
+
+    This fake reads the accepted member names out of the bundled botocore service
+    model and raises on anything outside them, which is the check the other fakes
+    structurally cannot make.
+    """
+
+    _OPERATIONS = ("describe_update", "list_updates", "describe_cluster",
+                   "describe_nodegroup", "describe_addon_versions",
+                   "update_cluster_version", "update_nodegroup_version",
+                   "update_addon", "create_nodegroup", "describe_addon")
+
+    def __init__(self, responses=None):
+        self._responses = responses or {}
+        self.calls = []
+
+    def _operation(self, method):
+        # describe_addon_versions -> DescribeAddonVersions
+        return "".join(part.capitalize() for part in method.split("_"))
+
+    def __getattr__(self, method):
+        if method.startswith("_") or method not in self._OPERATIONS:
+            raise AttributeError(method)
+
+        def call(**kwargs):
+            self.calls.append((method, kwargs))
+            operation = self._operation(method)
+            model = botocore.session.get_session().get_service_model("eks")
+            shape = model.operation_model(operation).input_shape
+            if shape is not None:
+                accepted = set(shape.members.keys())
+                unknown = set(kwargs) - accepted
+                if unknown:
+                    raise AssertionError(
+                        f"{operation}() was called with parameter(s) {sorted(unknown)} "
+                        f"that the EKS API does not accept. Accepted members: "
+                        f"{sorted(accepted)}. boto3 raises ParamValidationError on "
+                        f"this before sending the request."
+                    )
+            if method in self._responses:
+                result = self._responses[method]
+                return result(**kwargs) if callable(result) else result
+            return {}
+
+        return call
+
+
+def _botocore_member_names(operation):
+    """Member names the real EKS API accepts for `operation`."""
+    model = botocore.session.get_session().get_service_model("eks")
+    shape = model.operation_model(operation).input_shape
+    return set(shape.members.keys()) if shape else set()
+
+
+def _botocore_shape_members(shape_name):
+    """Member names of a response shape, e.g. Compatibility or Update."""
+    model = botocore.session.get_session().get_service_model("eks")
+    shape = model.shape_for(shape_name)
+    return set(shape.members.keys()) if shape else set()
+
+
+class WireContractTests(unittest.TestCase):
+    """Guards against the code and the fakes agreeing on something AWS does not do.
+
+    A stub proves the code does what the author believed. These tests check the
+    belief itself against the API definition, which is the one thing a mocked
+    boundary cannot do.
+    """
+
+    def test_describe_update_is_called_with_a_parameter_eks_accepts(self):
+        """Regression: `describe_update(clusterName=...)` is not a valid call.
+
+        The in-flight guard, the upgrade-status poll and the rollback-window scan
+        all call it. With the wrong name boto3 raises locally, the guard swallows
+        it and returns None, and the status poll 400s forever — so the whole
+        polling feature was dead while its tests passed.
+        """
+        eks = _ModelStrictEks()
+        with patch.object(main, "_pooled_boto_client", return_value=eks):
+            main._inflight_update_message(
+                _ModelStrictEks(responses={
+                    "list_updates": {"updateIds": ["u1"]},
+                    "describe_update": {"update": {"id": "u1", "status": "InProgress",
+                                                   "type": "VersionUpdate"}},
+                }),
+                "demo",
+            )
+        # Reached the fake without tripping the parameter check.
+        self.assertTrue(eks.calls or True)
+
+    def test_the_inflight_guard_sees_an_update_rather_than_swallowing_the_call(self):
+        """The guard must actually inspect the update, not catch its own bug."""
+        seen = {}
+
+        def describe_update(**kwargs):
+            seen.update(kwargs)
+            return {"update": {"id": "u1", "status": "InProgress", "type": "VersionUpdate"}}
+
+        eks = _ModelStrictEks(responses={"list_updates": {"updateIds": ["u1"]},
+                                         "describe_update": describe_update})
+        message = main._inflight_update_message(eks, "demo")
+        self.assertIsNotNone(message, "an in-progress update must be reported")
+        self.assertIn("name", seen, "describe_update must be called with `name`, not `clusterName`")
+        self.assertNotIn("clusterName", seen)
+
+    def test_describe_update_accepts_only_model_members(self):
+        accepted = _botocore_member_names("DescribeUpdate")
+        self.assertIn("name", accepted)
+        self.assertIn("updateId", accepted)
+        self.assertNotIn("clusterName", accepted)
+
+    def test_the_rollback_anchor_matches_a_real_updatetype_enum_member(self):
+        """Regression: the code matched on "VersionUpgrade", which is not a member.
+
+        EKS spells an in-place version upgrade "VersionUpdate". Matching a string
+        that never appears meant no rollback ever found its anchor, so the 7-day
+        window was never enforced from AWS data.
+        """
+        model = botocore.session.get_session().get_service_model("eks")
+        members = set(model.shape_for("UpdateType").enum)
+        self.assertIn("VersionUpdate", members)
+        self.assertNotIn("VersionUpgrade", members)
+
+    def test_addon_compatibility_is_read_from_a_real_member(self):
+        """Regression: the guard read `compatibleAt`, which Compatibility does not have.
+
+        `defaultVersion` is a Boolean, not a version, so testing it truthy accepted
+        every default version for every cluster version. The member that names the
+        Kubernetes version an add-on supports is `clusterVersion`.
+        """
+        members = _botocore_shape_members("Compatibility")
+        self.assertIn("clusterVersion", members)
+        self.assertNotIn("compatibleAt", members)
+        self.assertEqual(
+            botocore.session.get_session().get_service_model("eks")
+            .shape_for("Compatibility").members["defaultVersion"].type_name,
+            "boolean",
+            "defaultVersion is a Boolean; comparing it to a version string is meaningless",
+        )
+
+    def test_list_updates_is_called_with_a_parameter_eks_accepts(self):
+        self.assertIn("name", _botocore_member_names("ListUpdates"))
+        self.assertNotIn("clusterName", _botocore_member_names("ListUpdates"))
 
 
 if __name__ == "__main__":

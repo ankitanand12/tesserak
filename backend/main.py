@@ -134,7 +134,7 @@ def _inflight_update_message(eks: Any, cluster_name: str) -> Optional[str]:
         return None
     for uid in update_ids[:10]:
         try:
-            update = eks.describe_update(clusterName=cluster_name, updateId=uid).get("update", {})
+            update = eks.describe_update(name=cluster_name, updateId=uid).get("update", {})
         except Exception:
             continue
         if str(update.get("status") or "").lower() == "inprogress":
@@ -3655,7 +3655,7 @@ async def get_cluster_upgrade_status(
 
     def _read() -> Dict[str, Any]:
         eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
-        return eks.describe_update(clusterName=cluster_name, updateId=update_id)
+        return eks.describe_update(name=cluster_name, updateId=update_id)
 
     try:
         return await asyncio.to_thread(_read)
@@ -3972,7 +3972,11 @@ class RollbackPlanResponse(BaseModel):
 ROLLBACK_WINDOW_DAYS = 7
 
 
-def _rollback_plan_sync(connection: Any, cluster_name: str) -> RollbackPlanResponse:
+def _rollback_plan_sync(
+    connection: Any,
+    cluster_name: str,
+    org_id: Optional[str] = None,
+) -> RollbackPlanResponse:
     """Decide whether a rollback is possible and what it would take.
 
     Every check here mirrors a prerequisite AWS enforces. The point is to refuse
@@ -4050,10 +4054,13 @@ def _rollback_plan_sync(connection: Any, cluster_name: str) -> RollbackPlanRespo
     recent_upgrade = None
     for uid in update_ids[:20]:
         try:
-            update = eks.describe_update(clusterName=cluster_name, updateId=uid).get("update", {})
+            update = eks.describe_update(name=cluster_name, updateId=uid).get("update", {})
         except Exception:
             continue
-        if str(update.get("type") or "") != "VersionUpgrade":
+        # The EKS UpdateType enum spells an in-place version upgrade "VersionUpdate".
+        # There is no "VersionUpgrade" member, so matching on that string silently
+        # found no anchor and every cluster looked never-upgraded.
+        if str(update.get("type") or "") != "VersionUpdate":
             continue
         recent_upgrade = update
         break
@@ -4074,11 +4081,19 @@ def _rollback_plan_sync(connection: Any, cluster_name: str) -> RollbackPlanRespo
     anchor = None
     try:
         with get_db().session_scope() as session:
+            # Scoped by org, account and region, not by cluster name alone. Two
+            # tenants can both have a cluster called "prod", and an unscoped read
+            # would let one tenant's rollback plan anchor on the other's upgrade —
+            # leaking that another org upgraded this name, and wrongly opening or
+            # closing the 7-day window.
             rows = (
                 session.query(ClusterMutationRecord)
                 .filter(ClusterMutationRecord.cluster_name == cluster_name)
                 .filter(ClusterMutationRecord.mutation_type == "cluster_upgrade")
                 .filter(ClusterMutationRecord.status == "initiated")
+                .filter(ClusterMutationRecord.org_id == org_id)
+                .filter(ClusterMutationRecord.account_id == str(getattr(connection, "accountId", None) or ""))
+                .filter(ClusterMutationRecord.region == region)
                 .order_by(ClusterMutationRecord.created_at.desc())
                 .limit(1)
                 .all()
@@ -4162,7 +4177,7 @@ async def get_cluster_rollback_plan(
     tenant = await resolve_tenant_context(request, allow_default_email=False)
     await _require_platform_scope(tenant, "clusters:read")
     connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
-    return await asyncio.to_thread(_rollback_plan_sync, connection, cluster_name)
+    return await asyncio.to_thread(_rollback_plan_sync, connection, cluster_name, tenant.org_id)
 
 
 class ClusterRollbackRequest(BaseModel):
@@ -4195,7 +4210,7 @@ def _rollback_cluster_sync(
     org_id: Optional[str],
 ) -> ClusterRollbackResponse:
     region = getattr(connection, "region", None) or "us-east-1"
-    plan = _rollback_plan_sync(connection, cluster_name)
+    plan = _rollback_plan_sync(connection, cluster_name, org_id)
 
     if not plan.eligible:
         raise HTTPException(status_code=409, detail=plan.reason or "This cluster cannot be rolled back.")
@@ -4390,7 +4405,13 @@ def _upgrade_addon_sync(
             for entry in available:
                 for ver in entry.get("addonVersions", []):
                     for compat in ver.get("compatibilities", []):
-                        if compat.get("defaultVersion") or compat.get("compatibleAt") == cluster_version:
+                        # Compatibility.clusterVersion is the field that names the
+                        # Kubernetes version this add-on version supports. There is no
+                        # `compatibleAt` member, and `defaultVersion` is a Boolean that
+                        # says whether this is the default *for that cluster version* —
+                        # testing it truthy accepted every default version regardless of
+                        # which cluster version the caller was on.
+                        if compat.get("clusterVersion") == cluster_version:
                             compatible.add(ver.get("addonVersion"))
             if compatible and target_version not in compatible:
                 raise HTTPException(

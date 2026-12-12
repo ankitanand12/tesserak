@@ -48,6 +48,7 @@ import {
   workspacePath,
 } from './api';
 import ClusterUpgradeDialog from './ClusterUpgradeDialog';
+import { isNewer } from './versionCompare';
 
 /** One entry per region: the newest EKS version AWS will create a control plane at.
  *  Fetched once per distinct region rather than once per row, because the upgrade
@@ -118,26 +119,6 @@ function pctNum(value: number | null, base: number | null): number | null {
   return Math.round((100 * value) / base);
 }
 
-/** Compare two Kubernetes versions numerically, segment by segment.
- *
- *  A lexicographic compare is wrong here in a way that silently hides work:
- *  "1.9" > "1.35" as strings, so a fleet on 1.9 would never be offered an upgrade
- *  to 1.35. Non-numeric segments parse to 0 rather than throwing, so a malformed
- *  version degrades to "no button" instead of breaking the row.
- */
-function compareVersions(a: string, b: string): number {
-  const pa = String(a).split('.').map((n) => parseInt(n, 10) || 0);
-  const pb = String(b).split('.').map((n) => parseInt(n, 10) || 0);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
-    const diff = (pa[i] || 0) - (pb[i] || 0);
-    if (diff !== 0) return diff;
-  }
-  return 0;
-}
-
-function isNewer(candidate: string, current: string): boolean {
-  return compareVersions(candidate, current) > 0;
-}
 
 function HealthChip({ health }: { health: string }) {
   const h = (health || '').toLowerCase();
