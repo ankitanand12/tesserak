@@ -1977,6 +1977,43 @@ def _parse_utc_naive(val: Any) -> Optional[datetime]:
         return None
 
 
+def _coerce_utc_naive(value: Any) -> Optional[datetime]:
+    """Normalise an AWS timestamp to a naive UTC datetime, or return None.
+
+    Accepts the forms AWS actually returns across its APIs: a tz-aware or naive
+    `datetime` (what botocore hands back for EKS `createdAt`), an ISO-8601 string,
+    and an epoch number, which some other EKS timestamps use. Returns naive UTC so
+    it compares against `_utcnow_naive()` without raising on the mix.
+
+    Written because `float()` was being called on a datetime: it raises TypeError,
+    the surrounding except swallowed it, and a rollback-window check was silently
+    skipped rather than reported as unparseable.
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, (int, float)):
+        try:
+            parsed = datetime.fromtimestamp(float(value), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    else:
+        text = str(value).strip()
+        # `fromisoformat` rejects the trailing Z before 3.11 and microseconds of
+        # unusual length, so normalise the two shapes AWS emits.
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            logger.warning(f"unrecognised AWS timestamp, cannot anchor a window on it: {value!r}")
+            return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
 def _classify_support(
     cluster_version: Optional[str],
     support_catalog: Any,
@@ -4041,6 +4078,12 @@ class RollbackPlanResponse(BaseModel):
     # True when the upgrade policy must become EXTENDED before the rollback.
     needsExtendedPolicy: bool = False
     currentPolicy: str = ""
+    # Where the 7-day window was anchored, and how much to trust it. AWS publishes
+    # no upgrade *completion* timestamp, so when there is no Tesserak-side record the
+    # window is estimated from the update's creation time and is an upper bound: the
+    # real window may be shorter. This was computed into a local variable and never
+    # sent, so the caveat the design insisted on stating reached nobody.
+    windowNote: str = ""
 
 
 ROLLBACK_WINDOW_DAYS = 7
@@ -4181,14 +4224,20 @@ def _rollback_plan_sync(
     if anchor is None:
         created = recent_upgrade.get("createdAt") if recent_upgrade else None
         if created:
-            try:
-                anchor = datetime.fromtimestamp(float(created), tz=timezone.utc).replace(tzinfo=None)
+            # `createdAt` is a datetime, not an epoch number. This used to call
+            # float(created), which raises TypeError on a datetime and ValueError on
+            # the ISO string the API also accepts — the except swallowed it, anchor
+            # stayed None, and the 7-day check below was skipped entirely. So any
+            # upgrade Tesserak did not perform itself was offered as rollback-eligible
+            # no matter how long ago it happened. Verified against a live update on
+            # 2026-12-12: `"createdAt": "2026-12-12T18:30:23.832000+00:00"`.
+            parsed = _coerce_utc_naive(created)
+            if parsed is not None:
+                anchor = parsed
                 window_note = (
                     " (estimated from the update's creation time; AWS publishes no completion "
                     "timestamp, so the real window may be shorter)"
                 )
-            except Exception:
-                anchor = None
 
     if anchor is not None:
         age_days = (_utcnow_naive() - anchor).total_seconds() / 86400.0
@@ -4198,6 +4247,10 @@ def _rollback_plan_sync(
                 f"is {ROLLBACK_WINDOW_DAYS} days from the upgrade completing."
             )
             return plan
+
+    # Assigned before the window check so a plan that is refused for being too old
+    # still carries which anchor it was measured against.
+    plan.windowNote = window_note
 
     # Extended-support targets need the EXTENDED policy, and flipping it is a
     # separate, consented step rather than a side effect of rolling back.

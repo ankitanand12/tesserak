@@ -410,6 +410,32 @@ reading.
 mutation against a real cluster.** That is the difference between `Implemented: Yes` and
 `Verified: Yes` in the header, and only a live run closes it.
 
+### Settled by the first live upgrade, 2026-12-12
+
+One real upgrade was run: **`tesserak`, control plane 1.36 → 1.37**, in us-east-1, started
+18:30:23 UTC and `Successful` by 18:36:59 — about six and a half minutes, zero errors, cluster
+back to `ACTIVE`. `replit-migration-eks` was deliberately left untouched. This section records
+what that proved, because none of it could have been learned from a stub.
+
+*   **`UpgradeClusterVersion` with a plain version is accepted and works.** The upgrade is not
+    hypothetical any more.
+*   **`Update.type` is `"VersionUpdate"`.** Confirmed from the live update object. There is no
+    `"VersionUpgrade"` member, which is what the code matched and what the fixture asserted.
+*   **`Update.params` is `[{"type":"Version","value":"1.37"},{"type":"PlatformVersion","value":"eks.9"}]`.**
+    The shape claimed by the rollback guide is real, which is what Alternative 9 was decided on.
+*   **`Update.createdAt` is a datetime**, serialised as `"2026-12-12T18:30:23.832000+00:00"`. This
+    is the fact that exposed the swallowed-`TypeError` bug recorded in the changelog — the code was
+    calling `float()` on it.
+*   **Node groups do not follow the control plane.** `tesserak-ng` stayed on 1.36 while the control
+    plane moved to 1.37, and the plan correctly reported `nodeGroupsToReplace: []` because 1.36 was
+    already the rollback target.
+*   **`upgradeAvailable` goes false at the region's latest**, and the plan returns no steps.
+
+Still unsettled by this run, and still requiring a case this one did not cover: whether a rollback
+is actually accepted (the plan now reports eligible, but no rollback was executed), whether
+`UpdateNodegroupVersion` accepts a downgrade, the launch-template detection false-positive risk,
+and the `UNKNOWN`-insight tiebreak.
+
 ### What a live test must settle
 
 These cannot be resolved from documentation, because for each one the sources either contradict
@@ -439,7 +465,8 @@ Sixteen items were flagged during the pass; the load-bearing ones beyond those a
     the AWS launch blog says PASSING, WARNING and UNKNOWN do not. No tiebreak exists. The code
     assumes it blocks.
 *   What is the `rollbackConfig.timeoutMinutes` default — 720 minutes or 7 days? The sources
-    differ by a factor of 14. The implementation sends 30.
+    differ by a factor of 14. No longer asked: the implementation sends no value at all, so AWS's
+    own default applies. See the known gaps below.
 *   Is `ListUpdates` retention longer than the 7-day window? Undocumented, so "never upgraded"
     and "upgraded outside retention" cannot be separated.
 *   Is `UpdateClusterVersion` captured in CloudTrail Event History? `UpdateNodegroupVersion` and

@@ -241,6 +241,32 @@ describe('ClusterUpgradeDialog — rollback panel', () => {
     expect(screen.getByText(/Roll the control plane back from/i)).toBeInTheDocument();
   });
 
+  it('states how the rollback window was measured when it is an estimate', async () => {
+    // AWS publishes no upgrade completion timestamp, so when there is no
+    // Tesserak-side record the window is anchored on the update's creation time and
+    // is an upper bound. The backend computed this caveat into a variable and never
+    // sent it, so the operator was told "7 days" without being told it might be
+    // shorter. The design said that would be stated rather than hidden.
+    mockFetch({
+      rollback: {
+        windowNote:
+          ' (estimated from the update\'s creation time; AWS publishes no completion timestamp, so the real window may be shorter)',
+      },
+    });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await openRollback();
+    expect(await screen.findByText(/no completion timestamp/i)).toBeInTheDocument();
+    expect(screen.getByText(/may be shorter/i)).toBeInTheDocument();
+  });
+
+  it('says nothing about the window when the backend sent no note', async () => {
+    mockFetch({});
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await openRollback();
+    expect(screen.getByText(/Roll the control plane back from/i)).toBeInTheDocument();
+    expect(screen.queryByText(/may be shorter/i)).toBeNull();
+  });
+
   it('shows an ineligible cluster the reason instead of a button', async () => {
     mockFetch({
       rollback: {

@@ -162,6 +162,21 @@ describe('ClusterSummaryPanel upgrade button', () => {
     expect(screen.queryByRole('button', { name: /Upgrade/ })).not.toBeInTheDocument();
   });
 
+  it('offers no upgrade when the control plane version is unknown', async () => {
+    // `isNewer` parses "" as [0], so an unknown current version compares as older
+    // than every target. Without a guard this rendered "Upgrade to 1.37" with a
+    // tooltip reading "from  to 1.37" — a CREATE_PENDING cluster, or one AWS no
+    // longer has. The Fleet table has always carried this guard; the panel had not.
+    const seen = routeFetch({
+      latest: '1.37',
+      support: { state: 'unknown', version: null },
+    });
+    render(<ClusterSummaryPanel cluster={cluster} revision={0} navigate={mockNavigate} />);
+    await screen.findByText('Unknown');
+    await settled(seen);
+    expect(screen.queryByRole('button', { name: /Upgrade/ })).not.toBeInTheDocument();
+  });
+
   it('refuses to offer a downgrade as an upgrade', async () => {
     // A cluster ahead of the region's newest must not be told to upgrade.
     const seen = routeFetch({

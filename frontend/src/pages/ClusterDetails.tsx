@@ -82,8 +82,12 @@ import { InstanceTypeSelect } from '../components/CreateCluster/InstanceTypeSele
 import { NumericCountField } from '../components/CreateCluster/NumericCountField';
 import { Perspective3DCard } from '../components/Perspective3DCard';
 import { apiUrl } from '../config/api';
-import { withQuery, workspacePath } from '../components/ClusterWorkspace/api';
+import { request, withQuery, workspacePath } from '../components/ClusterWorkspace/api';
 import { ClusterAccessPanel } from '../components/ClusterWorkspace/ClusterAccessPanel';
+import ClusterUpgradeDialog from '../components/ClusterWorkspace/ClusterUpgradeDialog';
+import { isNewer } from '../components/ClusterWorkspace/versionCompare';
+import SupportChip from '../components/SupportChip';
+import type { ClusterSupport } from '../types/cluster';
 import { fetchWithSwr, invalidateSwrCache, readSwrCache } from '../utils/swrCache';
 
 interface ClusterDetailResponse {
@@ -268,6 +272,16 @@ export const ClusterDetails: React.FC = () => {
   const [selectedCommunityAddon, setSelectedCommunityAddon] = useState<CommunityClusterAddon | null>(null);
   const [podSearch, setPodSearch] = useState('');
 
+  // The support window and the region's newest Kubernetes version — the same two
+  // reads the cluster workspace makes for its own summary panel, so the chip and the
+  // upgrade button show the same numbers on both pages. Both are best-effort: a
+  // failed support read leaves the chip on AWS's raw tier and a failed catalog read
+  // removes the button, and neither blocks this page's own data.
+  const [support, setSupport] = useState<ClusterSupport | null>(null);
+  const [regionLatest, setRegionLatest] = useState('');
+  const [upgradeRevision, setUpgradeRevision] = useState(0);
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
+
   const loadDetails = useCallback(
     async (force: boolean = false) => {
       if (!decodedName) return;
@@ -314,6 +328,56 @@ export const ClusterDetails: React.FC = () => {
   useEffect(() => {
     loadDetails(false);
   }, [loadDetails]);
+
+  const clusterRegion = detail?.region || '';
+  const clusterAccountId = detail?.accountId || '';
+
+  // Waits for the detail response rather than firing on mount: both reads are scoped
+  // to a region and an account, and a region-less catalog call would answer for
+  // whatever region the default connection happens to sit in.
+  useEffect(() => {
+    if (!decodedName || !clusterRegion) return;
+    let cancelled = false;
+    const abort = new AbortController();
+    const supportQuery = new URLSearchParams();
+    supportQuery.set('region', clusterRegion);
+    if (clusterAccountId) supportQuery.set('account_id', clusterAccountId);
+
+    (async () => {
+      try {
+        const res = await request<ClusterSupport | null>(
+          `/clusters/${encodeURIComponent(decodedName)}/support?${supportQuery}`,
+          { signal: abort.signal },
+        );
+        if (!cancelled) setSupport(res || null);
+      } catch {
+        if (!cancelled) setSupport(null);
+      }
+      // Region only, matching the Fleet table and the create-cluster version picker:
+      // the EKS version catalog is per region, and passing an account here while the
+      // other two call sites do not would let this page offer a different target.
+      try {
+        const versions = await request<{ latest?: string }>(
+          `/api/aws/eks-versions?${new URLSearchParams({ region: clusterRegion })}`,
+          { signal: abort.signal },
+        );
+        if (!cancelled) setRegionLatest(versions?.latest || '');
+      } catch {
+        if (!cancelled) setRegionLatest('');
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      abort.abort();
+    };
+    // The version is in the dependency list, not just the account and region: a
+    // cluster's version moves without any of those moving, and this page refetches
+    // `detail` on every Sync and every node-group, add-on and pod mutation. Without
+    // it the card would print the new version directly above a chip and an upgrade
+    // target both still describing the version the tab was opened with. Comparing by
+    // value means an unchanged version on a refetch costs no extra request.
+  }, [decodedName, clusterRegion, clusterAccountId, detail?.cluster?.version, upgradeRevision]);
 
   const handleSync = async () => {
     setSyncing(true);
@@ -678,6 +742,17 @@ export const ClusterDetails: React.FC = () => {
   }
 
   const c = detail?.cluster;
+  // This page's `cluster.version` is the control plane version out of
+  // describe_cluster, so unlike the workspace panel it is a usable comparison even
+  // when the support read failed and `support.version` is missing.
+  const controlPlaneVersion = support?.version || c?.version || '';
+  // The current version must exist before an upgrade can be offered. `isNewer` parses
+  // "" as [0], so it returns true against any target, which put an "Upgrade to 1.37"
+  // button with a tooltip reading "from  to 1.37" on both states that have no version:
+  // an `awsMissing` cluster (describe_cluster 404s, `cluster` is null, the support read
+  // 500s, but the catalog read still succeeds) and a CREATE_PENDING one. The Fleet
+  // table has always guarded this; the workspace panel did not until the same fix.
+  const upgradeAvailable = controlPlaneVersion !== '' && isNewer(regionLatest, controlPlaneVersion);
   const tagEntries = Object.entries(detail?.tags || {});
   const loggingEntries = c?.logging || [];
   const activeSelectedAwsAddon = selectedAwsAddon
@@ -871,9 +946,47 @@ export const ClusterDetails: React.FC = () => {
               {c?.version || '—'}
             </Typography>
             <Typography variant="caption" sx={{ color: '#cbd5e1' }}>
-              Platform {c?.platformVersion || '—'} ·{' '}
-              {c?.upgradePolicy?.supportType || 'STANDARD'}
+              Platform {c?.platformVersion || '—'}
             </Typography>
+            {/* The backend support-window read, not AWS's raw `upgradePolicy.supportType`.
+                For an extended cluster the two read "Extended" and "EXTENDED" side by
+                side on one card, which looks like a defect. When the support read fails
+                the chip would be an empty "—", so AWS's raw tier takes its place: a
+                coarser answer than the chip, but not a blank where the customer expects
+                one. The raw value stays on the page once, as the labelled "Upgrade
+                Support Policy" row under Control Plane Configuration. */}
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mt: 0.75, flexWrap: 'wrap' }}>
+              {support ? (
+                <SupportChip support={support} />
+              ) : (
+                <Chip
+                  label={c?.upgradePolicy?.supportType || 'STANDARD'}
+                  size="small"
+                  sx={{
+                    bgcolor: '#e2e8f0',
+                    color: '#0f172a',
+                    fontWeight: 700,
+                    fontSize: '0.72rem',
+                    height: 22,
+                  }}
+                />
+              )}
+              {upgradeAvailable && (
+                <Tooltip title={`Upgrade the control plane from ${controlPlaneVersion} to ${regionLatest}`}>
+                  <span>
+                    <Button
+                      size="small"
+                      variant="contained"
+                      color="warning"
+                      onClick={() => setUpgradeOpen(true)}
+                      sx={{ fontWeight: 700, textTransform: 'none' }}
+                    >
+                      Upgrade to {regionLatest}
+                    </Button>
+                  </span>
+                </Tooltip>
+              )}
+            </Box>
           </Perspective3DCard>
         </Grid>
 
@@ -2306,6 +2419,30 @@ export const ClusterDetails: React.FC = () => {
           </Button>
         </DialogActions>
       </Dialog>
+
+      {/* Upgrade and rollback. The same dialog the cluster workspace and the Fleet
+          table open, so the plan, the kubelet skew rules and the audit trail have one
+          implementation rather than one per page. */}
+      {upgradeOpen && (
+        <ClusterUpgradeDialog
+          clusterName={decodedName}
+          region={clusterRegion}
+          accountId={clusterAccountId}
+          open={upgradeOpen}
+          onClose={() => setUpgradeOpen(false)}
+          onStarted={() => {
+            setUpgradeOpen(false);
+            // The control plane version is about to change underneath this page, so
+            // the cached detail, the support read and the catalog comparison are all
+            // stale the moment it starts.
+            invalidateSwrCache(userEmail, cacheKey);
+            invalidateSwrCache(userEmail, 'clusters');
+            invalidateSwrCache(userEmail, 'overview');
+            setUpgradeRevision((r) => r + 1);
+            void loadDetails(true);
+          }}
+        />
+      )}
     </Box>
   );
 };

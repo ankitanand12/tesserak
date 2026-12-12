@@ -12,6 +12,7 @@ Everything runs against a stubbed boto boundary -- no credentials, no AWS.
 import json
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -884,14 +885,25 @@ class RollbackPlanTests(unittest.TestCase):
              patch.object(main, "get_db", side_effect=RuntimeError("no db in test")):
             return main._rollback_plan_sync(conn, "demo")
 
-    def _upgrade(self, age_hours=24):
+    def _upgrade(self, age_hours=24, created_at=None):
         """A completed in-place version upgrade, anchored `age_hours` ago.
+
+        Two fixture details are load-bearing, and each was once wrong:
 
         The type is the real EKS UpdateType enum member. There is no
         "VersionUpgrade" member, and a fixture that invents one hides the fact
         that the production code was matching on a string AWS never returns.
+
+        `createdAt` is a **datetime**, which is what botocore returns for this
+        field. It used to be `time.time()` — an epoch float — and `float()`
+        happens to work on a float, so the suite stayed green while production
+        raised TypeError on a real datetime and silently skipped the 7-day
+        rollback window. A fixture must carry the shape AWS sends, not the shape
+        the code happens to accept. Verified live 2026-12-12.
         """
-        ts = time.time() - age_hours * 3600
+        ts = created_at if created_at is not None else datetime.now(timezone.utc) - timedelta(
+            hours=age_hours
+        )
         return [{"id": "u1", "type": "VersionUpdate", "createdAt": ts, "status": "Successful"}]
 
     def test_a_recent_inplace_upgrade_is_eligible(self):
@@ -1440,6 +1452,159 @@ class ClusterSupportEndpointTests(unittest.TestCase):
         self.assertIsNone(main._classify_support("", {"versions": []}))
         self.assertIsNone(main._classify_support(None, {"versions": []}))
         self.assertIsNone(main._classify_support("1.36", None))
+
+
+class RollbackWindowAnchorTests(unittest.TestCase):
+    """The 7-day window must be measured, or it is not a window.
+
+    Found during the first live upgrade on 2026-12-12: AWS returns `createdAt` as a
+    datetime, the code called `float()` on it, the raised TypeError was swallowed,
+    and the window check was skipped — so any upgrade Tesserak did not perform
+    itself was offered as rollback-eligible however long ago it happened. The
+    pre-existing fixture hid this by using `time.time()`, an epoch float, which
+    `float()` accepts.
+    """
+
+    def setUp(self):
+        _reset_mutation_state()
+        self.addCleanup(_reset_mutation_state)
+        main._EKS_META_CACHE.clear()
+        self.addCleanup(main._EKS_META_CACHE.clear)
+
+    def _plan(self, eks, versions=None):
+        conn = SimpleNamespace(region="us-east-1", accountId="123456789012")
+        versions = versions if versions is not None else [
+            {"version": "1.33", "status": "EXTENDED_SUPPORT"},
+            {"version": "1.34", "status": "STANDARD_SUPPORT"},
+            {"version": "1.35", "status": "STANDARD_SUPPORT"},
+        ]
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_get_eks_supported_versions_sync",
+                          return_value={"versions": versions, "latest": "1.35"}), \
+             patch.object(main, "get_db", side_effect=RuntimeError("no db in test")):
+            return main._rollback_plan_sync(conn, "demo")
+
+    def test_a_datetime_created_at_inside_the_window_is_eligible(self):
+        """The shape botocore actually returns, and the case that used to work."""
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=[{"id": "u1", "type": "VersionUpdate",
+                       "createdAt": datetime.now(timezone.utc) - timedelta(hours=24),
+                       "status": "Successful"}],
+            policy="EXTENDED",
+        )
+        plan = self._plan(eks)
+        self.assertTrue(plan.eligible)
+        self.assertEqual(plan.rollbackTarget, "1.34")
+
+    def test_a_datetime_created_at_outside_the_window_is_refused(self):
+        """The regression. With `float()` this returned eligible.
+
+        `float(datetime)` raises TypeError, the except swallowed it, anchor stayed
+        None, and the age check never ran — so a six-month-old upgrade looked
+        rollback-eligible and AWS would have refused the call.
+        """
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=[{"id": "u1", "type": "VersionUpdate",
+                       "createdAt": datetime.now(timezone.utc) - timedelta(days=30),
+                       "status": "Successful"}],
+            policy="EXTENDED",
+        )
+        plan = self._plan(eks)
+        self.assertFalse(plan.eligible, "30 days is outside a 7-day window")
+        self.assertEqual(plan.rollbackTarget, "")
+        self.assertIn("days ago", plan.reason)
+
+    def test_an_iso_string_created_at_is_anchored_too(self):
+        """The shape the JSON API carries, and the one the live probe returned."""
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=[{"id": "u1", "type": "VersionUpdate",
+                       "createdAt": (datetime.now(timezone.utc) - timedelta(days=30)
+                                     ).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00"),
+                       "status": "Successful"}],
+            policy="EXTENDED",
+        )
+        plan = self._plan(eks)
+        self.assertFalse(plan.eligible)
+        self.assertIn("days ago", plan.reason)
+
+    def test_an_epoch_created_at_still_works(self):
+        """Not the EKS shape, but other EKS timestamps are epoch numbers.
+
+        Supporting it costs nothing and dropping it would break any future caller
+        that passes one.
+        """
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=[{"id": "u1", "type": "VersionUpdate",
+                       "createdAt": time.time() - 24 * 3600, "status": "Successful"}],
+            policy="EXTENDED",
+        )
+        self.assertTrue(self._plan(eks).eligible)
+
+    def test_the_window_note_is_sent_to_the_client(self):
+        """It was computed into a local variable and never read.
+
+        The caveat is the point: AWS publishes no upgrade *completion* timestamp, so
+        an estimated anchor is an upper bound and the real window may be shorter.
+        The design said that would be stated rather than hidden; it was computed and
+        discarded.
+        """
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=[{"id": "u1", "type": "VersionUpdate",
+                       "createdAt": datetime.now(timezone.utc) - timedelta(hours=24),
+                       "status": "Successful"}],
+            policy="EXTENDED",
+        )
+        plan = self._plan(eks)
+        self.assertTrue(plan.eligible)
+        self.assertIn("no completion", plan.windowNote)
+        self.assertIn("may be shorter", plan.windowNote)
+
+    def test_an_unparseable_created_at_does_not_make_the_cluster_ineligible(self):
+        """No anchor means no age check, but it must not invent a refusal either."""
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=[{"id": "u1", "type": "VersionUpdate",
+                       "createdAt": "tomorrow-ish", "status": "Successful"}],
+            policy="EXTENDED",
+        )
+        plan = self._plan(eks)
+        self.assertTrue(plan.eligible)
+        self.assertEqual(plan.windowNote, "")
+
+
+class CoerceTimestampTests(unittest.TestCase):
+    """`_coerce_utc_naive` is the single place an AWS timestamp becomes comparable."""
+
+    def test_handles_every_shape_eks_returns(self):
+        aware = datetime(2026, 12, 12, 18, 30, 23, tzinfo=timezone.utc)
+        naive = datetime(2026, 12, 12, 18, 30, 23)
+        iso = "2026-12-12T18:30:23.832000+00:00"
+        zulu = "2026-12-12T18:30:23.832000Z"
+        for value in (aware, naive, iso, zulu):
+            got = main._coerce_utc_naive(value)
+            self.assertIsNotNone(got, f"{value!r} should parse")
+            self.assertIsNone(got.tzinfo, "must be naive so it compares against _utcnow_naive")
+            self.assertEqual(got.year, 2026)
+
+    def test_converts_a_non_utc_offset_to_utc(self):
+        plus_five = datetime(2026, 12, 12, 23, 30, 23,
+                             tzinfo=timezone(timedelta(hours=5)))
+        got = main._coerce_utc_naive(plus_five)
+        self.assertEqual(got.hour, 18)
+
+    def test_returns_none_rather_than_raising_on_bad_input(self):
+        for value in (None, "", "not a date", "1970-13-45", [], {}):
+            self.assertIsNone(main._coerce_utc_naive(value), f"{value!r} should be None")
+
+    def test_still_accepts_an_epoch_number(self):
+        got = main._coerce_utc_naive(0)
+        self.assertIsNotNone(got)
+        self.assertEqual(got.year, 1970)
 
 
 if __name__ == "__main__":

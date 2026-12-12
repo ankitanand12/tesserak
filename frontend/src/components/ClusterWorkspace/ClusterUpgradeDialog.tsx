@@ -110,6 +110,11 @@ interface RollbackPlan {
   nodeGroupsToReplace: string[];
   needsExtendedPolicy: boolean;
   currentPolicy: string;
+  /** Where the 7-day window was anchored. AWS publishes no upgrade completion
+   *  timestamp, so when there is no Tesserak-side record the window is estimated
+   *  from the update's creation time and is an upper bound — the real window may be
+   *  shorter. The backend says so; this is where it reaches the operator. */
+  windowNote?: string;
 }
 
 /** Rollback view. Eligibility is fetched fresh rather than assumed, because the
@@ -201,6 +206,12 @@ const RollbackPanel: React.FC<{
             Roll the control plane back from <strong>{plan.currentVersion}</strong> to{' '}
             <strong>{plan.rollbackTarget}</strong>.
           </Typography>
+
+          {plan.windowNote && (
+            <Typography variant="caption" color="text.secondary">
+              Window measured{plan.windowNote.replace(/^\s*/, '')}
+            </Typography>
+          )}
 
           {plan.needsExtendedPolicy && (
             <Alert severity="warning">

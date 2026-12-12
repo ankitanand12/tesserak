@@ -242,7 +242,13 @@ export function ClusterSummaryPanel({
   // upgrade; `support.version` is what AWS reports for the cluster itself, and is
   // what an upgrade actually moves.
   const controlPlaneVersion = support?.version || '';
-  const upgradeAvailable = isNewer(regionLatest, controlPlaneVersion);
+  // A cluster with no version must not be offered an upgrade. `isNewer` parses "" as
+  // [0] and returns true against any target, so without this the panel rendered
+  // "Upgrade to 1.37" with a tooltip reading "from  to 1.37" — reachable for a
+  // CREATE_PENDING cluster, and for one AWS no longer has. The Fleet table has always
+  // carried this guard (`if (!current || !latest || !isNewer(...))`); the panel was
+  // missing the `!current` half.
+  const upgradeAvailable = controlPlaneVersion !== '' && isNewer(regionLatest, controlPlaneVersion);
 
   const browse = workspacePath(cluster, 'browse');
   const totalNodes = data.nodes?.total ?? 0;

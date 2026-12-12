@@ -1157,3 +1157,217 @@ describe('ClusterDetails page', () => {
     expect(detailsFetchCount).toBe(1);
   });
 });
+
+describe('ClusterDetails version support and upgrade', () => {
+  const originalFetch = global.fetch;
+
+  const respond = (value: unknown, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers({ 'Content-Type': 'application/json' }),
+    json: async () => value,
+    text: async () => JSON.stringify(value),
+  } as Response);
+
+  const supportPayload = (over: Record<string, unknown> = {}) => ({
+    state: 'standard',
+    version: '1.34',
+    endOfStandardSupport: '2027-08-02T00:00:00Z',
+    endOfExtendedSupport: '2028-08-02T00:00:00Z',
+    daysToStandardEnd: 232,
+    daysToExtendedEnd: 597,
+    ...over,
+  });
+
+  /** Routes the reads this page makes and records every URL it was asked for. */
+  function routeFetch(opts: {
+    support?: unknown;
+    latest?: string;
+    failSupport?: boolean;
+    failVersions?: boolean;
+    detail?: unknown;
+  }) {
+    const seen: string[] = [];
+    global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      seen.push(url);
+      if (url.includes('/support')) {
+        return opts.failSupport ? respond({ detail: 'boom' }, 500) : respond(opts.support ?? supportPayload());
+      }
+      if (url.includes('/eks-versions')) {
+        return opts.failVersions ? respond({ detail: 'boom' }, 500) : respond({ latest: opts.latest ?? '1.34' });
+      }
+      if (url.endsWith('/access-status')) {
+        return respond({ available: false, supported: false, reason: '' });
+      }
+      if (url.endsWith('/access-audit')) {
+        return respond({ entries: [] });
+      }
+      if (url.endsWith('/clusters/tesserak/sync')) {
+        return respond({ message: 'Cluster synced' });
+      }
+      if (url.endsWith('/clusters/tesserak')) {
+        return respond(opts.detail ?? sampleClusterDetail);
+      }
+      return respond({ detail: `Unexpected URL ${url}` }, 404);
+    });
+    return seen;
+  }
+
+  /** Wait for both new reads to have been asked for before asserting absence.
+   *
+   *  Asserting "no upgrade button" without this proves nothing: the button is gated
+   *  on the catalog lookup, so a check that runs before it settles would also pass
+   *  against a permanently broken button. */
+  const settled = async (seen: string[]) => {
+    await waitFor(() => expect(seen.some((u) => u.includes('/support'))).toBe(true));
+    await waitFor(() => expect(seen.some((u) => u.includes('/eks-versions'))).toBe(true));
+  };
+
+  beforeEach(() => {
+    clearSwrCache();
+    mockNavigate.mockReset();
+    localStorage.clear();
+    setAccessRole('owner');
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    setAccessRole(undefined);
+    global.fetch = originalFetch;
+  });
+
+  it('shows the backend support window on the version card', async () => {
+    routeFetch({ support: supportPayload({ state: 'extended', version: '1.33' }) });
+    render(<ClusterDetails />);
+    expect(await screen.findByText('Extended')).toBeInTheDocument();
+    // The raw AWS tier still belongs on the page once, as the labelled
+    // "Upgrade Support Policy" row in Control Plane Configuration. It used to be
+    // printed twice — there and unlabelled on the version card, where it sat beside
+    // the chip and would have read "Extended … STANDARD" for one extended cluster.
+    expect(screen.getAllByText('STANDARD')).toHaveLength(1);
+  });
+
+  it('asks the support endpoint for this cluster, region and account', async () => {
+    const seen = routeFetch({});
+    render(<ClusterDetails />);
+    await screen.findByText('Standard');
+    const call = seen.find((u) => u.includes('/support'));
+    expect(call).toBeDefined();
+    expect(call).toContain(encodeURIComponent('tesserak'));
+    expect(call).toContain('region=us-east-1');
+    expect(call).toContain('account_id=162655485574');
+  });
+
+  it('offers the upgrade when the region runs a newer control plane', async () => {
+    routeFetch({ latest: '1.37' });
+    render(<ClusterDetails />);
+    expect(await screen.findByRole('button', { name: /Upgrade to 1\.37/ })).toBeInTheDocument();
+  });
+
+  it('offers no upgrade when the cluster is already current', async () => {
+    const seen = routeFetch({ latest: '1.34' });
+    render(<ClusterDetails />);
+    await screen.findByText('Standard');
+    await settled(seen);
+    expect(screen.queryByRole('button', { name: /Upgrade/ })).not.toBeInTheDocument();
+  });
+
+  it('refuses to offer a downgrade as an upgrade', async () => {
+    const seen = routeFetch({
+      latest: '1.33',
+      support: supportPayload({ state: 'standard', version: '1.34' }),
+    });
+    render(<ClusterDetails />);
+    await screen.findByText('Standard');
+    await settled(seen);
+    expect(screen.queryByRole('button', { name: /Upgrade/ })).not.toBeInTheDocument();
+  });
+
+  it('offers no upgrade when the catalog cannot be read', async () => {
+    // No target means no label, so "Upgrade" alone is never rendered.
+    const seen = routeFetch({ failVersions: true });
+    render(<ClusterDetails />);
+    await screen.findByText('Standard');
+    await settled(seen);
+    expect(screen.queryByRole('button', { name: /Upgrade/ })).not.toBeInTheDocument();
+  });
+
+  it('falls back to the raw AWS tier when the support read fails', async () => {
+    // The version card has always carried AWS's own `upgradePolicy.supportType`. A
+    // failed support read must not leave a blank there where the customer expects an
+    // answer, so the raw tier takes the chip's place — two occurrences: the card and
+    // the labelled "Upgrade Support Policy" row.
+    const seen = routeFetch({ failSupport: true, latest: '1.37' });
+    render(<ClusterDetails />);
+    expect((await screen.findAllByText('STANDARD')).length).toBe(2);
+    await settled(seen);
+    // The catalog read is independent of the support read, so the button still works.
+    expect(screen.getByRole('button', { name: /Upgrade to 1\.37/ })).toBeInTheDocument();
+  });
+
+  it('offers no upgrade for a cluster with no version', async () => {
+    // `isNewer` parses "" as [0], so it is true against any target. Without a guard
+    // this rendered "Upgrade to 1.37" with a tooltip reading "from  to 1.37".
+    //
+    // This is the awsMissing shape: the cluster is gone from AWS but local state
+    // remembers it, so `cluster` is null, the support read 500s, and the catalog read
+    // still succeeds — all three inputs lining up the wrong way.
+    const seen = routeFetch({
+      detail: { ...sampleClusterDetail, status: 'NOT_AVAILABLE', stateStatus: 'deleted', awsMissing: true, cluster: null },
+      failSupport: true,
+      latest: '1.37',
+    });
+    render(<ClusterDetails />);
+    await waitFor(() => expect(screen.getByText('NOT_AVAILABLE')).toBeInTheDocument());
+    await settled(seen);
+    expect(screen.queryByRole('button', { name: /Upgrade/ })).not.toBeInTheDocument();
+  });
+
+  it('re-reads the support window when the version changes under the page', async () => {
+    // The chip and the upgrade target are derived from a version, so they are only
+    // correct while that version is the one the tab was opened with. Sync returns a
+    // new version here; the support read has to follow it rather than keep describing
+    // the old one beside a version line that has already moved on.
+    let version = '1.34';
+    const seen: string[] = [];
+    global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      seen.push(url);
+      if (url.includes('/support')) return respond(supportPayload({ version }));
+      if (url.includes('/eks-versions')) return respond({ latest: '1.37' });
+      if (url.endsWith('/access-status')) return respond({ available: false, supported: false, reason: '' });
+      if (url.endsWith('/access-audit')) return respond({ entries: [] });
+      if (url.endsWith('/clusters/tesserak/sync')) {
+        version = '1.35';
+        return respond({ message: 'Cluster synced' });
+      }
+      if (url.endsWith('/clusters/tesserak')) {
+        return respond({ ...sampleClusterDetail, cluster: { ...sampleClusterDetail.cluster, version } });
+      }
+      return respond({ detail: `Unexpected URL ${url}` }, 404);
+    });
+
+    render(<ClusterDetails />);
+    await screen.findByText('Standard');
+    const before = seen.filter((u) => u.includes('/support')).length;
+    expect(before).toBe(1);
+
+    fireEvent.click(screen.getByRole('button', { name: /Sync AWS State/i }));
+    // The card now reads 1.35, so the support window for it has to be re-read.
+    expect(await screen.findByText('1.35')).toBeInTheDocument();
+    await waitFor(() => expect(seen.filter((u) => u.includes('/support')).length).toBeGreaterThan(before));
+  });
+
+  it('opens the upgrade dialog when clicked', async () => {
+    const seen = routeFetch({ latest: '1.37' });
+    render(<ClusterDetails />);
+    const button = await screen.findByRole('button', { name: /Upgrade to 1\.37/ });
+    // fireEvent, not button.click(): the click flips state, and a raw click leaves
+    // React's update un-acted, which React 19 reports as an error.
+    fireEvent.click(button);
+    // The dialog fetches its own plan, so its presence means the click was wired.
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    expect(seen.some((u) => u.includes('/upgrade-plan'))).toBe(true);
+  });
+});
