@@ -4333,10 +4333,20 @@ def _rollback_cluster_sync(
     )
 
     try:
+        # `rollbackConfig` is present but empty on purpose. Its presence is what marks
+        # this as a rollback rather than a plain version change; the timeout inside it
+        # is optional — RollbackConfig has no required members — so leaving it out lets
+        # AWS apply its own default, which is valid by definition.
+        #
+        # This used to send {"timeoutMinutes": 30}. That number had no basis: the design
+        # recorded the sources disagreeing between 720 minutes and 7 days, and 30 matched
+        # neither. Sending a value below AWS's minimum fails the whole rollback at the
+        # API call, and a value above it makes a hung rollback hold the cluster longer
+        # than it needs to. Neither is worth a number we cannot justify.
         resp = eks.update_cluster_version(
             name=cluster_name,
             version=plan.rollbackTarget,
-            rollbackConfig={"timeoutMinutes": 30},
+            rollbackConfig={},
         )
     except Exception as exc:
         _release_mutation(slot_key)

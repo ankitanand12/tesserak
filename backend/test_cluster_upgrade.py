@@ -1061,6 +1061,48 @@ class RollbackExecuteTests(unittest.TestCase):
         self.assertEqual(calls[0][1].get("version"), "1.34")
         self.assertIn("rollbackConfig", calls[0][1])
 
+    def test_the_rollback_sends_no_timeout_of_its_own(self):
+        """Regression: this used to send {"timeoutMinutes": 30}.
+
+        30 had no basis anywhere. The design recorded the sources disagreeing between
+        720 minutes and 7 days and then sent 30 anyway — below either, and reported by
+        one review as below AWS's documented minimum, which would fail every rollback
+        at the API call.
+
+        `timeoutMinutes` is optional (RollbackConfig has no required members), so the
+        correct move is to send the object without it and let AWS apply its own default,
+        which is valid by definition. The object still has to be present — it is what
+        marks the call as a rollback rather than a plain version change.
+        """
+        eks = self._eks()
+        result, err = self._run(eks, confirm=False)
+        self.assertIsNone(err, f"rollback should succeed: {err}")
+        calls = [c for c in eks.calls if c[0] == "update_cluster_version"]
+        self.assertEqual(len(calls), 1)
+        config = calls[0][1].get("rollbackConfig")
+        self.assertIsNotNone(config, "rollbackConfig must be present to mark a rollback")
+        self.assertNotIn(
+            "timeoutMinutes",
+            config,
+            "a timeout Tesserak invents can be below AWS's minimum and fail the rollback",
+        )
+
+    def test_the_rollback_timeout_is_valid_if_one_is_ever_added_back(self):
+        """If a timeout is reintroduced, it must not be one we made up.
+
+        Cheap guard for the likeliest way this regresses: someone sees an empty config,
+        assumes a timeout is required, and hardcodes a number with no source behind it.
+        """
+        import botocore.session
+
+        shape = botocore.session.get_session().get_service_model("eks").shape_for("RollbackConfig")
+        self.assertEqual(
+            shape.metadata.get("required", []),
+            [],
+            "RollbackConfig gained a required member; the empty config above may no "
+            "longer be valid. Re-read the AWS docs before changing the rollback call.",
+        )
+
     def test_node_groups_ahead_of_the_target_block_without_confirmation(self):
         eks = self._eks(nodegroups={"ahead": {"version": "1.35"}})
         result, err = self._run(eks, confirm=False)

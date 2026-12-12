@@ -450,11 +450,17 @@ Sixteen items were flagged during the pass; the load-bearing ones beyond those a
 
 ### Known gaps, deliberately open
 
-*   **`rollbackConfig.timeoutMinutes` may be below AWS's minimum.** The implementation sends `30`;
-    one review lens reported a documented minimum of `120`. The bundled botocore model carries no
-    `min`/`max` for the field and the documentation server was unreachable, so this is **unverified
-    and left as-is rather than guessed at**. If the minimum is real, every Tesserak rollback is
-    refused at the API call. Settle it first in the live test.
+*   **What AWS's rollback timeout default actually is.** This was `{"timeoutMinutes": 30}` until
+    2026-12-12 and is now `rollbackConfig={}`. The 30 was indefensible: this same section recorded
+    the sources disagreeing between 720 minutes and 7 days, and 30 matched neither. It survived
+    this long because "unverified, so leave it" was treated as the cautious option — but the field
+    is **optional**, `RollbackConfig` has no required members, so the real choice was never
+    30-versus-120. It was a number with no source behind it versus no number at all, and AWS's own
+    default cannot violate AWS's own minimum.
+    The residual unknown is narrower but real: an *empty* `rollbackConfig` is structurally valid
+    per the model, but the bundled EKS model is already known to be stale in two other places, so
+    a semantic check the model does not describe cannot be ruled out. The live test settles it —
+    either the rollback is accepted, or it is refused with an error naming what it wanted.
 *   **No `UPGRADE_READINESS` insight reading.** The plan derives readiness locally instead of
     reading AWS's own check, which the connector is already permitted to make.
 *   **The concurrency guard is per-process.** A multi-worker deployment needs a shared lock;
@@ -568,12 +574,15 @@ reverting its fix and confirming the test fails. Second, **a fixture encodes a b
 API just as the code does**; the `VersionUpgrade` fixture is why 78 tests passed against a string
 AWS never returns.
 
-The review also raised a sixth item that is **not** fixed, because it could not be verified:
-`rollbackConfig.timeoutMinutes` is sent as `30`, and one lens reported AWS documents a minimum of
-`120`. The bundled botocore model carries no `min`/`max` for that field, and the AWS documentation
-server was unreachable at the time. If `120` is right, **every Tesserak rollback fails at the API
-call**. This is the first thing the live test will settle, and it is cheap to settle — a rollback
-attempt either is accepted or is refused with a validation error naming the minimum.
+The review raised a sixth item about `rollbackConfig.timeoutMinutes` being sent as `30` against a
+reported minimum of `120`. It was initially left unfixed on the grounds that the value could not be
+verified, which was the wrong call and is recorded here as a mistake rather than smoothed over:
+`RollbackConfig` has **no required members**, so the choice was never between two numbers. Sending
+nothing lets AWS apply its default, which cannot violate AWS's own minimum. The call now sends
+`rollbackConfig={}` — the object still has to be present, because it is what marks the request as a
+rollback rather than a plain version change. `test_the_rollback_sends_no_timeout_of_its_own` pins
+this, and a second test fails if `RollbackConfig` ever gains a required member, which is the
+condition that would make the empty config invalid.
 
 ---
 
