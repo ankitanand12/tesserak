@@ -269,7 +269,12 @@ function Workspace({ cluster, page }: PageProps & { cluster: ClusterTarget }) {
             error={summary.error || directory.error}
             onResolved={() => refresh((r) => r + 1)}
           />
-          <ClusterSummaryPanel cluster={cluster} revision={revision} navigate={navigate} />
+          <ClusterSummaryPanel
+            cluster={cluster}
+            revision={revision}
+            navigate={navigate}
+            onUpgradeStarted={() => refresh((r) => r + 1)}
+          />
         </Stack>
       )}
 

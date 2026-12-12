@@ -27,7 +27,8 @@ import {
   Terminal as TerminalIcon,
   AccountTree as BrowseIcon,
 } from '@mui/icons-material';
-import { Cluster, ClusterSupport } from '../types/cluster';
+import { Cluster } from '../types/cluster';
+import SupportChip from './SupportChip';
 
 interface ClusterTableProps {
   clusters: Cluster[];
@@ -64,81 +65,6 @@ const getStateSyncMeta = (stateStatus: string) => {
     return { label: 'Deleted', bg: '#fee2e2', color: '#b91c1c' };
   }
   return { label: 'Unknown', bg: '#f1f5f9', color: '#475569' };
-};
-
-const formatDate = (value?: string | null) => {
-  if (!value) return '';
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return '';
-  return parsed.toISOString().slice(0, 10);
-};
-
-/** Support-window presentation for one cluster's Kubernetes version.
- *
- *  `unknown` is a real answer, not a missing one: it means the version could not
- *  be placed against AWS's catalog, and the cell must say so rather than imply
- *  the cluster is fine. Everything here is derived from the backend's state and
- *  dates; nothing is computed client-side, so the server stays the single source
- *  of truth for what AWS supports and until when.
- */
-const getSupportMeta = (support?: ClusterSupport | null) => {
-  if (!support) return { label: '—', detail: 'No support data', bg: '#f1f5f9', color: '#64748b' };
-
-  switch (support.state) {
-    case 'expired': {
-      const ended = formatDate(support.endOfExtendedSupport) || formatDate(support.endOfStandardSupport);
-      return {
-        label: 'Unsupported',
-        detail: ended ? `AWS support ended ${ended}` : 'AWS has ended support for this version',
-        bg: '#fee2e2',
-        color: '#b91c1c',
-      };
-    }
-    case 'ending': {
-      const ended = formatDate(support.endOfExtendedSupport) || formatDate(support.endOfStandardSupport);
-      const days = support.daysToExtendedEnd ?? support.daysToStandardEnd;
-      return {
-        label: 'Ending soon',
-        detail: ended
-          ? `Support ends ${ended}${days !== null && days !== undefined ? ` (${days} days)` : ''}`
-          : 'Support ends soon',
-        bg: '#ffedd5',
-        color: '#c2410c',
-      };
-    }
-    case 'extended': {
-      const ended = formatDate(support.endOfExtendedSupport);
-      return {
-        label: 'Extended',
-        detail: ended ? `Extended support until ${ended}` : 'In extended support',
-        bg: '#fef3c7',
-        color: '#92400e',
-      };
-    }
-    case 'standard_ending': {
-      const ended = formatDate(support.endOfStandardSupport);
-      const days = support.daysToStandardEnd;
-      return {
-        label: 'Ending soon',
-        detail: ended
-          ? `Standard support ends ${ended}${days !== null && days !== undefined ? ` (${days} days)` : ''}`
-          : 'Standard support ends soon',
-        bg: '#ffedd5',
-        color: '#c2410c',
-      };
-    }
-    case 'standard': {
-      const ended = formatDate(support.endOfStandardSupport);
-      return {
-        label: 'Supported',
-        detail: ended ? `Standard support until ${ended}` : 'Within standard support',
-        bg: '#dcfce7',
-        color: '#15803d',
-      };
-    }
-    default:
-      return { label: 'Unknown', detail: 'Version not in the AWS catalog', bg: '#f1f5f9', color: '#64748b' };
-  }
 };
 
 const ClusterTable: React.FC<ClusterTableProps> = ({
@@ -215,7 +141,6 @@ const ClusterTable: React.FC<ClusterTableProps> = ({
               clusters.map((cluster) => {
                 const statusStyle = getStatusStyle(cluster.status, cluster.deletedAt);
                 const syncMeta = getStateSyncMeta(cluster.stateStatus);
-                const supportMeta = getSupportMeta(cluster.support);
                 const isSyncing = syncingCluster === cluster.name;
 
                 return (
@@ -279,19 +204,7 @@ const ClusterTable: React.FC<ClusterTableProps> = ({
                     <TableCell>{cluster.region}</TableCell>
                     <TableCell>{cluster.version}</TableCell>
                     <TableCell>
-                      <Tooltip title={supportMeta.detail} arrow>
-                        <Chip
-                          size="small"
-                          label={supportMeta.label}
-                          sx={{
-                            bgcolor: supportMeta.bg,
-                            color: supportMeta.color,
-                            fontWeight: 600,
-                            fontSize: '0.72rem',
-                            height: 22,
-                          }}
-                        />
-                      </Tooltip>
+                      <SupportChip support={cluster.support} />
                     </TableCell>
                     <TableCell>
                       <Chip

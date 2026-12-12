@@ -1295,5 +1295,110 @@ class WireContractTests(unittest.TestCase):
         self.assertNotIn("clusterName", _botocore_member_names("ListUpdates"))
 
 
+class _SupportEks:
+    """Enough of the EKS boundary for the single-cluster support read."""
+
+    def __init__(self, version="1.36", raise_on=None):
+        self._version = version
+        self._raise_on = raise_on
+        self.calls = []
+
+    def describe_cluster(self, **kwargs):
+        self.calls.append(("describe_cluster", kwargs))
+        if self._raise_on == "describe_cluster":
+            raise RuntimeError("describe_cluster failed")
+        return {"cluster": {"name": "demo", "version": self._version, "status": "ACTIVE"}}
+
+
+class ClusterSupportEndpointTests(unittest.TestCase):
+    """`GET /clusters/{name}/support` — the cluster workspace's own support read.
+
+    The Clusters list carries `support` on each row; the workspace does not go
+    through that endpoint. These tests pin the parts that are easy to get wrong:
+    reading the version from AWS rather than local state, and never turning a
+    cluster that exists into a 404 just because its version cannot be placed.
+    """
+
+    def setUp(self):
+        main._EKS_META_CACHE.clear()
+        self.addCleanup(main._EKS_META_CACHE.clear)
+
+    def _support(self, eks, catalog, region="us-east-1"):
+        conn = SimpleNamespace(region=region, accountId="123456789012")
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_get_eks_supported_versions_sync", return_value=catalog):
+            return main._cluster_support_sync(conn, "demo")
+
+    def test_a_supported_version_reports_the_standard_state(self):
+        catalog = {"versions": [
+            {"version": "1.35", "status": "STANDARD_SUPPORT", "endOfStandardSupport": "2027-08-02T00:00:00Z",
+             "endOfExtendedSupport": "2028-08-02T00:00:00Z"},
+            {"version": "1.36", "status": "STANDARD_SUPPORT", "endOfStandardSupport": "2027-11-02T00:00:00Z",
+             "endOfExtendedSupport": "2028-11-02T00:00:00Z"},
+        ], "latest": "1.36"}
+        support = self._support(_SupportEks(version="1.36"), catalog)
+        self.assertEqual(support.state, "standard")
+        self.assertEqual(support.version, "1.36")
+
+    def test_an_old_version_reports_extended_not_standard(self):
+        catalog = {"versions": [
+            {"version": "1.33", "status": "EXTENDED_SUPPORT", "endOfStandardSupport": "2026-02-02T00:00:00Z",
+             "endOfExtendedSupport": "2027-02-02T00:00:00Z"},
+        ], "latest": "1.36"}
+        support = self._support(_SupportEks(version="1.33"), catalog)
+        self.assertEqual(support.state, "extended")
+
+    def test_a_version_absent_from_the_catalog_is_unknown_not_a_failure(self):
+        """A cluster that exists is never a 404 for this read.
+
+        Dropping the chip because the version cannot be placed would hide the one
+        cluster an operator most needs to look at.
+        """
+        catalog = {"versions": [{"version": "1.36", "status": "STANDARD_SUPPORT"}], "latest": "1.36"}
+        support = self._support(_SupportEks(version="9.99"), catalog)
+        self.assertEqual(support.state, "unknown")
+        self.assertEqual(support.version, "9.99", "the version is still worth reporting")
+
+    def test_a_failed_catalog_fetch_degrades_to_unknown(self):
+        conn = SimpleNamespace(region="us-east-1", accountId="123456789012")
+        with patch.object(main, "_pooled_boto_client", return_value=_SupportEks(version="1.36")), \
+             patch.object(main, "_get_eks_supported_versions_sync",
+                          side_effect=RuntimeError("catalog down")):
+            support = main._cluster_support_sync(conn, "demo")
+        self.assertEqual(support.state, "unknown")
+        self.assertEqual(support.version, "1.36")
+
+    def test_the_version_is_read_from_aws_not_from_local_state(self):
+        """Local state is what drifts after an upgrade; the read must not use it."""
+        catalog = {"versions": [{"version": "1.36", "status": "STANDARD_SUPPORT"}], "latest": "1.36"}
+        eks = _SupportEks(version="1.36")
+        support = self._support(eks, catalog)
+        self.assertEqual(support.version, "1.36")
+        self.assertTrue(eks.calls, "describe_cluster must be called")
+        self.assertEqual(eks.calls[0][1].get("name"), "demo")
+
+    def test_the_workspace_and_the_list_classify_the_same_version_the_same_way(self):
+        """One classifier, two surfaces. They must not be able to disagree.
+
+        The list gets its state through `_classify_support`; so does this endpoint.
+        If either grew its own mapping, the chip would read differently on the two
+        pages for the same cluster.
+        """
+        catalog = {"versions": [
+            {"version": "1.36", "status": "STANDARD_SUPPORT",
+             "endOfStandardSupport": "2027-11-02T00:00:00Z",
+             "endOfExtendedSupport": "2028-11-02T00:00:00Z"},
+        ], "latest": "1.36"}
+        from_endpoint = self._support(_SupportEks(version="1.36"), catalog)
+        from_helper = main._classify_support("1.36", catalog)
+        self.assertEqual(from_endpoint.state, from_helper.state)
+        self.assertEqual(from_endpoint.endOfStandardSupport, from_helper.endOfStandardSupport)
+
+    def test_classify_support_returns_none_rather_than_raising_on_bad_input(self):
+        self.assertIsNone(main._classify_support("", {"versions": []}))
+        self.assertIsNone(main._classify_support(None, {"versions": []}))
+        self.assertIsNone(main._classify_support("1.36", None))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1977,6 +1977,36 @@ def _parse_utc_naive(val: Any) -> Optional[datetime]:
         return None
 
 
+def _classify_support(
+    cluster_version: Optional[str],
+    support_catalog: Any,
+) -> Optional[ClusterSupportResponse]:
+    """Classify one Kubernetes version against a support catalog.
+
+    Shared by the cluster list and the single-cluster support read, so the two
+    surfaces cannot disagree about what a version means.
+
+    Never raises: a support lookup problem must not take down the surface that
+    shows it. Every failure degrades to `None`, which the caller renders as an
+    em dash rather than a claim the data does not support.
+    """
+    if not cluster_version or support_catalog is None:
+        return None
+    try:
+        classified = eks_support.classify_version(cluster_version, support_catalog)
+    except Exception as exc:
+        logger.warning(f"cluster support classification failed for {cluster_version}: {exc}")
+        return None
+    return ClusterSupportResponse(
+        state=classified.get("state") or eks_support.STATE_UNKNOWN,
+        version=classified.get("version"),
+        endOfStandardSupport=classified.get("endOfStandardSupport"),
+        endOfExtendedSupport=classified.get("endOfExtendedSupport"),
+        daysToStandardEnd=classified.get("daysToStandardEnd"),
+        daysToExtendedEnd=classified.get("daysToExtendedEnd"),
+    )
+
+
 def _list_clusters_sync(
     connection: Any,
     x_user_email: str,
@@ -2016,21 +2046,7 @@ def _list_clusters_sync(
     def _support_for(cluster_version: Optional[str]) -> Optional[ClusterSupportResponse]:
         """Classify one version. Never raises: a support lookup problem must not
         take the whole cluster list down, so every failure degrades to `None`."""
-        if not cluster_version or support_catalog is None:
-            return None
-        try:
-            classified = eks_support.classify_version(cluster_version, support_catalog)
-        except Exception as exc:
-            logger.warning(f"cluster support classification failed for {cluster_version}: {exc}")
-            return None
-        return ClusterSupportResponse(
-            state=classified.get("state") or eks_support.STATE_UNKNOWN,
-            version=classified.get("version"),
-            endOfStandardSupport=classified.get("endOfStandardSupport"),
-            endOfExtendedSupport=classified.get("endOfExtendedSupport"),
-            daysToStandardEnd=classified.get("daysToStandardEnd"),
-            daysToExtendedEnd=classified.get("daysToExtendedEnd"),
-        )
+        return _classify_support(cluster_version, support_catalog)
 
     def _describe_one(cname: str) -> Optional[ClusterResponse]:
         cstate = (
@@ -3240,6 +3256,64 @@ class UpgradePlanResponse(BaseModel):
     # Set when the plan could not be produced. The UI shows it rather than hiding
     # the control, matching the owner's decision for the rollback case.
     unavailableReason: str = ""
+
+
+def _cluster_support_sync(
+    connection: Any,
+    cluster_name: str,
+    region: Optional[str] = None,
+) -> ClusterSupportResponse:
+    """Where one cluster sits in its AWS support window.
+
+    Reads the version from AWS rather than from local state, because local state is
+    what drifts after an upgrade — the same reason the list re-reads it.
+    """
+    resolved_region = region or getattr(connection, "region", None) or "us-east-1"
+    eks = _pooled_boto_client("eks", connection, region=resolved_region, config=AWS_FAST_CFG)
+    cluster = eks.describe_cluster(name=cluster_name)["cluster"]
+    version = cluster.get("version")
+
+    catalog: Any = None
+    try:
+        catalog = _get_eks_supported_versions_sync(connection, resolved_region, include_all=True)
+    except Exception as exc:
+        logger.warning(f"support catalog unavailable for {cluster_name}: {exc}")
+
+    support = _classify_support(version, catalog)
+    if support is not None:
+        return support
+    # A cluster that exists is never a 404 for this read. A version absent from the
+    # catalog, a degraded catalog and a version with no support dates all mean "we
+    # do not know", which is a different thing from "no such cluster" and is worth
+    # rendering as unknown rather than dropping the chip.
+    return ClusterSupportResponse(state=eks_support.STATE_UNKNOWN, version=version)
+
+
+@app.get(
+    "/clusters/{cluster_name}/support",
+    response_model=ClusterSupportResponse,
+    dependencies=[Depends(require_auth_if_configured)],
+)
+async def get_cluster_support(
+    cluster_name: str,
+    request: Request,
+    account_id: Optional[str] = None,
+    region: Optional[str] = None,
+):
+    """Where this cluster sits in its AWS support window.
+
+    The Clusters list carries `support` on each row; the cluster workspace does not
+    go through that endpoint, so it needs its own read. A separate route rather than
+    a field on the Kubernetes summary because the summary lives in
+    `cluster_explorer.py`, which cannot import the catalog fetcher in `main.py`
+    without an import cycle, and re-deriving the six-state partition in the browser
+    would put a second implementation of it in TypeScript where it would need
+    reimplementing and re-testing.
+    """
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:read")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+    return await asyncio.to_thread(_cluster_support_sync, connection, cluster_name, region)
 
 
 @app.get(

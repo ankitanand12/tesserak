@@ -48,7 +48,9 @@ import {
   workspacePath,
 } from './api';
 import ClusterUpgradeDialog from './ClusterUpgradeDialog';
+import SupportChip from '../SupportChip';
 import { isNewer } from './versionCompare';
+import type { ClusterSupport } from '../../types/cluster';
 
 /** One entry per region: the newest EKS version AWS will create a control plane at.
  *  Fetched once per distinct region rather than once per row, because the upgrade
@@ -179,14 +181,68 @@ export function ClusterSummaryPanel({
   cluster,
   revision,
   navigate,
+  onUpgradeStarted,
 }: {
   cluster: ClusterTarget;
   revision: number;
   navigate: (url: string) => void;
+  /** Called after an upgrade starts. The parent owns `revision`, so it is the
+   *  parent that can actually refetch this panel. */
+  onUpgradeStarted?: () => void;
 }) {
   const { data, loading, error } = useClusterRead<Summary>(`${clusterApi(cluster)}/summary`, revision);
+
+  // Support state and the region's newest version. The cluster workspace does not go
+  // through the /clusters list that carries `support` on each row, so it reads both
+  // itself. Both are best-effort: a failed lookup leaves the chip reading "—" and no
+  // upgrade button, and never blocks the summary.
+  const [support, setSupport] = useState<ClusterSupport | null>(null);
+  const [regionLatest, setRegionLatest] = useState('');
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    const abort = new AbortController();
+    const accountQuery = new URLSearchParams();
+    if (cluster.region) accountQuery.set('region', cluster.region);
+    if (cluster.accountId) accountQuery.set('account_id', cluster.accountId);
+
+    (async () => {
+      try {
+        const res = await request<ClusterSupport | null>(
+          `/clusters/${encodeURIComponent(cluster.name)}/support?${accountQuery}`,
+          { signal: abort.signal },
+        );
+        if (!cancelled) setSupport(res || null);
+      } catch {
+        if (!cancelled) setSupport(null);
+      }
+      try {
+        const versions = await request<{ latest?: string }>(
+          `/api/aws/eks-versions?${new URLSearchParams({ region: cluster.region })}`,
+          { signal: abort.signal },
+        );
+        if (!cancelled) setRegionLatest(versions?.latest || '');
+      } catch {
+        if (!cancelled) setRegionLatest('');
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      abort.abort();
+    };
+  }, [cluster.accountId, cluster.region, cluster.name, revision]);
+
   if (loading) return <LinearProgress aria-label="Collecting Kubernetes health" />;
   if (error || !data) return <Alert severity="warning">{error || 'Cluster summary unavailable'}</Alert>;
+
+  // The control plane version, not the kubelet's. `data.version` above is the
+  // collector's gitVersion, which lags the control plane during and after an
+  // upgrade; `support.version` is what AWS reports for the cluster itself, and is
+  // what an upgrade actually moves.
+  const controlPlaneVersion = support?.version || '';
+  const upgradeAvailable = isNewer(regionLatest, controlPlaneVersion);
 
   const browse = workspacePath(cluster, 'browse');
   const totalNodes = data.nodes?.total ?? 0;
@@ -217,11 +273,27 @@ export function ClusterSummaryPanel({
               <Typography variant="h6" sx={{ fontWeight: 800 }}>
                 {data.version || 'Unknown'}
               </Typography>
+              <SupportChip support={support} />
             </Stack>
             <Typography variant="caption" sx={{ color: '#cbd5e1', display: 'block', mt: 0.75 }}>
               Observed {new Date(data.observed_at).toLocaleString()}
               {data.namespace ? ` · NS ${data.namespace}` : ''}
             </Typography>
+            {upgradeAvailable && (
+              <Tooltip title={`Upgrade the control plane from ${controlPlaneVersion} to ${regionLatest}`}>
+                <span>
+                  <Button
+                    size="small"
+                    variant="contained"
+                    color="warning"
+                    onClick={() => setUpgradeOpen(true)}
+                    sx={{ mt: 1.25, fontWeight: 700, textTransform: 'none' }}
+                  >
+                    Upgrade to {regionLatest}
+                  </Button>
+                </span>
+              </Tooltip>
+            )}
           </Paper>
         </Grid>
 
@@ -434,6 +506,24 @@ export function ClusterSummaryPanel({
         Percentages compare requests and limits with allocatable resources, not current usage. Metrics coverage:{' '}
         {data.metrics_coverage.reporting ?? 'unknown'} of {data.metrics_coverage.expected ?? 'unknown'} nodes.
       </Typography>
+
+      {upgradeOpen && (
+        <ClusterUpgradeDialog
+          clusterName={cluster.name}
+          region={cluster.region || ''}
+          accountId={cluster.accountId || ''}
+          open={upgradeOpen}
+          onClose={() => setUpgradeOpen(false)}
+          onStarted={() => {
+            setUpgradeOpen(false);
+            // The control plane version is about to change underneath this page, so
+            // the cached summary and support read are both stale the moment it starts.
+            // `revision` is owned by the parent, which is what can actually refetch.
+            invalidateSwrCache(currentSwrUser(), `k8s::${clusterApi(cluster)}/summary`);
+            onUpgradeStarted?.();
+          }}
+        />
+      )}
     </Stack>
   );
 }

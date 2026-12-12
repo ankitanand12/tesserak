@@ -466,6 +466,42 @@ Sixteen items were flagged during the pass; the load-bearing ones beyond those a
     fleet-wide cost view.** A customer with ten clusters in extended support has ten separate
     disclosures and no aggregate.
 
+### Surfaces added after the first commit
+
+Two requests arrived after this design was implemented and committed, and both are
+recorded here so the document stays a record of what ships rather than only of what
+was planned.
+
+**The cluster workspace carries the support chip and the upgrade button.** The design
+placed the column on `/clusters` and the button on the Fleet page only. The cluster's
+own page — `/clusters/{name}` — now shows both, in the *Cluster Health & Version* card.
+
+That needed a read the workspace did not have. `GET /clusters/{name}/support` returns
+one cluster's support window, taking `account_id` and `region` like its sibling routes.
+It is a separate route rather than a field on the Kubernetes summary because the summary
+lives in `cluster_explorer.py`, which cannot import the catalog fetcher in `main.py`
+without an import cycle — the same constraint that rejected the fleet-summary payload in
+the alternatives above. Re-deriving the six-state partition in the browser was rejected
+for the same reason it was rejected there.
+
+Two things the design did not anticipate, both worth recording:
+
+*   `_classify_support` had to be lifted out of `_list_clusters_sync`'s closure to module
+    level so the list and the endpoint share one implementation. Had the endpoint grown
+    its own mapping, the chip would have read differently on two pages for one cluster.
+*   The upgrade comparison must use the **control plane** version from AWS, not the
+    summary's `version`. That field is the collector's kubelet gitVersion, which lags the
+    control plane for a while after every upgrade. Comparing against it offers an upgrade
+    to a version the cluster is already running. The Fleet table still compares against
+    `s?.version || cluster.version`, so it carries the same weakness — open, not fixed
+    here, and the reason the new surface reads from AWS instead.
+
+**The standard tier is labelled "Standard", not "Supported".** The chip beside it reads
+"Extended", so the pair did not name two tiers of one thing: a reader could not tell from
+the chip which tier a cluster was in, only from hovering, where the tooltip already said
+"Standard support until …". This is a presentation fix to section 1, not a change to the
+classification — the backend state was always `standard`.
+
 ### To move this to Verified
 
 Run the six live checks above against a throwaway cluster and record the outcomes in this
@@ -492,7 +528,20 @@ Frontend — `ClusterUpgradeDialog.test.tsx` (24) covers the plan target, the po
 polling to a terminal state, eligibility refusals, the extended-support cost warning and the
 node-group confirmation gate. `ClusterEnvironmentBilling.test.tsx` (6) covers the create-flow
 disclosure. `CapacityVersion.test.ts` (10) covers the version comparator against both input
-shapes. `OverviewAndClusters.test.tsx` covers the list render.
+shapes. `SupportChip.test.tsx` (9) covers every backend state's label and pins the standard
+tier to "Standard". `ClusterSupportPanel.test.tsx` (9) covers the workspace chip and upgrade
+button, including that a failed support lookup leaves the panel usable and that the comparison
+reads the control plane rather than the kubelet. `OverviewAndClusters.test.tsx` covers the list
+render. Full frontend suite: 16 suites, 174 tests.
+
+One test-quality note worth keeping. The first version of the control-plane-versus-kubelet
+test used a summary version of `v1.36.2-eks-…` against a catalog newest of `1.36`. Both
+sources return "no button" for that input, so the test passed whichever source the code
+read and proved nothing. It now uses a kubelet at `v1.35.4-eks-…` with the control plane at
+`1.36`, the shape that actually distinguishes them — verified by reverting the fix and
+watching it fail. The same trap applies to any assertion of the form "the button is absent":
+it has to wait for the catalog lookup to settle first, or it passes because the fetch had
+not resolved.
 
 `npx tsc --noEmit` is clean across the frontend.
 
