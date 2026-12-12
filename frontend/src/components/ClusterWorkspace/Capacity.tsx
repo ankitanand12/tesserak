@@ -47,6 +47,15 @@ import {
   withQuery,
   workspacePath,
 } from './api';
+import ClusterUpgradeDialog from './ClusterUpgradeDialog';
+
+/** One entry per region: the newest EKS version AWS will create a control plane at.
+ *  Fetched once per distinct region rather than once per row, because the upgrade
+ *  button's label only needs the target, and the backend caches this per region. */
+interface RegionLatest {
+  latest: string;
+  error: string;
+}
 
 interface Amounts {
   capacity: number | null;
@@ -107,6 +116,27 @@ function proportion(value: number | null, base: number | null) {
 function pctNum(value: number | null, base: number | null): number | null {
   if (value == null || !base) return null;
   return Math.round((100 * value) / base);
+}
+
+/** Compare two Kubernetes versions numerically, segment by segment.
+ *
+ *  A lexicographic compare is wrong here in a way that silently hides work:
+ *  "1.9" > "1.35" as strings, so a fleet on 1.9 would never be offered an upgrade
+ *  to 1.35. Non-numeric segments parse to 0 rather than throwing, so a malformed
+ *  version degrades to "no button" instead of breaking the row.
+ */
+function compareVersions(a: string, b: string): number {
+  const pa = String(a).split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b).split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+function isNewer(candidate: string, current: string): boolean {
+  return compareVersions(candidate, current) > 0;
 }
 
 function HealthChip({ health }: { health: string }) {
@@ -480,6 +510,8 @@ export function KubernetesFleet() {
   const [statusFilter, setStatusFilter] = useState<'all' | 'healthy' | 'warning' | 'error'>('all');
   const [countMode, setCountMode] = useState<'region' | 'version'>('region');
   const [nodeMode, setNodeMode] = useState<'cluster' | 'instance'>('cluster');
+  const [regionLatest, setRegionLatest] = useState<Record<string, RegionLatest>>({});
+  const [upgradeTarget, setUpgradeTarget] = useState<ClusterTarget | null>(null);
 
   const [fleetState, setFleetState] = useState<{
     clusters?: ExtendedClusterTarget[];
@@ -610,6 +642,44 @@ export function KubernetesFleet() {
       return hay.toLowerCase().includes(query.toLowerCase());
     });
   }, [clusters, entries, query, statusFilter]);
+
+  // One lookup per distinct region among the visible rows. The button's label needs
+  // only the target version, and the backend caches the catalog per region for five
+  // minutes, so a fleet of fifty clusters in three regions costs three calls.
+  useEffect(() => {
+    const regions = Array.from(
+      new Set(visible.map((c) => c.region).filter((r): r is string => Boolean(r))),
+    );
+    if (!regions.length) return;
+
+    const abort = new AbortController();
+    let cancelled = false;
+
+    (async () => {
+      const next: Record<string, RegionLatest> = {};
+      await Promise.all(
+        regions.map(async (region) => {
+          try {
+            const data = await request<{ latest?: string }>(
+              `/api/aws/eks-versions?${new URLSearchParams({ region })}`,
+              { signal: abort.signal },
+            );
+            next[region] = { latest: data?.latest || '', error: '' };
+          } catch (err) {
+            // A failed lookup means no button, not a broken row. The cluster list
+            // itself must still render.
+            next[region] = { latest: '', error: errorMessage(err) || 'Versions unavailable' };
+          }
+        }),
+      );
+      if (!cancelled) setRegionLatest(next);
+    })();
+
+    return () => {
+      cancelled = true;
+      abort.abort();
+    };
+  }, [visible]);
 
   const totalNodes = summaries.reduce((acc, s) => acc + (s.nodes?.total || 0), 0);
   const readyNodes = summaries.reduce((acc, s) => acc + (s.nodes?.ready || 0), 0);
@@ -936,6 +1006,27 @@ export function KubernetesFleet() {
                           >
                             Browse
                           </Button>
+                          {(() => {
+                            const current = s?.version || cluster.version || '';
+                            const latest = regionLatest[cluster.region || '']?.latest || '';
+                            // No label without a target. The button says what it will
+                            // do, so "Upgrade" alone is never rendered.
+                            if (!current || !latest || !isNewer(latest, current)) return null;
+                            return (
+                              <Tooltip title={`Upgrade the control plane from ${current} to ${latest}`}>
+                                <span>
+                                  <Button
+                                    size="small"
+                                    variant="contained"
+                                    color="warning"
+                                    onClick={() => setUpgradeTarget(cluster)}
+                                  >
+                                    Upgrade to {latest}
+                                  </Button>
+                                </span>
+                              </Tooltip>
+                            );
+                          })()}
                         </Stack>
                       </TableCell>
                     </TableRow>
@@ -947,6 +1038,24 @@ export function KubernetesFleet() {
 
           {!visible.length && <Typography>No clusters match this filter.</Typography>}
         </>
+      )}
+
+      {upgradeTarget && (
+        <ClusterUpgradeDialog
+          clusterName={upgradeTarget.name}
+          region={upgradeTarget.region || ''}
+          accountId={upgradeTarget.accountId || ''}
+          open={Boolean(upgradeTarget)}
+          onClose={() => setUpgradeTarget(null)}
+          onStarted={() => {
+            // The control plane version is about to change under the list, so the
+            // cached fleet summary and cluster list are both now wrong.
+            const swrUser = currentSwrUser();
+            invalidateSwrCache(swrUser, 'k8s::/api/kubernetes/fleet-summary');
+            invalidateSwrCache(swrUser, 'k8s::/api/kubernetes/clusters');
+            setRevision((r) => r + 1);
+          }}
+        />
       )}
     </Stack>
   );

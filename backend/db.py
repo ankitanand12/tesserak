@@ -357,6 +357,36 @@ class MetadataCacheRecord(Base):
     updated_at = Column(String(64), nullable=False)
 
 
+class ClusterMutationRecord(Base):
+    """Append-only record of Tesserak-initiated version changes to a cluster.
+
+    Deliberately separate from `cluster_access_audit_logs`, which is shaped around
+    access-entry mutations (principal ARN, policy ARN, scope type) and cannot
+    carry a version pair. The change most likely to take a workload down was
+    previously unrecorded; this is the record for it.
+
+    Append-only by intent: no update or delete path exists. Written **before** the
+    AWS call so a mutation that succeeds at AWS but fails afterwards is still
+    attributable. `status` records how the attempt ended.
+    """
+
+    __tablename__ = "cluster_mutation_logs"
+
+    id = Column(String(64), primary_key=True)
+    org_id = Column(String(64), nullable=True, index=True)
+    user_email = Column(String(255), nullable=False, index=True)
+    account_id = Column(String(32), nullable=False)
+    region = Column(String(64), nullable=False)
+    cluster_name = Column(String(128), nullable=False, index=True)
+    mutation_type = Column(String(32), nullable=False)  # cluster_upgrade | nodegroup_upgrade | rollback
+    from_version = Column(String(16), nullable=False, default="")
+    to_version = Column(String(16), nullable=False, default="")
+    aws_update_id = Column(String(128), nullable=False, default="")
+    status = Column(String(32), nullable=False)  # initiated | succeeded | failed
+    detail = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime, nullable=False, default=_utcnow_naive, index=True)
+
+
 class ClusterAccessAuditRecord(Base):
     """Persisted audit trail for Tesserak-initiated EKS access entry mutations."""
 

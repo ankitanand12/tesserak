@@ -1,0 +1,1140 @@
+"""Tests for the in-app cluster upgrade routes.
+
+The upgrade is the first Tesserak endpoint that changes what Kubernetes version a
+customer's control plane runs, so the tests concentrate on the guards rather than
+the happy path: a stale UI must not be able to move a cluster somewhere it should
+not go, and an unsupported cluster shape must produce a reason rather than a
+silently missing control.
+
+Everything runs against a stubbed boto boundary -- no credentials, no AWS.
+"""
+
+import json
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import boto3
+
+with patch.object(boto3, "client", return_value=MagicMock()):
+    import main
+
+
+NOW_DAY = 86_400
+
+
+class _FakeEks:
+    """Minimal EKS boundary. Every call is recorded so tests can assert what the
+    route actually asked AWS for, not merely what it returned."""
+
+    def __init__(self, *, cluster=None, versions=None, nodegroups=None,
+                 update_response=None, update_error=None):
+        self._cluster = cluster or {}
+        self._versions = versions or []
+        self._nodegroups = nodegroups or {}
+        self._update_response = update_response
+        self._update_error = update_error
+        self.calls = []
+
+    # -- reads ---------------------------------------------------------------
+    def describe_cluster(self, **kwargs):
+        self.calls.append(("describe_cluster", kwargs))
+        if self._cluster.get("_raise"):
+            raise self._cluster["_raise"]
+        return {"cluster": self._cluster}
+
+    def list_nodegroups(self, **kwargs):
+        self.calls.append(("list_nodegroups", kwargs))
+        return {"nodegroups": list(self._nodegroups.keys())}
+
+    def describe_nodegroup(self, **kwargs):
+        self.calls.append(("describe_nodegroup", kwargs))
+        name = kwargs.get("nodegroupName")
+        if name not in self._nodegroups:
+            raise RuntimeError("not found")
+        return {"nodegroup": self._nodegroups[name]}
+
+    # -- writes --------------------------------------------------------------
+    def update_cluster_version(self, **kwargs):
+        self.calls.append(("update_cluster_version", kwargs))
+        if self._update_error:
+            raise self._update_error
+        return {"update": self._update_response or {"id": "upd-1", "status": "InProgress"}}
+
+    def describe_update(self, **kwargs):
+        self.calls.append(("describe_update", kwargs))
+        return {"update": self._update_response or {"id": "upd-1", "status": "InProgress"}}
+
+    def get_paginator(self, name):
+        raise AssertionError("the catalog is stubbed at _get_eks_supported_versions_sync")
+
+
+def _reset_mutation_state():
+    """Clear the process-local mutation slots between tests.
+
+    `_ACTIVE_MUTATIONS` is module state, so a test that claims a slot without
+    releasing it makes the next test fail with a spurious 409. Clearing in
+    setUp keeps each test about its own guard rather than about the last one.
+    """
+    main._ACTIVE_MUTATIONS.clear()
+
+
+def _catalog(*names):
+    """The real shape `_get_eks_supported_versions_sync` returns: a list of dicts,
+    each carrying a `version` key. Passing bare strings here would make
+    `v.get("version")` raise in production code that is correct."""
+    return [{"version": n, "status": "STANDARD_SUPPORT", "isLatest": n == names[-1]} for n in names]
+
+
+class UpgradePlanTests(unittest.TestCase):
+
+    def setUp(self):
+        _reset_mutation_state()
+        self.addCleanup(_reset_mutation_state)
+
+    """`_upgrade_plan_sync` -- the read the button is built from."""
+
+    def _plan(self, eks, region="us-east-1", versions=None):
+        conn = SimpleNamespace(region=region)
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_get_eks_supported_versions_sync",
+                          return_value={"versions": versions or [], "latest": (versions[-1]["version"] if versions else "")}):
+            return main._upgrade_plan_sync(conn, "demo")
+
+    def test_plan_offers_the_control_plane_hop_and_names_its_target(self):
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
+            nodegroups={},
+        )
+        plan = self._plan(eks, versions=_catalog("1.34", "1.35"))
+
+        self.assertTrue(plan.upgradeAvailable)
+        kinds = [s.kind for s in plan.steps]
+        self.assertEqual(kinds, ["control_plane"])
+        self.assertEqual(plan.steps[0].currentVersion, "1.33")
+        # One hop: the next version above the cluster, not the newest available.
+        self.assertEqual(plan.steps[0].targetVersion, "1.34")
+        self.assertEqual(plan.steps[0].status, "available")
+
+    def test_a_node_group_already_at_the_target_is_not_a_step(self):
+        """Node groups lag the control plane legitimately. Listing a group that is
+        already current would invent work."""
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
+            nodegroups={"ahead": {"version": "1.35"}, "behind": {"version": "1.33"}},
+        )
+        plan = self._plan(eks, versions=_catalog("1.34", "1.35"))
+        ng_steps = [s for s in plan.steps if s.kind == "nodegroup"]
+        self.assertEqual([s.name for s in ng_steps], ["behind"])
+
+    def test_a_kubelet_three_versions_behind_is_still_a_step(self):
+        """Skew is legal, but it is still behind the target, so it is still a step.
+        The plan must not read skew as 'current'."""
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
+            nodegroups={"skewed": {"version": "1.30"}},
+        )
+        plan = self._plan(eks, versions=_catalog("1.34", "1.35"))
+        ng_steps = [s for s in plan.steps if s.kind == "nodegroup"]
+        self.assertEqual([s.name for s in ng_steps], ["skewed"])
+        self.assertEqual(ng_steps[0].targetVersion, "1.34")
+
+    def test_a_non_active_cluster_gets_a_reason_not_an_empty_plan(self):
+        eks = _FakeEks(cluster={"name": "demo", "version": "1.33", "status": "UPDATING"})
+        plan = self._plan(eks, versions=_catalog("1.35"))
+        self.assertFalse(plan.upgradeAvailable)
+        self.assertIn("ACTIVE", plan.unavailableReason)
+        self.assertEqual(plan.steps, [])
+
+    def test_already_latest_is_reported_rather_than_offering_a_hop(self):
+        eks = _FakeEks(cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"})
+        plan = self._plan(eks, versions=_catalog("1.34", "1.35"))
+        self.assertFalse(plan.upgradeAvailable)
+        self.assertIn("latest", plan.unavailableReason)
+
+    def test_an_empty_catalog_says_so_instead_of_offering_nothing(self):
+        eks = _FakeEks(cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"})
+        plan = self._plan(eks, versions=_catalog())
+        self.assertFalse(plan.upgradeAvailable)
+        self.assertTrue(plan.unavailableReason)
+
+    def test_a_catalog_read_failure_is_surfaced_not_swallowed(self):
+        conn = SimpleNamespace(region="us-east-1")
+        eks = _FakeEks(cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"})
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_get_eks_supported_versions_sync",
+                          side_effect=RuntimeError("throttled")):
+            plan = main._upgrade_plan_sync(conn, "demo")
+        self.assertFalse(plan.upgradeAvailable)
+        self.assertIn("throttled", plan.unavailableReason)
+
+    def test_a_launch_template_group_is_listed_but_not_offered_as_work(self):
+        """Omitting it would claim the fleet is current when it is not."""
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
+            nodegroups={"lt-ng": {"version": "1.33", "launchTemplate": {"id": "lt-1", "version": "2"}}},
+        )
+        plan = self._plan(eks, versions=_catalog("1.34"))
+        ng = [s for s in plan.steps if s.kind == "nodegroup"][0]
+        self.assertEqual(ng.status, "not_applicable")
+        self.assertIn("launch template", ng.reason)
+
+    def test_a_node_group_mid_update_is_listed_with_its_reason(self):
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
+            nodegroups={"busy": {"version": "1.33", "status": "UPDATING"}},
+        )
+        plan = self._plan(eks, versions=_catalog("1.34"))
+        ng = [s for s in plan.steps if s.kind == "nodegroup"][0]
+        self.assertEqual(ng.status, "not_applicable")
+        self.assertIn("UPDATING", ng.reason)
+
+    def test_a_plain_group_is_still_offered_as_work(self):
+        """The launch-template refusal is about `version`, not the group existing."""
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
+            nodegroups={"plain": {"version": "1.33"}},
+        )
+        plan = self._plan(eks, versions=_catalog("1.34"))
+        ng = [s for s in plan.steps if s.kind == "nodegroup"][0]
+        self.assertEqual(ng.status, "available")
+        self.assertEqual(ng.reason, "")
+
+    def test_an_unreadable_node_group_does_not_fail_the_whole_plan(self):
+        """One bad describe must not blank the control plane hop, which is the
+        part that matters."""
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
+            nodegroups={"bad": None},
+        )
+        with patch.object(eks, "describe_nodegroup", side_effect=RuntimeError("denied")):
+            plan = self._plan(eks, versions=_catalog("1.35"))
+        self.assertTrue(plan.upgradeAvailable)
+        self.assertEqual([s.kind for s in plan.steps], ["control_plane"])
+
+
+class UpgradeWriteTests(unittest.TestCase):
+
+    def setUp(self):
+        _reset_mutation_state()
+        self.addCleanup(_reset_mutation_state)
+
+    """`_upgrade_cluster_sync` -- the guards, not the call."""
+
+    def _upgrade(self, eks, target="1.35", force=False, versions=None):
+        conn = SimpleNamespace(region="us-east-1")
+        payload = main.ClusterUpgradeRequest(targetVersion=target, force=force)
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_get_eks_supported_versions_sync",
+                          return_value={"versions": versions or _catalog("1.34", "1.35"), "latest": "1.35"}), \
+             patch.object(main, "_record_mutation", return_value="mut-test") as rec, \
+             patch.object(main, "_update_mutation_status"), \
+             patch.object(main, "invalidate_cluster_list_cache"):
+            try:
+                result = main._upgrade_cluster_sync(conn, "demo", payload, "u@x.io", None)
+            except Exception as exc:
+                return None, rec, exc
+        return result, rec, None
+
+    def test_a_target_outside_the_catalog_is_rejected(self):
+        eks = _FakeEks(cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"})
+        result, rec, err = self._upgrade(eks, target="9.99", versions=_catalog("1.34", "1.35"))
+        self.assertIsNone(result)
+        self.assertIsInstance(err, Exception)
+        self.assertIn("9.99", str(err))
+
+    def test_an_unsupported_target_is_rejected_even_if_newer(self):
+        """A version past the catalog is one AWS will not create a control plane at."""
+        eks = _FakeEks(cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"})
+        result, _, err = self._upgrade(eks, target="99.0", versions=_catalog("1.35"))
+        self.assertIsNone(result)
+        self.assertIsNotNone(err)
+
+    def test_downgrading_through_the_upgrade_route_is_refused(self):
+        """Rollback is a different operation with different prerequisites. Letting
+        the upgrade route accept a lower version would bypass all of them."""
+        eks = _FakeEks(cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"})
+        result, _, err = self._upgrade(eks, target="1.34", versions=_catalog("1.34", "1.35"))
+        self.assertIsNone(result)
+        self.assertIn("Rollback", str(err))
+
+    def test_upgrading_to_the_current_version_is_refused(self):
+        eks = _FakeEks(cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"})
+        result, _, err = self._upgrade(eks, target="1.35", versions=_catalog("1.35"))
+        self.assertIsNone(result)
+        self.assertIsNotNone(err)
+
+    def test_an_empty_target_is_refused_before_any_aws_call(self):
+        eks = _FakeEks(cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"})
+        result, _, err = self._upgrade(eks, target="   ", versions=_catalog("1.35"))
+        self.assertIsNone(result)
+        self.assertNotIn("update_cluster_version", [c[0] for c in eks.calls])
+
+    def test_a_non_active_cluster_is_refused_with_409(self):
+        eks = _FakeEks(cluster={"name": "demo", "version": "1.33", "status": "CREATING"})
+        result, _, err = self._upgrade(eks, target="1.35", versions=_catalog("1.35"))
+        self.assertIsNone(result)
+        self.assertEqual(getattr(err, "status_code", None), 409)
+        self.assertNotIn("update_cluster_version", [c[0] for c in eks.calls])
+
+    def test_a_successful_upgrade_records_the_actor_and_version_pair(self):
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
+            update_response={"id": "upd-42", "status": "InProgress"},
+        )
+        result, rec, err = self._upgrade(eks, target="1.35", versions=_catalog("1.34", "1.35"))
+        self.assertIsNone(err)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.updateId, "upd-42")
+        self.assertEqual(result.fromVersion, "1.33")
+        self.assertEqual(result.toVersion, "1.35")
+        # The audit row is written for the attempt even though AWS accepted it.
+        self.assertTrue(rec.called)
+
+    def test_force_is_forwarded_only_when_requested(self):
+        eks = _FakeEks(cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"})
+        self._upgrade(eks, target="1.35", force=False, versions=_catalog("1.35"))
+        plain = [c for c in eks.calls if c[0] == "update_cluster_version"]
+        self.assertNotIn("force", plain[0][1])
+
+        eks2 = _FakeEks(cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"})
+        self._upgrade(eks2, target="1.35", force=True, versions=_catalog("1.35"))
+        forced = [c for c in eks2.calls if c[0] == "update_cluster_version"]
+        self.assertIs(forced[0][1].get("force"), True)
+
+    def test_an_aws_failure_still_leaves_a_failed_audit_row(self):
+        """The record exists so a mutation that lands somewhere ambiguous is still
+        attributable. It must not depend on the call succeeding."""
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
+            update_error=RuntimeError("InsufficientAccessDeniedException"),
+        )
+        conn = SimpleNamespace(region="us-east-1")
+        payload = main.ClusterUpgradeRequest(targetVersion="1.35")
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_get_eks_supported_versions_sync",
+                          return_value={"versions": _catalog("1.35"), "latest": "1.35"}), \
+             patch.object(main, "_record_mutation", return_value="mut-1") as rec, \
+             patch.object(main, "_update_mutation_status") as upd:
+            with self.assertRaises(Exception):
+                main._upgrade_cluster_sync(conn, "demo", payload, "u@x.io", None)
+        # One row written before the call, then marked failed in place.
+        self.assertTrue(rec.called)
+        upd.assert_called_once()
+        self.assertEqual(upd.call_args.args[1], "failed")
+
+
+class _FakeNgEks(_FakeEks):
+    """EKS boundary that also answers node group describes and version updates."""
+
+    def __init__(self, *, ng=None, **kw):
+        super().__init__(**kw)
+        self._ng = ng or {}
+        self.version_calls = []
+
+    def describe_nodegroup(self, **kwargs):
+        self.calls.append(("describe_nodegroup", kwargs))
+        name = kwargs.get("nodegroupName")
+        if name not in self._ng:
+            raise RuntimeError("not found")
+        return {"nodegroup": self._ng[name]}
+
+    def update_nodegroup_version(self, **kwargs):
+        self.version_calls.append(kwargs)
+        if self._update_error:
+            raise self._update_error
+        return {"update": {"id": "ngupd-1", "status": "InProgress"}}
+
+
+class NodeGroupUpgradeTests(unittest.TestCase):
+
+    def setUp(self):
+        _reset_mutation_state()
+        self.addCleanup(_reset_mutation_state)
+
+    """The endpoint that closes the control-plane/node-group gap.
+
+    Node groups do not follow the control plane, and this is also the primitive the
+    rollback design reuses — a rollback creates a replacement node group at the
+    older version rather than downgrading this one, so the downgrade guard below is
+    load-bearing for that design too.
+    """
+
+    def _run(self, eks, target=None, force=False):
+        conn = SimpleNamespace(region="us-east-1")
+        payload = main.NodeGroupUpgradeRequest(targetVersion=target, force=force)
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_record_mutation", return_value="mut-ng") as rec, \
+             patch.object(main, "_update_mutation_status") as upd, \
+             patch.object(main, "invalidate_cluster_list_cache"):
+            try:
+                result = main._upgrade_nodegroup_sync(
+                    conn, "demo", "ng-a", payload, "u@x.io", None
+                )
+            except Exception as exc:
+                return None, rec, upd, exc
+        return result, rec, upd, None
+
+    def _cluster(self, version="1.33", status="ACTIVE"):
+        return {"name": "demo", "version": version, "status": status}
+
+    def test_a_version_change_reaches_aws_with_the_target(self):
+        eks = _FakeNgEks(
+            cluster=self._cluster(),
+            ng={"ng-a": {"version": "1.33", "status": "ACTIVE"}},
+        )
+        result, _, _, err = self._run(eks, target="1.34")
+        self.assertIsNone(err)
+        self.assertEqual(result.toVersion, "1.34")
+        self.assertEqual(len(eks.version_calls), 1)
+        self.assertEqual(eks.version_calls[0].get("version"), "1.34")
+        self.assertEqual(eks.version_calls[0].get("nodegroupName"), "ng-a")
+
+    def test_omitting_the_target_refreshes_the_ami_without_sending_a_version(self):
+        """AWS treats an absent `version` as "latest AMI of the current version".
+        Sending a version when the caller named none would be a different operation."""
+        eks = _FakeNgEks(
+            cluster=self._cluster(),
+            ng={"ng-a": {"version": "1.33", "status": "ACTIVE"}},
+        )
+        result, _, _, err = self._run(eks, target=None)
+        self.assertIsNone(err)
+        self.assertNotIn("version", eks.version_calls[0])
+        self.assertEqual(result.toVersion, "1.33")
+
+    def test_a_downgrade_is_refused_with_the_replacement_instruction(self):
+        """EKS refuses a node group version rollback outright. Telling the user to
+        create a replacement is the design's answer, and it must not reach AWS."""
+        eks = _FakeNgEks(
+            cluster=self._cluster(version="1.35"),
+            ng={"ng-a": {"version": "1.35", "status": "ACTIVE"}},
+        )
+        result, _, _, err = self._run(eks, target="1.34")
+        self.assertIsNone(result)
+        self.assertIn("new node group", str(err))
+        self.assertEqual(eks.version_calls, [])
+
+    def test_a_launch_template_group_cannot_take_a_version(self):
+        """AWS: a launch-template group with a custom AMI must not be sent `version`.
+        Whether the template uses the EKS-optimised AMI is not readable, so refusing
+        beats sending a call AWS rejects opaquely."""
+        eks = _FakeNgEks(
+            cluster=self._cluster(),
+            ng={"ng-a": {"version": "1.33", "status": "ACTIVE",
+                         "launchTemplate": {"id": "lt-1", "version": "2"}}},
+        )
+        result, _, _, err = self._run(eks, target="1.34")
+        self.assertIsNone(result)
+        self.assertIn("launch template", str(err))
+        self.assertEqual(eks.version_calls, [])
+
+    def test_a_launch_template_group_may_still_refresh_its_ami(self):
+        """The refusal is about `version`, not about launch templates in general."""
+        eks = _FakeNgEks(
+            cluster=self._cluster(),
+            ng={"ng-a": {"version": "1.33", "status": "ACTIVE",
+                         "launchTemplate": {"id": "lt-1", "version": "2"}}},
+        )
+        result, _, _, err = self._run(eks, target=None)
+        self.assertIsNone(err)
+        self.assertEqual(len(eks.version_calls), 1)
+
+    def test_a_non_active_cluster_is_refused(self):
+        eks = _FakeNgEks(
+            cluster=self._cluster(status="UPDATING"),
+            ng={"ng-a": {"version": "1.33", "status": "ACTIVE"}},
+        )
+        result, _, _, err = self._run(eks, target="1.34")
+        self.assertIsNone(result)
+        self.assertEqual(getattr(err, "status_code", None), 409)
+        self.assertEqual(eks.version_calls, [])
+
+    def test_a_node_group_mid_update_is_refused(self):
+        eks = _FakeNgEks(
+            cluster=self._cluster(),
+            ng={"ng-a": {"version": "1.33", "status": "UPDATING"}},
+        )
+        result, _, _, err = self._run(eks, target="1.34")
+        self.assertIsNone(result)
+        self.assertEqual(getattr(err, "status_code", None), 409)
+        self.assertEqual(eks.version_calls, [])
+
+    def test_force_is_forwarded_only_when_requested(self):
+        eks = _FakeNgEks(cluster=self._cluster(), ng={"ng-a": {"version": "1.33", "status": "ACTIVE"}})
+        self._run(eks, target="1.34", force=False)
+        self.assertNotIn("force", eks.version_calls[0])
+
+        eks2 = _FakeNgEks(cluster=self._cluster(), ng={"ng-a": {"version": "1.33", "status": "ACTIVE"}})
+        self._run(eks2, target="1.34", force=True)
+        self.assertIs(eks2.version_calls[0].get("force"), True)
+
+    def test_one_audit_row_per_mutation(self):
+        eks = _FakeNgEks(cluster=self._cluster(), ng={"ng-a": {"version": "1.33", "status": "ACTIVE"}})
+        result, rec, upd, err = self._run(eks, target="1.34")
+        self.assertIsNone(err)
+        rec.assert_called_once()
+        self.assertEqual(rec.call_args.kwargs.get("mutation_type"), "nodegroup_upgrade")
+        upd.assert_called_once()
+
+    def test_an_aws_failure_marks_the_row_failed(self):
+        eks = _FakeNgEks(
+            cluster=self._cluster(),
+            ng={"ng-a": {"version": "1.33", "status": "ACTIVE"}},
+            update_error=RuntimeError("InvalidRequestException"),
+        )
+        result, _, upd, err = self._run(eks, target="1.34")
+        self.assertIsNone(result)
+        upd.assert_called_once()
+        self.assertEqual(upd.call_args.args[1], "failed")
+
+
+class WireContractTests(unittest.TestCase):
+    """Fields the frontend is typed against must survive serialisation.
+
+    These exist because `UpgradeStep.nodegroupName` was passed at the construction
+    site but missing from the model, and Pydantic's default `extra='ignore'`
+    dropped it without a word. The frontend typed it as required and rendered it,
+    so every node group step would have shown no name and nothing would have
+    failed. A response field the UI depends on needs a test, not a type annotation.
+    """
+
+    def test_nodegroup_name_survives_serialisation(self):
+        step = main.UpgradeStep(
+            kind="nodegroup", name="ng-a", nodegroupName="ng-a",
+            currentVersion="1.33", targetVersion="1.34", status="available",
+        )
+        body = step.model_dump()
+        self.assertIn("nodegroupName", body)
+        self.assertEqual(body["nodegroupName"], "ng-a")
+
+    def test_json_round_trip_keeps_every_field_the_dialog_reads(self):
+        """The dialog reads these six. If any disappears the UI breaks silently."""
+        step = main.UpgradeStep(kind="nodegroup", name="ng-a", nodegroupName="ng-a",
+                                currentVersion="1.33", targetVersion="1.34", status="available")
+        body = json.loads(json.dumps(step.model_dump()))
+        for field in ("kind", "name", "nodegroupName", "currentVersion",
+                      "targetVersion", "status", "reason"):
+            self.assertIn(field, body, f"{field} vanished from the wire")
+
+    def test_plan_response_carries_the_fields_the_dialog_types(self):
+        plan = main.UpgradePlanResponse(
+            clusterName="c", region="us-east-1", accountId="1", clusterStatus="ACTIVE",
+            currentVersion="1.33", latestVersion="1.34", upgradeAvailable=True,
+            steps=[], unavailableReason="",
+        )
+        body = json.loads(json.dumps(plan.model_dump()))
+        self.assertEqual(body["latestVersion"], "1.34")
+        self.assertTrue(body["upgradeAvailable"])
+
+
+class OneHopTests(unittest.TestCase):
+
+    def setUp(self):
+        _reset_mutation_state()
+        self.addCleanup(_reset_mutation_state)
+
+    """The plan must offer the NEXT version, not the newest.
+
+    A cluster four minors behind must not be offered a four-minor jump: AWS's
+    documentation states rollback is one minor version and says nothing about
+    upgrade skipping, so targeting `latest` would promise something unverified.
+    """
+
+    def test_next_version_picks_the_lowest_above_current(self):
+        self.assertEqual(
+            main._next_version_above("1.33", ["1.32", "1.33", "1.34", "1.35", "1.37"]),
+            "1.34",
+        )
+
+    def test_next_version_returns_empty_when_already_latest(self):
+        self.assertEqual(main._next_version_above("1.37", ["1.35", "1.37"]), "")
+
+    def test_next_version_handles_an_empty_current(self):
+        self.assertEqual(main._next_version_above("", ["1.34"]), "")
+
+    def test_next_version_is_numeric_not_lexicographic(self):
+        """"1.9" > "1.35" as strings. A lexicographic pick would skip 1.35."""
+        self.assertEqual(
+            main._next_version_above("1.9", ["1.10", "1.35", "1.9"]),
+            "1.10",
+        )
+
+    def test_plan_targets_the_next_version_not_the_latest(self):
+        eks = _FakeEks(cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"})
+        conn = SimpleNamespace(region="us-east-1")
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_get_eks_supported_versions_sync",
+                          return_value={"versions": _catalog("1.33", "1.34", "1.35", "1.37"),
+                                        "latest": "1.37"}):
+            plan = main._upgrade_plan_sync(conn, "demo")
+
+        cp = [s for s in plan.steps if s.kind == "control_plane"][0]
+        self.assertEqual(cp.targetVersion, "1.34", "the plan offered a multi-minor jump")
+        self.assertEqual(plan.latestVersion, "1.37", "latest is still reported, just not targeted")
+
+    def test_node_group_steps_target_the_same_single_hop(self):
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
+            nodegroups={"ng-a": {"version": "1.33"}},
+        )
+        conn = SimpleNamespace(region="us-east-1")
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_get_eks_supported_versions_sync",
+                          return_value={"versions": _catalog("1.33", "1.34", "1.35"),
+                                        "latest": "1.35"}):
+            plan = main._upgrade_plan_sync(conn, "demo")
+
+        ng = [s for s in plan.steps if s.kind == "nodegroup"][0]
+        self.assertEqual(ng.targetVersion, "1.34")
+        self.assertEqual(ng.nodegroupName, "ng-a", "the name must reach the wire")
+
+
+class AuditRecordTests(unittest.TestCase):
+
+    def setUp(self):
+        _reset_mutation_state()
+        self.addCleanup(_reset_mutation_state)
+
+    """One row per mutation. An earlier version appended a second row on success,
+    so a single upgrade produced two records."""
+
+    def test_a_successful_upgrade_writes_exactly_one_row(self):
+        conn = SimpleNamespace(region="us-east-1")
+        payload = main.ClusterUpgradeRequest(targetVersion="1.34")
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
+            update_response={"id": "upd-9", "status": "InProgress"},
+        )
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_get_eks_supported_versions_sync",
+                          return_value={"versions": _catalog("1.33", "1.34"), "latest": "1.34"}), \
+             patch.object(main, "get_db") as db, \
+             patch.object(main, "invalidate_cluster_list_cache"):
+            session = MagicMock()
+            db.return_value.session_scope.return_value.__enter__ = MagicMock(return_value=session)
+            db.return_value.session_scope.return_value.__exit__ = MagicMock(return_value=False)
+            main._upgrade_cluster_sync(conn, "demo", payload, "u@x.io", None)
+            added = [c.args[0] for c in session.add.call_args_list]
+
+        self.assertEqual(len(added), 1, f"expected 1 audit row, got {len(added)}")
+
+    def test_a_failed_upgrade_updates_the_existing_row_instead_of_appending(self):
+        conn = SimpleNamespace(region="us-east-1")
+        payload = main.ClusterUpgradeRequest(targetVersion="1.34")
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
+            update_error=RuntimeError("denied"),
+        )
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_get_eks_supported_versions_sync",
+                          return_value={"versions": _catalog("1.34"), "latest": "1.34"}), \
+             patch.object(main, "_update_mutation_status") as upd:
+            with self.assertRaises(Exception):
+                main._upgrade_cluster_sync(conn, "demo", payload, "u@x.io", None)
+        upd.assert_called_once()
+        self.assertEqual(upd.call_args.args[1], "failed")
+
+
+class _FakeAddonEks(_FakeEks):
+    def __init__(self, *, addons=None, addon_versions=None, **kw):
+        super().__init__(**kw)
+        self._addons = addons or {}
+        self._addon_versions = addon_versions or {}
+        self.addon_calls = []
+
+    def list_addons(self, **kwargs):
+        return {"addons": list(self._addons.keys())}
+
+    def describe_addon(self, **kwargs):
+        name = kwargs.get("addonName")
+        if name not in self._addons:
+            raise RuntimeError("not found")
+        return {"addon": self._addons[name]}
+
+    def describe_addon_versions(self, **kwargs):
+        name = kwargs.get("addonName")
+        if name in self._addon_versions:
+            return {"addons": self._addon_versions[name]}
+        return {"addons": []}
+
+    def update_addon(self, **kwargs):
+        self.addon_calls.append(kwargs)
+        if self._update_error:
+            raise self._update_error
+        return {"update": {"id": "adupd-1", "status": "InProgress"}}
+
+
+class AddonUpgradeTests(unittest.TestCase):
+
+    def setUp(self):
+        _reset_mutation_state()
+        self.addCleanup(_reset_mutation_state)
+
+    def _run(self, eks, **kw):
+        conn = SimpleNamespace(region="us-east-1")
+        payload = main.AddonUpgradeRequest(**kw)
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_record_mutation", return_value="mut-ad"), \
+             patch.object(main, "_update_mutation_status"), \
+             patch.object(main, "invalidate_cluster_list_cache"):
+            try:
+                result = main._upgrade_addon_sync(conn, "demo", payload, "u@x.io", None)
+            except Exception as exc:
+                return None, exc
+        return result, None
+
+    def _eks(self, cluster_version="1.34"):
+        return _FakeAddonEks(
+            cluster={"name": "demo", "version": cluster_version, "status": "ACTIVE"},
+            addons={"vpc-cni": {"addonName": "vpc-cni", "addonVersion": "v1.18.0"}},
+        )
+
+    def test_an_addon_update_defaults_to_preserve(self):
+        """Overwriting a customer's configuration is a change they did not ask for."""
+        eks = self._eks()
+        result, err = self._run(eks, addonName="vpc-cni")
+        self.assertIsNone(err)
+        self.assertEqual(eks.addon_calls[0].get("resolveConflicts"), "PRESERVE")
+
+    def test_overwrite_must_be_named_by_the_caller(self):
+        eks = self._eks()
+        self._run(eks, addonName="vpc-cni", resolveConflicts="OVERWRITE")
+        self.assertEqual(eks.addon_calls[0].get("resolveConflicts"), "OVERWRITE")
+
+    def test_an_unknown_conflict_mode_is_refused(self):
+        eks = self._eks()
+        result, err = self._run(eks, addonName="vpc-cni", resolveConflicts="WHATEVER")
+        self.assertIsNone(result)
+        self.assertIn("resolveConflicts", str(err))
+        self.assertEqual(eks.addon_calls, [])
+
+    def test_omitting_the_version_lets_aws_resolve_the_compatible_one(self):
+        eks = self._eks()
+        result, err = self._run(eks, addonName="vpc-cni")
+        self.assertIsNone(err)
+        self.assertNotIn("addonVersion", eks.addon_calls[0])
+        self.assertEqual(result.toVersion, "(latest compatible)")
+
+    def test_an_incompatible_version_is_refused_before_aws_sees_it(self):
+        eks = self._eks()
+        eks._addon_versions = {"vpc-cni": [{"addonVersions": [
+            {"addonVersion": "v1.18.0", "compatibilities": [{"clusterVersion": "1.34", "defaultVersion": True}]},
+            {"addonVersion": "v1.99.0", "compatibilities": [{"clusterVersion": "9.99"}]},
+        ]}]}
+        result, err = self._run(eks, addonName="vpc-cni", addonVersion="v1.99.0")
+        self.assertIsNone(result)
+        self.assertIn("not compatible", str(err))
+        self.assertEqual(eks.addon_calls, [])
+
+    def test_a_compatible_version_passes(self):
+        eks = self._eks()
+        eks._addon_versions = {"vpc-cni": [{"addonVersions": [
+            {"addonVersion": "v1.18.0", "compatibilities": [{"clusterVersion": "1.34", "defaultVersion": True}]},
+        ]}]}
+        result, err = self._run(eks, addonName="vpc-cni", addonVersion="v1.18.0")
+        self.assertIsNone(err)
+        self.assertEqual(eks.addon_calls[0].get("addonVersion"), "v1.18.0")
+
+    def test_a_missing_addon_is_a_404(self):
+        eks = self._eks()
+        result, err = self._run(eks, addonName="nope")
+        self.assertIsNone(result)
+        self.assertEqual(getattr(err, "status_code", None), 404)
+
+    def test_a_non_active_cluster_is_refused(self):
+        eks = _FakeAddonEks(
+            cluster={"name": "demo", "version": "1.34", "status": "UPDATING"},
+            addons={"vpc-cni": {"addonName": "vpc-cni", "addonVersion": "v1.18.0"}},
+        )
+        result, err = self._run(eks, addonName="vpc-cni")
+        self.assertIsNone(result)
+        self.assertEqual(getattr(err, "status_code", None), 409)
+
+
+class ConcurrencyGuardTests(unittest.TestCase):
+    """Two starts must not collide, and a click after the first update began must
+    get a clear refusal rather than an opaque AWS error."""
+
+    def setUp(self):
+        _reset_mutation_state()
+        self.addCleanup(_reset_mutation_state)
+
+    def test_a_second_claim_is_refused_while_the_first_holds(self):
+        self.assertIsNone(main._claim_mutation("demo:control_plane"))
+        conflict = main._claim_mutation("demo:control_plane")
+        self.assertIsNotNone(conflict)
+        self.assertIn("already in progress", conflict)
+
+    def test_release_frees_the_slot(self):
+        main._claim_mutation("demo:control_plane")
+        main._release_mutation("demo:control_plane")
+        self.assertIsNone(main._claim_mutation("demo:control_plane"))
+
+    def test_slots_are_per_component(self):
+        main._claim_mutation("demo:control_plane")
+        self.assertIsNone(main._claim_mutation("demo:nodegroup:ng-a"))
+        self.assertIsNone(main._claim_mutation("demo:addon:vpc-cni"))
+
+    def test_an_expired_claim_does_not_wedge_the_cluster(self):
+        """EKS updates outlast any request, so the slot cannot be held for their
+        duration. A stale claim must clear rather than block forever."""
+        main._ACTIVE_MUTATIONS["demo:control_plane"] = (
+            main.time.monotonic() - main._MUTATION_TTL_SECONDS - 1
+        )
+        self.assertIsNone(main._claim_mutation("demo:control_plane"))
+
+    def test_an_inflight_update_is_reported(self):
+        eks = _FakeEks(cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"})
+        eks.list_updates = lambda **kw: {"updateIds": ["u1"]}
+        eks.describe_update = lambda **kw: {"update": {"id": "u1", "status": "InProgress"}}
+        msg = main._inflight_update_message(eks, "demo")
+        self.assertIsNotNone(msg)
+        self.assertIn("u1", msg)
+
+    def test_a_finished_update_does_not_block(self):
+        eks = _FakeEks(cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"})
+        eks.list_updates = lambda **kw: {"updateIds": ["u1"]}
+        eks.describe_update = lambda **kw: {"update": {"id": "u1", "status": "Successful"}}
+        self.assertIsNone(main._inflight_update_message(eks, "demo"))
+
+    def test_an_unreadable_update_list_does_not_block(self):
+        """A read failure must not stop an update the user legitimately asked for."""
+        eks = _FakeEks(cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"})
+        eks.list_updates = lambda **kw: (_ for _ in ()).throw(RuntimeError("denied"))
+        self.assertIsNone(main._inflight_update_message(eks, "demo"))
+
+    def test_the_control_plane_upgrade_is_blocked_while_one_runs(self):
+        eks = _FakeEks(cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"})
+        eks.list_updates = lambda **kw: {"updateIds": ["u1"]}
+        eks.describe_update = lambda **kw: {"update": {"id": "u1", "status": "InProgress"}}
+        conn = SimpleNamespace(region="us-east-1")
+        payload = main.ClusterUpgradeRequest(targetVersion="1.34")
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_get_eks_supported_versions_sync",
+                          return_value={"versions": _catalog("1.34"), "latest": "1.34"}):
+            with self.assertRaises(Exception) as ctx:
+                main._upgrade_cluster_sync(conn, "demo", payload, "u@x.io", None)
+        self.assertEqual(getattr(ctx.exception, "status_code", None), 409)
+        self.assertNotIn("update_cluster_version", [c[0] for c in eks.calls])
+
+    def test_a_failed_start_frees_the_slot_for_a_retry(self):
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
+            update_error=RuntimeError("throttled"),
+        )
+        conn = SimpleNamespace(region="us-east-1")
+        payload = main.ClusterUpgradeRequest(targetVersion="1.34")
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_get_eks_supported_versions_sync",
+                          return_value={"versions": _catalog("1.34"), "latest": "1.34"}), \
+             patch.object(main, "_record_mutation", return_value="mut-x"), \
+             patch.object(main, "_update_mutation_status"):
+            with self.assertRaises(Exception):
+                main._upgrade_cluster_sync(conn, "demo", payload, "u@x.io", None)
+        self.assertNotIn("demo:control_plane", main._ACTIVE_MUTATIONS)
+
+
+class _FakeRollbackEks(_FakeEks):
+    def __init__(self, *, upgrades=None, policy="", **kw):
+        super().__init__(**kw)
+        self._upgrades = upgrades or []
+        self._policy = policy
+
+    def list_updates(self, **kwargs):
+        return {"updateIds": [u.get("id") for u in self._upgrades]}
+
+    def describe_update(self, **kwargs):
+        for u in self._upgrades:
+            if u.get("id") == kwargs.get("updateId"):
+                return {"update": u}
+        raise RuntimeError("not found")
+
+    def describe_cluster(self, **kwargs):
+        base = dict(self._cluster or {})
+        if self._policy:
+            base["upgradePolicy"] = {"supportType": self._policy}
+        if base.get("_raise"):
+            raise base["_raise"]
+        return {"cluster": base}
+
+
+class RollbackPlanTests(unittest.TestCase):
+    """Every check mirrors an AWS prerequisite. A wrong answer here is not a
+    cosmetic bug — it means sending a rollback AWS will reject, or worse, one it
+    accepts that leaves the cluster in a state the customer cannot leave."""
+
+    def setUp(self):
+        _reset_mutation_state()
+        self.addCleanup(_reset_mutation_state)
+        main._EKS_META_CACHE.clear()
+        self.addCleanup(main._EKS_META_CACHE.clear)
+
+    def _plan(self, eks, versions=None):
+        conn = SimpleNamespace(region="us-east-1")
+        versions = versions if versions is not None else [
+            {"version": "1.33", "status": "EXTENDED_SUPPORT"},
+            {"version": "1.34", "status": "STANDARD_SUPPORT"},
+            {"version": "1.35", "status": "STANDARD_SUPPORT"},
+        ]
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_get_eks_supported_versions_sync",
+                          return_value={"versions": versions, "latest": "1.35"}), \
+             patch.object(main, "get_db", side_effect=RuntimeError("no db in test")):
+            return main._rollback_plan_sync(conn, "demo")
+
+    def _upgrade(self, age_hours=24):
+        """A completed VersionUpgrade, anchored `age_hours` ago."""
+        ts = time.time() - age_hours * 3600
+        return [{"id": "u1", "type": "VersionUpgrade", "createdAt": ts, "status": "Successful"}]
+
+    def test_a_recent_inplace_upgrade_is_eligible(self):
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=self._upgrade(), policy="EXTENDED",
+        )
+        plan = self._plan(eks)
+        self.assertTrue(plan.eligible, "expected an eligible plan")
+        self.assertEqual(plan.rollbackTarget, "1.34")
+        self.assertEqual(plan.reason, "")
+
+    def test_a_cluster_with_no_update_record_is_refused(self):
+        """Clusters created at their current version cannot be rolled back, and
+        Tesserak cannot see creation means — no update record is the proxy."""
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"}, upgrades=[],
+        )
+        plan = self._plan(eks)
+        self.assertFalse(plan.eligible)
+        self.assertEqual(plan.rollbackTarget, "")
+        self.assertIn("created at its current version", plan.reason)
+
+    def test_an_upgrade_older_than_the_window_is_refused(self):
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=self._upgrade(age_hours=24 * 10), policy="EXTENDED",
+        )
+        plan = self._plan(eks)
+        self.assertFalse(plan.eligible)
+        self.assertEqual(plan.rollbackTarget, "")
+        self.assertIn("window", plan.reason)
+
+    def test_an_upgrade_inside_the_window_is_offered(self):
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=self._upgrade(age_hours=24), policy="EXTENDED",
+        )
+        plan = self._plan(eks)
+        self.assertEqual(plan.rollbackTarget, "1.34")
+
+    def test_a_non_active_cluster_is_refused(self):
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "UPDATING"},
+            upgrades=self._upgrade(),
+        )
+        plan = self._plan(eks)
+        self.assertIn("ACTIVE", plan.reason)
+
+    def test_an_unsupported_predecessor_is_not_offered(self):
+        """`include_all=True` puts UNSUPPORTED rows in the catalog, so membership
+        alone does not make a version a usable target."""
+        versions = [
+            {"version": "1.34", "status": "UNSUPPORTED"},
+            {"version": "1.35", "status": "STANDARD_SUPPORT"},
+            {"version": "1.36", "status": "STANDARD_SUPPORT"},
+        ]
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=self._upgrade(),
+        )
+        plan = self._plan(eks, versions=versions)
+        self.assertFalse(plan.eligible)
+        self.assertEqual(plan.rollbackTarget, "")
+        self.assertIn("no longer supported", plan.reason)
+
+    def test_a_previous_versions_unsupported_status_blocks_the_target(self):
+        versions = [
+            {"version": "1.34", "status": "UNSUPPORTED"},
+            {"version": "1.35", "status": "STANDARD_SUPPORT"},
+        ]
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=self._upgrade(),
+        )
+        plan = self._plan(eks, versions=versions)
+        self.assertNotEqual(plan.rollbackTarget, "1.34")
+
+    def test_an_extended_support_target_needs_the_extended_policy(self):
+        versions = [
+            {"version": "1.34", "status": "EXTENDED_SUPPORT"},
+            {"version": "1.35", "status": "STANDARD_SUPPORT"},
+        ]
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=self._upgrade(), policy="STANDARD",
+        )
+        plan = self._plan(eks, versions=versions)
+        self.assertTrue(plan.needsExtendedPolicy)
+        self.assertEqual(plan.currentPolicy, "STANDARD")
+
+    def test_an_extended_policy_does_not_need_flipping(self):
+        versions = [
+            {"version": "1.34", "status": "EXTENDED_SUPPORT"},
+            {"version": "1.35", "status": "STANDARD_SUPPORT"},
+        ]
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=self._upgrade(), policy="EXTENDED",
+        )
+        plan = self._plan(eks, versions=versions)
+        self.assertFalse(plan.needsExtendedPolicy)
+
+    def test_node_groups_ahead_of_the_target_must_be_replaced(self):
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=self._upgrade(),
+            nodegroups={"ahead": {"version": "1.35"}, "behind": {"version": "1.33"}},
+        )
+        plan = self._plan(eks)
+        self.assertEqual(plan.nodeGroupsToReplace, ["ahead"])
+
+    def test_a_cluster_on_the_lowest_version_has_nothing_to_roll_back_to(self):
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
+            upgrades=self._upgrade(),
+        )
+        plan = self._plan(eks)
+        self.assertIn("nothing to roll back to", plan.reason)
+
+
+class RollbackExecuteTests(unittest.TestCase):
+    """The guards that stop a rollback leaving the cluster in a state the
+    customer cannot leave."""
+
+    def setUp(self):
+        _reset_mutation_state()
+        self.addCleanup(_reset_mutation_state)
+        main._EKS_META_CACHE.clear()
+        self.addCleanup(main._EKS_META_CACHE.clear)
+
+    def _run(self, eks, confirm=False):
+        conn = SimpleNamespace(region="us-east-1")
+        payload = main.ClusterRollbackRequest(confirmNodeGroupsReplaced=confirm)
+        versions = [
+            {"version": "1.33", "status": "EXTENDED_SUPPORT"},
+            {"version": "1.34", "status": "STANDARD_SUPPORT"},
+            {"version": "1.35", "status": "STANDARD_SUPPORT"},
+        ]
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_get_eks_supported_versions_sync",
+                          return_value={"versions": versions, "latest": "1.35"}), \
+             patch.object(main, "get_db", side_effect=RuntimeError("no db")), \
+             patch.object(main, "_record_mutation", return_value="mut-rb"), \
+             patch.object(main, "_update_mutation_status"), \
+             patch.object(main, "invalidate_cluster_list_cache"):
+            try:
+                result = main._rollback_cluster_sync(conn, "demo", payload, "u@x.io", None)
+            except Exception as exc:
+                return None, exc
+        return result, None
+
+    def _eks(self, **kw):
+        kw.setdefault("cluster", {"name": "demo", "version": "1.35", "status": "ACTIVE"})
+        kw.setdefault("upgrades", [{"id": "u1", "type": "VersionUpgrade",
+                                    "createdAt": time.time() - 3600, "status": "Successful"}])
+        kw.setdefault("policy", "EXTENDED")
+        return _FakeRollbackEks(**kw)
+
+    def test_an_eligible_rollback_calls_update_cluster_version_with_rollback_config(self):
+        eks = self._eks()
+        result, err = self._run(eks, confirm=False)
+        self.assertIsNone(err)
+        self.assertEqual(result.toVersion, "1.34")
+        calls = [c for c in eks.calls if c[0] == "update_cluster_version"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1].get("version"), "1.34")
+        self.assertIn("rollbackConfig", calls[0][1])
+
+    def test_node_groups_ahead_of_the_target_block_without_confirmation(self):
+        eks = self._eks(nodegroups={"ahead": {"version": "1.35"}})
+        result, err = self._run(eks, confirm=False)
+        self.assertIsNone(result)
+        self.assertEqual(getattr(err, "status_code", None), 409)
+        self.assertIn("kubelet newer", str(err))
+        self.assertEqual([c for c in eks.calls if c[0] == "update_cluster_version"], [])
+
+    def test_confirmation_lets_it_through_once_node_groups_are_handled(self):
+        eks = self._eks(nodegroups={"ahead": {"version": "1.33"}})
+        result, err = self._run(eks, confirm=True)
+        self.assertIsNone(err)
+        self.assertEqual(result.toVersion, "1.34")
+
+    def test_an_ineligible_cluster_is_refused_with_the_plan_reason(self):
+        eks = self._eks(upgrades=[])
+        result, err = self._run(eks, confirm=True)
+        self.assertIsNone(result)
+        self.assertEqual(getattr(err, "status_code", None), 409)
+
+    def test_an_inflight_update_blocks_the_rollback(self):
+        eks = self._eks()
+        eks.list_updates = lambda **kw: {"updateIds": ["u1", "u2"]}
+        eks.describe_update = lambda **kw: (
+            {"update": {"id": "u2", "status": "InProgress", "type": "VersionUpgrade"}}
+            if kw.get("updateId") == "u2"
+            else {"update": {"id": "u1", "status": "Successful", "type": "VersionUpgrade"}}
+        )
+        result, err = self._run(eks, confirm=True)
+        self.assertIsNone(result)
+        self.assertEqual(getattr(err, "status_code", None), 409)
+
+    def test_a_failed_rollback_frees_the_slot(self):
+        eks = self._eks()
+        eks._update_error = RuntimeError("InvalidRequestException")
+        self._run(eks, confirm=True)
+        self.assertNotIn("demo:rollback", main._ACTIVE_MUTATIONS)
+
+    def test_a_rollback_is_recorded_as_a_rollback_not_an_upgrade(self):
+        eks = self._eks()
+        conn = SimpleNamespace(region="us-east-1")
+        payload = main.ClusterRollbackRequest(confirmNodeGroupsReplaced=True)
+        versions = [
+            {"version": "1.33", "status": "EXTENDED_SUPPORT"},
+            {"version": "1.34", "status": "STANDARD_SUPPORT"},
+            {"version": "1.35", "status": "STANDARD_SUPPORT"},
+        ]
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_get_eks_supported_versions_sync",
+                          return_value={"versions": versions, "latest": "1.35"}), \
+             patch.object(main, "get_db", side_effect=RuntimeError("no db")), \
+             patch.object(main, "_record_mutation", return_value="mut-rb") as rec, \
+             patch.object(main, "_update_mutation_status"), \
+             patch.object(main, "invalidate_cluster_list_cache"):
+            main._rollback_cluster_sync(conn, "demo", payload, "u@x.io", None)
+        self.assertEqual(rec.call_args.kwargs.get("mutation_type"), "rollback")
+
+
+class UpgradeModelTests(unittest.TestCase):
+    """The response shapes the frontend is typed against."""
+
+    def test_plan_serialises_with_every_field_the_types_expect(self):
+        plan = main.UpgradePlanResponse(
+            clusterName="demo", region="us-east-1", accountId="123",
+            clusterStatus="ACTIVE", currentVersion="1.33", latestVersion="1.35",
+            upgradeAvailable=True,
+            steps=[main.UpgradeStep(kind="control_plane", name="Control plane",
+                                    currentVersion="1.33", targetVersion="1.35",
+                                    status="available")],
+        )
+        body = plan.model_dump()
+        for field in ("clusterName", "region", "accountId", "clusterStatus",
+                      "currentVersion", "latestVersion", "upgradeAvailable",
+                      "steps", "unavailableReason"):
+            self.assertIn(field, body)
+
+    def test_a_step_defaults_to_not_applicable_with_no_reason(self):
+        step = main.UpgradeStep(kind="addon", name="vpc-cni")
+        self.assertEqual(step.status, "not_applicable")
+
+
+if __name__ == "__main__":
+    unittest.main()

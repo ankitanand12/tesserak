@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 from dotenv import load_dotenv
 from auth import require_auth_if_configured
@@ -36,7 +37,8 @@ from connections import (
     is_host_role_enabled,
     resolve_connection_credentials_sync,
 )
-from db import AwsCatalogCacheRecord, MetadataCacheRecord, get_db
+import eks_support
+from db import AwsCatalogCacheRecord, ClusterMutationRecord, MetadataCacheRecord, get_db
 from org_context import TenantContext, resolve_tenant_context, router as org_context_router
 from org_portability import router as org_portability_router
 from rbac_policy import (
@@ -76,6 +78,72 @@ connection_manager = ConnectionManager(storage_path="connections")
 AWS_FAST_CFG = Config(connect_timeout=4, read_timeout=10, retries={"max_attempts": 1})
 _EKS_META_CACHE: Dict[str, tuple[float, Any]] = {}
 _CLUSTER_LIST_CACHE: Dict[str, tuple[float, List[Any]]] = {}
+
+# In-flight version mutations, keyed on (cluster, component). EKS rejects a second
+# update while one is running, but it does so with an error that does not always
+# say why, and a customer clicking twice — or a second operator acting on the same
+# cluster — should get a clear refusal rather than a race. Held per process; a
+# multi-worker deployment needs a shared lock, which is recorded as a known limit
+# rather than solved here.
+_ACTIVE_MUTATIONS: Dict[str, float] = {}
+_MUTATION_LOCK = threading.Lock()
+
+
+def _claim_mutation(key: str) -> Optional[str]:
+    """Claim the mutation slot for `key`, returning a conflict message or None.
+
+    The claim expires after `_MUTATION_TTL_SECONDS`. EKS updates routinely outlast
+    any request, so the lock cannot be held for their duration; it exists to stop
+    two starts colliding, not to track progress. A stale claim therefore expires
+    rather than wedging the cluster permanently.
+    """
+    now = time.monotonic()
+    with _MUTATION_LOCK:
+        for k in [k for k, v in _ACTIVE_MUTATIONS.items() if v < now - _MUTATION_TTL_SECONDS]:
+            _ACTIVE_MUTATIONS.pop(k, None)
+        expires_at = _ACTIVE_MUTATIONS.get(key)
+        if expires_at is not None:
+            return (
+                f"An update is already in progress for this cluster. "
+                f"Wait for it to finish (a stale lock clears after {_MUTATION_TTL_SECONDS // 60} minutes)."
+            )
+        _ACTIVE_MUTATIONS[key] = now + _MUTATION_TTL_SECONDS
+    return None
+
+
+def _release_mutation(key: str) -> None:
+    with _MUTATION_LOCK:
+        _ACTIVE_MUTATIONS.pop(key, None)
+
+
+_MUTATION_TTL_SECONDS = 900
+
+
+def _inflight_update_message(eks: Any, cluster_name: str) -> Optional[str]:
+    """Return a refusal if AWS already has an update running for this cluster.
+
+    The process-local slot above only stops two starts colliding within the same
+    instant. A click ten seconds later needs this: EKS will reject a second update
+    while one runs, but its error does not always say why, and by then the caller
+    has already been told the first one started.
+    """
+    try:
+        update_ids = eks.list_updates(name=cluster_name).get("updateIds", []) or []
+    except Exception:
+        # A read failure must not block an update the user legitimately asked for.
+        return None
+    for uid in update_ids[:10]:
+        try:
+            update = eks.describe_update(clusterName=cluster_name, updateId=uid).get("update", {})
+        except Exception:
+            continue
+        if str(update.get("status") or "").lower() == "inprogress":
+            kind = update.get("type") or "update"
+            return (
+                f"An EKS {kind} is already in progress for this cluster "
+                f"(update {uid}). Wait for it to finish."
+            )
+    return None
 _LAST_BOTO3_CLIENT = boto3.client
 _BOTO_PATCH_LOCK = threading.Lock()
 _BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
@@ -464,23 +532,73 @@ async def get_compatible_aws_addon_version(eks_client, addon_name: str, eks_vers
     except Exception as e:
         return None
 
+def _leading_numeric(text: str) -> str:
+    """Return the leading run of digits and dots, discarding any other suffix."""
+    out = []
+    for ch in text:
+        if ch.isdigit() or ch == '.':
+            out.append(ch)
+        else:
+            break
+    return ''.join(out)
+
+
 def parse_version(version_str: str) -> list:
-    """Parse version string into numeric components for sorting"""
-    # Remove 'v' prefix if present
-    version_str = version_str.lower().replace('v', '')
-    
-    # Handle eksbuild versions
-    if 'eksbuild.' in version_str:
-        version_str = version_str.split('eksbuild.')[0]
-    
+    """Parse a version string into numeric components for sorting.
+
+    Returns four integers ``[major, minor, patch, build]``:
+
+        ``1.31``               -> [1, 31, 0, 0]
+        ``v1.30``              -> [1, 30, 0, 0]
+        ``3.12.2``             -> [3, 12, 2, 0]
+        ``v1.23.3-eksbuild.3`` -> [1, 23, 3, 3]
+
+    A non-numeric suffix (``-eks-534ada4``, ``-rc1``) is discarded rather than
+    poisoning the parse. The build number after ``eksbuild.`` is kept as the
+    fourth component: EKS add-on releases share one ``MAJOR.MINOR.PATCH`` and
+    differ only in build, so dropping it would tie them together again.
+
+    Previously this split on ``.`` without removing the hyphen that precedes
+    ``eksbuild.``, so ``int('9-')`` raised and *every* add-on version collapsed
+    to ``[0, 0, 0, 0]``. Because a stable sort leaves equal keys in input order,
+    the list came back in whatever order the AWS API happened to return it, and
+    the first entry was marked ``isLatest`` -- correct only by accident, since
+    nothing here actually compared the versions.
+    """
+    text = (version_str or '').strip().lower()
+    # Only a single leading 'v', not every 'v' anywhere in the string.
+    if text.startswith('v'):
+        text = text[1:]
+
+    build = 0
+    if 'eksbuild.' in text:
+        before, _, after = text.partition('eksbuild.')
+        digits = []
+        for ch in after:
+            if ch.isdigit():
+                digits.append(ch)
+            else:
+                break
+        if digits:
+            build = int(''.join(digits))
+        text = before
+
+    text = _leading_numeric(text).strip('.')
+
     try:
-        # Split into numeric components
-        parts = version_str.split('.')
-        # Convert to integers and pad with zeros
-        nums = [int(p) for p in parts] + [0] * (4 - len(parts))
-        return nums
+        nums = [int(p) for p in text.split('.') if p]
     except ValueError:
         return [0, 0, 0, 0]
+
+    if not nums:
+        return [0, 0, 0, 0]
+
+    nums = nums[:4]
+    while len(nums) < 4:
+        nums.append(0)
+    if build:
+        nums[3] = build
+    return nums
 
 def _fetch_community_addon_versions(addon_id: str) -> List[Dict[str, Any]]:
     cache_key = f"community:{addon_id}"
@@ -532,9 +650,43 @@ def _fetch_community_addon_versions(addon_id: str) -> List[Dict[str, Any]]:
     return formatted
 
 
-def _get_eks_supported_versions_sync(conn: Any, region: Optional[str] = None) -> Dict[str, Any]:
+def _get_eks_supported_versions_sync(
+    conn: Any,
+    region: Optional[str] = None,
+    *,
+    include_all: bool = False,
+) -> Dict[str, Any]:
+    """Fetch the EKS version catalog.
+
+    Two audiences share this fetcher with different contracts, so they get different
+    cache keys and must not be conflated:
+
+    * ``include_all=False`` (the default) -- "supported versions, newest first".
+      This is what provisioning wants: the create-version picker, the create
+      default, and the AMI resolver. Passing an ``UNSUPPORTED`` version to
+      ``CreateCluster`` fails at AWS, so the picker must never offer one.
+    * ``include_all=True`` -- "every version AWS knows about, including the ones
+      it has stopped supporting". This is what the support-period display wants,
+      because the cluster most in need of a support warning is the one running a
+      version AWS no longer supports, and that version is absent from the default
+      response.
+
+    Verified 2026-12-12 against the live API in us-east-1:
+
+        includeAll unset  ->  6 versions (1.32-1.37)  STANDARD:3 EXTENDED:3 UNSUPPORTED:0
+        includeAll=True   -> 15 versions (1.23-1.37)  STANDARD:3 EXTENDED:3 UNSUPPORTED:9
+
+    The consequence is that the status filter below is a no-op for the default
+    path -- AWS already omits ``UNSUPPORTED`` rows before the filter sees them --
+    so removing the filter would change nothing. ``includeAll`` is the parameter
+    that actually widens the catalog.
+
+    ``latest`` stays correct under both: it is the maximum version, and AWS only
+    ever marks *older* versions unsupported, so the newest version is always a
+    supported one.
+    """
     target_region = region or conn.region or "us-east-1"
-    cache_key = f"eks_versions:{target_region}"
+    cache_key = f"eks_versions:{'all' if include_all else 'supported'}:{target_region}"
     cached = _EKS_META_CACHE.get(cache_key)
     if cached and cached[0] > time.monotonic():
         return cached[1]
@@ -542,13 +694,35 @@ def _get_eks_supported_versions_sync(conn: Any, region: Optional[str] = None) ->
     eks = _pooled_boto_client("eks", conn, region=target_region, config=AWS_FAST_CFG)
 
     items: List[Dict[str, Any]] = []
+    degraded = False
     if hasattr(eks, "describe_cluster_versions"):
         try:
             paginator = eks.get_paginator("describe_cluster_versions")
-            for page in paginator.paginate(clusterType="eks"):
+            paginate_kwargs: Dict[str, Any] = {"clusterType": "eks"}
+            if include_all:
+                paginate_kwargs["includeAll"] = True
+            for page in paginator.paginate(**paginate_kwargs):
                 for cv in page.get("clusterVersions", []):
-                    status = cv.get("status") or cv.get("versionStatus") or ""
-                    if status and status not in {"STANDARD_SUPPORT", "EXTENDED_SUPPORT"}:
+                    # `versionStatus` is the current field; `status` is deprecated
+                    # (AWS docs: "This field is deprecated. Use versionStatus
+                    # instead"). Read the supported one first so a future drop of
+                    # the deprecated field cannot silently empty the catalog.
+                    #
+                    # Verified 2026-12-12 against the live API: the response returns
+                    # UPPER_SNAKE for BOTH fields ('STANDARD_SUPPORT',
+                    # 'EXTENDED_SUPPORT'), so either order works today.
+                    #
+                    # WARNING: the bundled botocore EKS model types
+                    # ClusterVersionInformation.status with a kebab-case enum
+                    # ('standard-support'), and types Update.params as a plain
+                    # string. Both are stale -- the wire returns UPPER_SNAKE for
+                    # status, and DescribeUpdate returns params as a list of
+                    # {type, value} pairs including Version. Do not treat that model
+                    # as a source of truth for values. What the deprecated request
+                    # *filter* accepts was never tested here; the model and the
+                    # response disagree about it, and nothing below depends on it.
+                    status = cv.get("versionStatus") or cv.get("status") or ""
+                    if not include_all and status and status not in {"STANDARD_SUPPORT", "EXTENDED_SUPPORT"}:
                         continue
                     ver = cv.get("clusterVersion")
                     if ver:
@@ -564,9 +738,19 @@ def _get_eks_supported_versions_sync(conn: Any, region: Optional[str] = None) ->
                             }
                         )
         except Exception as exc:
+            # A partially-paged result is worse than no result: it cannot tell a
+            # healthy version from one that fell off the end of a truncated page.
+            # Flag the payload so `classify_version` answers `unknown` on purpose
+            # rather than through the missing-dates path, which is indistinguishable
+            # from a genuinely dateless entry.
+            degraded = True
             logger.warning(f"describe_cluster_versions fallback triggered: {exc}")
 
     if not items:
+        # This fallback rebuilds a version list from add-on compatibility data and
+        # carries no support dates at all, so nothing here can produce a support
+        # period. Mark it degraded for the same reason as a failed page.
+        degraded = True
         av = eks.describe_addon_versions(addonName="vpc-cni")
         seen = set()
         for addon in av.get("addons", []):
@@ -586,12 +770,14 @@ def _get_eks_supported_versions_sync(conn: Any, region: Optional[str] = None) ->
         item["isLatest"] = idx == 0
 
     latest_ver = sorted_items[0]["version"] if sorted_items else ""
-    payload = {
+    payload: Dict[str, Any] = {
         "versions": sorted_items,
         "latest": latest_ver,
         "default": latest_ver,
         "region": target_region,
     }
+    if degraded:
+        payload["degraded"] = True
     _EKS_META_CACHE[cache_key] = (time.monotonic() + 300.0, payload)
     return payload
 
@@ -1198,6 +1384,24 @@ class CommunityAddonInstallRequest(BaseModel):
     valuesYaml: Optional[str] = None
 
 
+class ClusterSupportResponse(BaseModel):
+    """Where a cluster's Kubernetes version sits in its AWS support window.
+
+    Optional on ``ClusterResponse`` with a default, so a payload cached before
+    this field existed still deserialises. ``state`` is ``unknown`` whenever the
+    version cannot be placed -- absent from the catalog, catalog degraded, or a
+    version with no support dates -- which renders as an em dash rather than a
+    claim the data does not support.
+    """
+
+    state: str = "unknown"
+    version: Optional[str] = None
+    endOfStandardSupport: Optional[str] = None
+    endOfExtendedSupport: Optional[str] = None
+    daysToStandardEnd: Optional[int] = None
+    daysToExtendedEnd: Optional[int] = None
+
+
 class ClusterResponse(BaseModel):
     name: str
     status: str
@@ -1210,6 +1414,7 @@ class ClusterResponse(BaseModel):
     createdAt: datetime
     deletedAt: Optional[datetime] = None
     deletedBy: Optional[str] = None  # 'aws-console' or 'tool'
+    support: Optional[ClusterSupportResponse] = None
 
 @app.get("/")
 async def root():
@@ -1797,6 +2002,36 @@ def _list_clusters_sync(
 
     current_time = _utcnow_naive()
 
+    # One catalog fetch for the whole list, not one per cluster. The fetcher caches
+    # per region for 300s, but six threads racing a cold cache would each pay for a
+    # full paginated DescribeClusterVersions. `include_all=True` because the cluster
+    # most in need of a support warning is the one on a version AWS has stopped
+    # supporting, and those rows are absent from the default response.
+    support_catalog: Any = None
+    try:
+        support_catalog = _get_eks_supported_versions_sync(connection, region, include_all=True)
+    except Exception as exc:
+        logger.warning(f"cluster support catalog unavailable, support column will read unknown: {exc}")
+
+    def _support_for(cluster_version: Optional[str]) -> Optional[ClusterSupportResponse]:
+        """Classify one version. Never raises: a support lookup problem must not
+        take the whole cluster list down, so every failure degrades to `None`."""
+        if not cluster_version or support_catalog is None:
+            return None
+        try:
+            classified = eks_support.classify_version(cluster_version, support_catalog)
+        except Exception as exc:
+            logger.warning(f"cluster support classification failed for {cluster_version}: {exc}")
+            return None
+        return ClusterSupportResponse(
+            state=classified.get("state") or eks_support.STATE_UNKNOWN,
+            version=classified.get("version"),
+            endOfStandardSupport=classified.get("endOfStandardSupport"),
+            endOfExtendedSupport=classified.get("endOfExtendedSupport"),
+            daysToStandardEnd=classified.get("daysToStandardEnd"),
+            daysToExtendedEnd=classified.get("daysToExtendedEnd"),
+        )
+
     def _describe_one(cname: str) -> Optional[ClusterResponse]:
         cstate = (
             state_manager.get_cluster_state(x_user_email, cname, org_id=org_id)
@@ -1872,6 +2107,7 @@ def _list_clusters_sync(
                 createdAt=created_at_val,
                 deletedAt=None,
                 deletedBy=None,
+                support=_support_for(cluster_info.get("version")),
             )
         except local_eks.exceptions.ResourceNotFoundException:
             deleted_at = _parse_utc_naive(state.get("deletedAt"))
@@ -1907,6 +2143,10 @@ def _list_clusters_sync(
                 createdAt=_parse_utc_naive(state.get("createdAt")) or current_time,
                 deletedAt=deleted_at,
                 deletedBy=state.get("deletedBy"),
+                # No support state for a deleted cluster. The version here can be
+                # the literal "unknown" placeholder, and a support period computed
+                # for a cluster that no longer exists is noise either way.
+                support=None,
             )
 
     results: List[ClusterResponse] = []
@@ -2950,6 +3190,479 @@ def _create_nodegroup_sync(
     return json.loads(json.dumps(ng, default=str))
 
 
+# ---------------------------------------------------------------------------
+# In-app cluster upgrade
+#
+# One hop per click, labelled with its target. The step list is derived per
+# cluster from live state rather than a fixed sequence, because during and after
+# a control-plane upgrade with node groups still behind, the control plane and
+# the node groups disagree, and a hardcoded order would describe the wrong thing.
+# ---------------------------------------------------------------------------
+
+
+def _next_version_above(current: str, versions: List[str]) -> str:
+    """The lowest version in `versions` strictly newer than `current`.
+
+    An upgrade is one hop, so the plan targets the next version rather than the
+    newest. A cluster that has fallen four minors behind gets 1.34, not 1.37, and
+    clicks again to go further. Returns "" when nothing above exists.
+    """
+    if not current:
+        return ""
+    current_cmp = parse_version(current)
+    candidates = [v for v in versions if v and parse_version(v) > current_cmp]
+    if not candidates:
+        return ""
+    return min(candidates, key=lambda v: parse_version(v))
+
+
+class UpgradeStep(BaseModel):
+    """One unit of work in an upgrade, derived from live state."""
+
+    kind: str                       # control_plane | nodegroup | addon
+    name: str = ""                  # node group or add-on name; label for the control plane
+    nodegroupName: str = ""         # populated for kind="nodegroup"
+    currentVersion: str = ""
+    targetVersion: str = ""
+    status: str = "not_applicable"  # available | in_progress | failed | not_applicable
+    reason: str = ""                # set whenever the step cannot run
+
+
+class UpgradePlanResponse(BaseModel):
+    clusterName: str
+    region: str
+    accountId: str
+    clusterStatus: str
+    currentVersion: str
+    latestVersion: str = ""
+    upgradeAvailable: bool = False
+    steps: List[UpgradeStep] = []
+    # Set when the plan could not be produced. The UI shows it rather than hiding
+    # the control, matching the owner's decision for the rollback case.
+    unavailableReason: str = ""
+
+
+@app.get(
+    "/clusters/{cluster_name}/upgrade-plan",
+    response_model=UpgradePlanResponse,
+    dependencies=[Depends(require_auth_if_configured)],
+)
+async def get_cluster_upgrade_plan(
+    cluster_name: str,
+    request: Request,
+    account_id: Optional[str] = None,
+):
+    """Describe what upgrading this cluster would do, without changing anything.
+
+    This is the read the upgrade button is built from. It does not raise for an
+    unsupported shape: a cluster that cannot be upgraded gets a plan carrying
+    reasons, because a silently missing control is worse than a disabled one with
+    an explanation.
+    """
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:read")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+    return await asyncio.to_thread(_upgrade_plan_sync, connection, cluster_name)
+
+
+def _upgrade_plan_sync(connection: Any, cluster_name: str) -> UpgradePlanResponse:
+    region = getattr(connection, "region", None) or "us-east-1"
+
+    account_id = ""
+    try:
+        sts = _pooled_boto_client("sts", connection, region=region, config=AWS_FAST_CFG)
+        account_id = sts.get_caller_identity().get("Account", "") or ""
+    except Exception:
+        pass
+
+    eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
+    cluster = eks.describe_cluster(name=cluster_name)["cluster"]
+    current = cluster.get("version") or ""
+    status = cluster.get("status") or ""
+
+    plan = UpgradePlanResponse(
+        clusterName=cluster_name,
+        region=region,
+        accountId=account_id,
+        clusterStatus=status,
+        currentVersion=current,
+    )
+
+    if status != "ACTIVE":
+        plan.unavailableReason = f"Cluster is {status or 'UNKNOWN'}; upgrades require an ACTIVE cluster."
+        return plan
+
+    try:
+        supported = _get_eks_supported_versions_sync(connection, region)
+    except Exception as exc:
+        plan.unavailableReason = f"Could not read the EKS version catalog: {exc}"
+        return plan
+
+    latest = supported.get("latest") or ""
+    plan.latestVersion = latest
+    if not latest:
+        plan.unavailableReason = "No supported target version could be determined."
+        return plan
+
+    if current and parse_version(latest) <= parse_version(current):
+        plan.unavailableReason = "This cluster is already on the latest supported version."
+        return plan
+
+    # One hop per click, so the target is the NEXT version above the cluster's, not
+    # the newest available. Offering `latest` would put a four-minor jump on a button
+    # for a cluster that has fallen behind, and AWS's own documentation is silent on
+    # whether a control plane may skip minor versions -- rollback is explicitly one
+    # minor version, upgrade is not stated either way. Targeting the next version is
+    # correct under both readings and is what "one hop" means.
+    catalog = [v.get("version") for v in supported.get("versions", []) if v.get("version")]
+    target = _next_version_above(current, catalog) or latest
+
+    plan.upgradeAvailable = True
+    plan.steps.append(UpgradeStep(
+        kind="control_plane",
+        name="Control plane",
+        currentVersion=current,
+        targetVersion=target,
+        status="available",
+    ))
+
+    # Node groups legitimately lag the control plane -- kubelet may sit up to three
+    # minor versions behind on 1.28+ -- so only groups actually behind the target
+    # are listed. A group already at the target is not a step.
+    #
+    # A group that cannot take a version change is listed as not_applicable with its
+    # reason rather than omitted. Omitting it would make the plan claim the fleet is
+    # current when the group is in fact behind, which is worse than showing work the
+    # upgrade path will refuse.
+    try:
+        group_names = eks.list_nodegroups(clusterName=cluster_name).get("nodegroups", []) or []
+    except Exception:
+        group_names = []
+
+    for ng_name in group_names:
+        try:
+            ng = eks.describe_nodegroup(clusterName=cluster_name, nodegroupName=ng_name)["nodegroup"]
+        except Exception:
+            continue
+        ng_version = ng.get("version") or ""
+        behind = bool(ng_version) and parse_version(ng_version) < parse_version(target)
+        if not behind:
+            continue
+
+        lt = ng.get("launchTemplate") or {}
+        uses_lt = bool(lt.get("id") or lt.get("name"))
+        ng_status = ng.get("status") or ""
+        if uses_lt:
+            plan.steps.append(UpgradeStep(
+                kind="nodegroup",
+                name=ng_name,
+                nodegroupName=ng_name,
+                currentVersion=ng_version,
+                targetVersion=target,
+                status="not_applicable",
+                reason="Deployed with a launch template; update the template's version instead.",
+            ))
+            continue
+        if ng_status and ng_status not in ("ACTIVE", "DEGRADED", "CREATE_FAILED", "UPDATE_FAILED"):
+            plan.steps.append(UpgradeStep(
+                kind="nodegroup",
+                name=ng_name,
+                nodegroupName=ng_name,
+                currentVersion=ng_version,
+                targetVersion=target,
+                status="not_applicable",
+                reason=f"Node group is {ng_status}; wait for it to settle.",
+            ))
+            continue
+        if behind:
+            plan.steps.append(UpgradeStep(
+                kind="nodegroup",
+                name=ng_name,
+                nodegroupName=ng_name,
+                currentVersion=ng_version,
+                targetVersion=target,
+                status="available",
+            ))
+
+    # Add-ons are the third step, and the only one AWS never rolls back. They are
+    # listed with an empty target rather than a guessed version: AWS resolves the
+    # latest compatible version when `addonVersion` is absent, and inventing one
+    # here would put a pin on the plan that the update does not actually use.
+    try:
+        addon_names = eks.list_addons(clusterName=cluster_name).get("addons", []) or []
+    except Exception:
+        addon_names = []
+
+    for addon_name in addon_names:
+        try:
+            addon = eks.describe_addon(clusterName=cluster_name, addonName=addon_name)["addon"]
+        except Exception:
+            continue
+        plan.steps.append(UpgradeStep(
+            kind="addon",
+            name=addon_name,
+            currentVersion=addon.get("addonVersion") or "",
+            targetVersion="",
+            status="available",
+            reason="AWS resolves the latest version compatible with the cluster.",
+        ))
+
+    return plan
+
+
+class ClusterUpgradeRequest(BaseModel):
+    """One hop. `targetVersion` is required so a stale UI cannot upgrade to
+    something other than what the button said it would."""
+
+    targetVersion: str
+    force: bool = False
+
+
+class ClusterUpgradeResponse(BaseModel):
+    clusterName: str
+    fromVersion: str
+    toVersion: str
+    updateId: str = ""
+    status: str = ""
+    forced: bool = False
+
+
+def _record_mutation(
+    *,
+    org_id: Optional[str],
+    user_email: str,
+    account_id: str,
+    region: str,
+    cluster_name: str,
+    mutation_type: str,
+    from_version: str,
+    to_version: str,
+    aws_update_id: str = "",
+    status: str = "initiated",
+    detail: str = "",
+) -> str:
+    """Write ONE audit row before the AWS call and return its id.
+
+    The row is written before the call so a mutation that lands at AWS but fails
+    afterwards is still attributable, then updated in place by
+    `_update_mutation_status` when the outcome is known. Returning the id is what
+    makes that possible; an earlier version appended a second row on success
+    instead, so one upgrade produced two records for a single mutation.
+
+    Never raises: losing the audit row must not lose the operation the user asked
+    for, but it is logged loudly when it happens. Returns "" on failure.
+    """
+    row_id = f"mut_{uuid.uuid4().hex}"
+    try:
+        with get_db().session_scope() as session:
+            session.add(ClusterMutationRecord(
+                id=row_id,
+                org_id=org_id,
+                user_email=user_email,
+                account_id=account_id,
+                region=region,
+                cluster_name=cluster_name,
+                mutation_type=mutation_type,
+                from_version=from_version or "",
+                to_version=to_version or "",
+                aws_update_id=aws_update_id or "",
+                status=status,
+                detail=detail or "",
+            ))
+        return row_id
+    except Exception as exc:
+        logger.error(f"cluster mutation audit write failed for {cluster_name}: {exc}")
+        return ""
+
+
+def _update_mutation_status(update_id: str, status: str, detail: str = "") -> None:
+    try:
+        with get_db().session_scope() as session:
+            row = session.get(ClusterMutationRecord, update_id)
+            if row is None:
+                return
+            row.status = status
+            if detail:
+                row.detail = detail
+    except Exception as exc:
+        logger.error(f"cluster mutation status update failed for {update_id}: {exc}")
+
+
+@app.post(
+    "/clusters/{cluster_name}/upgrade",
+    response_model=ClusterUpgradeResponse,
+    dependencies=[Depends(require_auth_if_configured)],
+)
+async def upgrade_cluster_version(
+    cluster_name: str,
+    payload: ClusterUpgradeRequest,
+    request: Request,
+    account_id: Optional[str] = None,
+):
+    """Upgrade one hop of the control plane.
+
+    The target is caller-supplied and re-validated server-side against the live
+    cluster and the supported catalog, so a button rendered from a stale plan
+    cannot move a cluster somewhere it should not go.
+    """
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:write")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+    return await asyncio.to_thread(
+        _upgrade_cluster_sync,
+        connection,
+        cluster_name,
+        payload,
+        tenant.user_email,
+        tenant.org_id,
+    )
+
+
+def _upgrade_cluster_sync(
+    connection: Any,
+    cluster_name: str,
+    payload: ClusterUpgradeRequest,
+    user_email: str,
+    org_id: Optional[str],
+) -> ClusterUpgradeResponse:
+    region = getattr(connection, "region", None) or "us-east-1"
+    target = (payload.targetVersion or "").strip()
+    if not target:
+        raise HTTPException(status_code=400, detail="targetVersion is required.")
+
+    eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
+    cluster = eks.describe_cluster(name=cluster_name)["cluster"]
+    current = cluster.get("version") or ""
+
+    if cluster.get("status") != "ACTIVE":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cluster is {cluster.get('status') or 'UNKNOWN'}; it must be ACTIVE to upgrade.",
+        )
+
+    supported = _get_eks_supported_versions_sync(connection, region)
+    allowed = {v.get("version") for v in supported.get("versions", []) if v.get("version")}
+    if target not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{target} is not a supported EKS version. Supported: {', '.join(sorted(allowed))}.",
+        )
+
+    if parse_version(target) <= parse_version(current):
+        raise HTTPException(
+            status_code=400,
+            detail=f"{target} is not newer than the cluster's current version {current}. "
+                   f"Rollback is a separate operation.",
+        )
+
+    account_id = ""
+    try:
+        sts = _pooled_boto_client("sts", connection, region=region, config=AWS_FAST_CFG)
+        account_id = sts.get_caller_identity().get("Account", "") or ""
+    except Exception:
+        pass
+
+    # Two guards before anything is written. The slot stops a double-submit
+    # colliding; the in-flight check stops a click that arrives after the first
+    # update has already started and AWS would reject it opaquely.
+    slot_key = f"{cluster_name}:control_plane"
+    conflict = _claim_mutation(slot_key)
+    if conflict:
+        raise HTTPException(status_code=409, detail=conflict)
+    inflight = _inflight_update_message(eks, cluster_name)
+    if inflight:
+        _release_mutation(slot_key)
+        raise HTTPException(status_code=409, detail=inflight)
+
+    # One row per mutation, written before the AWS call and updated in place once
+    # the outcome is known. If the call lands at AWS and everything after it fails,
+    # the attempt is still on the record with the actor and the version pair.
+    mutation_row_id = _record_mutation(
+        org_id=org_id,
+        user_email=user_email,
+        account_id=account_id,
+        region=region,
+        cluster_name=cluster_name,
+        mutation_type="cluster_upgrade",
+        from_version=current,
+        to_version=target,
+        status="initiated",
+        detail="forced" if payload.force else "",
+    )
+
+    kwargs: Dict[str, Any] = {"name": cluster_name, "version": target}
+    if payload.force:
+        kwargs["force"] = True
+
+    try:
+        resp = eks.update_cluster_version(**kwargs)
+    except Exception as exc:
+        _release_mutation(slot_key)
+        if mutation_row_id:
+            _update_mutation_status(mutation_row_id, "failed", str(exc))
+        raise HTTPException(status_code=400, detail=f"Upgrade failed: {exc}")
+
+    # Released here rather than held for the update's duration. The slot covers
+    # the race between two simultaneous starts; "an update is already running" is
+    # the in-flight check's job, and holding the slot would block legitimate work
+    # for the whole TTL after a successful start.
+    _release_mutation(slot_key)
+
+    update = resp.get("update") or {}
+    update_id = update.get("id") or ""
+    # Fill the row written above rather than appending a second one.
+    if mutation_row_id:
+        _update_mutation_status(
+            mutation_row_id, "initiated",
+            f"aws update {update_id} {update.get('status') or ''}".strip(),
+        )
+        try:
+            with get_db().session_scope() as session:
+                row = session.get(ClusterMutationRecord, mutation_row_id)
+                if row is not None:
+                    row.aws_update_id = update_id
+        except Exception as exc:
+            logger.error(f"cluster mutation update-id write failed: {exc}")
+    invalidate_cluster_list_cache(user_email, org_id=org_id)
+
+    return ClusterUpgradeResponse(
+        clusterName=cluster_name,
+        fromVersion=current,
+        toVersion=target,
+        updateId=update_id,
+        status=update.get("status") or "",
+        forced=bool(payload.force),
+    )
+
+
+@app.get(
+    "/clusters/{cluster_name}/upgrade-status",
+    dependencies=[Depends(require_auth_if_configured)],
+)
+async def get_cluster_upgrade_status(
+    cluster_name: str,
+    request: Request,
+    update_id: str,
+    account_id: Optional[str] = None,
+):
+    """Poll one AWS update. Status comes from AWS, not from Tesserak state, so a
+    backend restart does not lose the answer."""
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:read")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+
+    region = getattr(connection, "region", None) or "us-east-1"
+
+    def _read() -> Dict[str, Any]:
+        eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
+        return eks.describe_update(clusterName=cluster_name, updateId=update_id)
+
+    try:
+        return await asyncio.to_thread(_read)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not read update {update_id}: {exc}")
+
+
 @app.post("/clusters/{cluster_name}/nodegroups", dependencies=[Depends(require_auth_if_configured)])
 async def create_cluster_nodegroup(
     cluster_name: str,
@@ -3075,6 +3788,759 @@ def _build_nodegroup_config_update(current: Dict[str, Any], payload: NodeGroupUp
             kwargs["nodeRepairConfig"] = {"enabled": bool(payload.nodeRepairEnabled)}
 
     return kwargs
+
+
+class NodeGroupUpgradeRequest(BaseModel):
+    """One node group version update.
+
+    `targetVersion` is optional. Omitting it asks EKS to refresh the node group to
+    the latest AMI of its *current* Kubernetes version, which is a different
+    operation from a version change and is what AWS does when `version` is absent.
+    Tesserak only sends `version` when the caller named one.
+    """
+
+    targetVersion: Optional[str] = None
+    force: bool = False
+
+
+class NodeGroupUpgradeResponse(BaseModel):
+    clusterName: str
+    nodegroupName: str
+    fromVersion: str
+    toVersion: str
+    updateId: str = ""
+    status: str = ""
+    forced: bool = False
+
+
+def _upgrade_nodegroup_sync(
+    connection: Any,
+    cluster_name: str,
+    nodegroup_name: str,
+    payload: NodeGroupUpgradeRequest,
+    user_email: str,
+    org_id: Optional[str],
+) -> NodeGroupUpgradeResponse:
+    region = getattr(connection, "region", None) or "us-east-1"
+    eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
+
+    cluster = eks.describe_cluster(name=cluster_name)["cluster"]
+    if cluster.get("status") != "ACTIVE":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cluster is {cluster.get('status') or 'UNKNOWN'}; it must be ACTIVE to upgrade a node group.",
+        )
+
+    ng = eks.describe_nodegroup(clusterName=cluster_name, nodegroupName=nodegroup_name)["nodegroup"]
+    current = ng.get("version") or ""
+    ng_status = ng.get("status") or ""
+
+    # A node group mid-update cannot take another. Starting one would either be
+    # rejected by AWS or, worse, accepted and race the in-flight rollout.
+    if ng_status not in ("ACTIVE", "DEGRADED", "CREATE_FAILED", "UPDATE_FAILED"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Node group is {ng_status or 'UNKNOWN'}; wait for it to settle before updating.",
+        )
+
+    target = (payload.targetVersion or "").strip()
+    launch_template = ng.get("launchTemplate") or {}
+    uses_launch_template = bool(launch_template.get("id") or launch_template.get("name"))
+
+    if target:
+        cluster_version = cluster.get("version") or ""
+        if cluster_version and parse_version(target) < parse_version(cluster_version):
+            # This is the case where a rollback would want a downgrade. AWS refuses
+            # it outright, and the design's answer is to create a replacement node
+            # group instead. Saying so is more useful than letting AWS error.
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{target} is older than the cluster's {cluster_version}. EKS does not "
+                    f"allow a node group to be rolled back to an earlier Kubernetes version. "
+                    f"Create a new node group at {target} and remove this one."
+                ),
+            )
+
+        # AWS: "If you specify launchTemplate, and your launch template uses a custom
+        # AMI, then don't specify version, or the node group update will fail."
+        # A launch-template group can still take a version when the template points
+        # at the EKS-optimised AMI, but that cannot be determined read-only here, so
+        # the safe reading is to refuse and name the cause rather than send a call
+        # AWS will reject with an opaque error.
+        if uses_launch_template:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Node group '{nodegroup_name}' was deployed with a launch template. "
+                    f"EKS only accepts a Kubernetes version change for such a group when "
+                    f"the template uses the EKS-optimised AMI, which cannot be verified "
+                    f"read-only. Update the launch template's version instead."
+                ),
+            )
+    elif not current:
+        raise HTTPException(
+            status_code=400,
+            detail="The node group reports no Kubernetes version, so no target can be derived.",
+        )
+
+    account_id = ""
+    try:
+        sts = _pooled_boto_client("sts", connection, region=region, config=AWS_FAST_CFG)
+        account_id = sts.get_caller_identity().get("Account", "") or ""
+    except Exception:
+        pass
+
+    slot_key = f"{cluster_name}:nodegroup:{nodegroup_name}"
+    conflict = _claim_mutation(slot_key)
+    if conflict:
+        raise HTTPException(status_code=409, detail=conflict)
+
+    mutation_row_id = _record_mutation(
+        org_id=org_id,
+        user_email=user_email,
+        account_id=account_id,
+        region=region,
+        cluster_name=cluster_name,
+        mutation_type="nodegroup_upgrade",
+        from_version=current,
+        to_version=target or current,
+        status="initiated",
+        detail=("forced" if payload.force else "") + ("; ami refresh" if not target else ""),
+    )
+
+    kwargs: Dict[str, Any] = {"clusterName": cluster_name, "nodegroupName": nodegroup_name}
+    if target:
+        kwargs["version"] = target
+    if payload.force:
+        kwargs["force"] = True
+
+    try:
+        resp = eks.update_nodegroup_version(**kwargs)
+    except Exception as exc:
+        _release_mutation(slot_key)
+        if mutation_row_id:
+            _update_mutation_status(mutation_row_id, "failed", str(exc))
+        raise HTTPException(status_code=400, detail=f"Node group update failed: {exc}")
+
+    _release_mutation(slot_key)
+
+    update = resp.get("update") or {}
+    update_id = update.get("id") or ""
+    if mutation_row_id:
+        _update_mutation_status(
+            mutation_row_id, "initiated",
+            f"aws update {update_id} {update.get('status') or ''}".strip(),
+        )
+        try:
+            with get_db().session_scope() as session:
+                row = session.get(ClusterMutationRecord, mutation_row_id)
+                if row is not None:
+                    row.aws_update_id = update_id
+        except Exception as exc:
+            logger.error(f"node group mutation update-id write failed: {exc}")
+
+    invalidate_cluster_list_cache(user_email, org_id=org_id)
+
+    return NodeGroupUpgradeResponse(
+        clusterName=cluster_name,
+        nodegroupName=nodegroup_name,
+        fromVersion=current,
+        toVersion=target or current,
+        updateId=update_id,
+        status=update.get("status") or "",
+        forced=bool(payload.force),
+    )
+
+
+class RollbackPlanResponse(BaseModel):
+    clusterName: str
+    region: str
+    clusterStatus: str
+    currentVersion: str
+    rollbackTarget: str = ""
+    eligible: bool = False
+    # Why it is not eligible. The UI shows this rather than hiding the control.
+    reason: str = ""
+    # Node groups that must be replaced before the control plane can move.
+    nodeGroupsToReplace: List[str] = []
+    # True when the upgrade policy must become EXTENDED before the rollback.
+    needsExtendedPolicy: bool = False
+    currentPolicy: str = ""
+
+
+ROLLBACK_WINDOW_DAYS = 7
+
+
+def _rollback_plan_sync(connection: Any, cluster_name: str) -> RollbackPlanResponse:
+    """Decide whether a rollback is possible and what it would take.
+
+    Every check here mirrors a prerequisite AWS enforces. The point is to refuse
+    early with a reason rather than to send a call AWS rejects with an error that
+    does not explain itself.
+    """
+    region = getattr(connection, "region", None) or "us-east-1"
+    eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
+    cluster = eks.describe_cluster(name=cluster_name)["cluster"]
+    current = cluster.get("version") or ""
+    status = cluster.get("status") or ""
+
+    plan = RollbackPlanResponse(
+        clusterName=cluster_name,
+        region=region,
+        clusterStatus=status,
+        currentVersion=current,
+    )
+
+    if status != "ACTIVE":
+        plan.reason = f"Cluster is {status or 'UNKNOWN'}; a rollback requires an ACTIVE cluster."
+        return plan
+
+    if not current:
+        plan.reason = "The cluster reports no Kubernetes version."
+        return plan
+
+    policy = (cluster.get("upgradePolicy") or {}).get("supportType") or ""
+    plan.currentPolicy = policy
+
+    # One minor version back, and only to a version EKS still supports.
+    supported = _get_eks_supported_versions_sync(connection, region, include_all=True)
+    versions = [v.get("version") for v in supported.get("versions", []) if v.get("version")]
+    if not versions:
+        plan.reason = "The EKS version catalog could not be read."
+        return plan
+
+    below = sorted(
+        [v for v in versions if parse_version(v) < parse_version(current)],
+        key=lambda v: parse_version(v),
+        reverse=True,
+    )
+    if not below:
+        plan.reason = f"{current} is the lowest version EKS offers; there is nothing to roll back to."
+        return plan
+
+    # The immediate predecessor, but it must still be a version EKS supports.
+    # `include_all=True` puts unsupported rows in the catalog, so membership here
+    # does not by itself mean the target is usable.
+    target = below[0]
+    supported_now = {
+        v.get("version")
+        for v in supported.get("versions", [])
+        if v.get("version") and str(v.get("status") or "").upper() != "UNSUPPORTED"
+    }
+    if target not in supported_now:
+        plan.reason = (
+            f"The previous version {target} is no longer supported by EKS, so it cannot be "
+            f"a rollback target."
+        )
+        return plan
+
+    # Held in a local until every prerequisite has passed. Assigning it here would
+    # leave an ineligible plan carrying a target that looks actionable.
+    rollback_target = target
+
+    # AWS: a cluster created at its current version cannot be rolled back. Tesserak
+    # cannot see creation means, so the testable proxy is whether AWS holds any
+    # update record for this cluster at all.
+    try:
+        update_ids = eks.list_updates(name=cluster_name).get("updateIds", []) or []
+    except Exception:
+        update_ids = []
+
+    recent_upgrade = None
+    for uid in update_ids[:20]:
+        try:
+            update = eks.describe_update(clusterName=cluster_name, updateId=uid).get("update", {})
+        except Exception:
+            continue
+        if str(update.get("type") or "") != "VersionUpgrade":
+            continue
+        recent_upgrade = update
+        break
+
+    if recent_upgrade is None and not update_ids:
+        plan.reason = (
+            "AWS holds no update record for this cluster, which means it was created at its "
+            "current version and has never been upgraded in place. Clusters created at their "
+            "current version cannot be rolled back."
+        )
+        return plan
+
+    # The 7-day window runs from the upgrade COMPLETING. AWS publishes no completion
+    # timestamp, so Tesserak falls back to its own record of the upgrade it performed
+    # and, failing that, to the update's creation time — which is an upper bound, not
+    # the real anchor. That is stated rather than hidden.
+    window_note = ""
+    anchor = None
+    try:
+        with get_db().session_scope() as session:
+            rows = (
+                session.query(ClusterMutationRecord)
+                .filter(ClusterMutationRecord.cluster_name == cluster_name)
+                .filter(ClusterMutationRecord.mutation_type == "cluster_upgrade")
+                .filter(ClusterMutationRecord.status == "initiated")
+                .order_by(ClusterMutationRecord.created_at.desc())
+                .limit(1)
+                .all()
+            )
+            if rows:
+                anchor = rows[0].created_at
+                window_note = " (from the upgrade Tesserak performed)"
+    except Exception:
+        anchor = None
+
+    if anchor is None:
+        created = recent_upgrade.get("createdAt") if recent_upgrade else None
+        if created:
+            try:
+                anchor = datetime.fromtimestamp(float(created), tz=timezone.utc).replace(tzinfo=None)
+                window_note = (
+                    " (estimated from the update's creation time; AWS publishes no completion "
+                    "timestamp, so the real window may be shorter)"
+                )
+            except Exception:
+                anchor = None
+
+    if anchor is not None:
+        age_days = (_utcnow_naive() - anchor).total_seconds() / 86400.0
+        if age_days > ROLLBACK_WINDOW_DAYS:
+            plan.reason = (
+                f"The last in-place upgrade was {int(age_days)} days ago. The rollback window "
+                f"is {ROLLBACK_WINDOW_DAYS} days from the upgrade completing."
+            )
+            return plan
+
+    # Extended-support targets need the EXTENDED policy, and flipping it is a
+    # separate, consented step rather than a side effect of rolling back.
+    target_entry = next(
+        (v for v in supported.get("versions", []) if v.get("version") == target), {}
+    )
+    if str(target_entry.get("status") or "").upper() == "EXTENDED_SUPPORT" and policy != "EXTENDED":
+        plan.needsExtendedPolicy = True
+
+    # Node groups must be replaced before the control plane moves, or kubelet ends
+    # up newer than the API server. EKS cannot downgrade a node group, so the
+    # replacement is a new node group rather than a version change.
+    try:
+        group_names = eks.list_nodegroups(clusterName=cluster_name).get("nodegroups", []) or []
+    except Exception:
+        group_names = []
+
+    for ng_name in group_names:
+        try:
+            ng = eks.describe_nodegroup(clusterName=cluster_name, nodegroupName=ng_name)["nodegroup"]
+        except Exception:
+            continue
+        ng_version = ng.get("version") or ""
+        if ng_version and parse_version(ng_version) > parse_version(target):
+            plan.nodeGroupsToReplace.append(ng_name)
+
+    # Only now, with every AWS prerequisite checked, is the plan eligible. Setting
+    # these earlier would let a plan carry both a target and a reason, and the UI
+    # would render a button and an explanation of why the button cannot be pressed.
+    plan.rollbackTarget = rollback_target
+    plan.eligible = True
+    return plan
+
+
+@app.get(
+    "/clusters/{cluster_name}/rollback-plan",
+    response_model=RollbackPlanResponse,
+    dependencies=[Depends(require_auth_if_configured)],
+)
+async def get_cluster_rollback_plan(
+    cluster_name: str,
+    request: Request,
+    account_id: Optional[str] = None,
+):
+    """Whether a rollback is possible, and what it takes. Always answers.
+
+    Per the owner's decision, an ineligible cluster gets the reason rather than a
+    hidden control — hiding it would make the capability invisible at the moment
+    someone most needs to know why it is gone.
+    """
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:read")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+    return await asyncio.to_thread(_rollback_plan_sync, connection, cluster_name)
+
+
+class ClusterRollbackRequest(BaseModel):
+    """Start a control-plane rollback.
+
+    `confirmNodeGroupsReplaced` is required and must be true. A control plane at
+    the older version with node groups still newer breaks the kubelet skew rule,
+    and EKS cannot downgrade a node group — the only remedy is a replacement, which
+    the operator has to perform. Requiring an explicit confirmation is what stops
+    Tesserak starting a rollback that leaves the cluster in that state.
+    """
+
+    confirmNodeGroupsReplaced: bool = False
+
+
+class ClusterRollbackResponse(BaseModel):
+    clusterName: str
+    fromVersion: str
+    toVersion: str
+    updateId: str = ""
+    status: str = ""
+    nodeGroupsToReplace: List[str] = []
+
+
+def _rollback_cluster_sync(
+    connection: Any,
+    cluster_name: str,
+    payload: ClusterRollbackRequest,
+    user_email: str,
+    org_id: Optional[str],
+) -> ClusterRollbackResponse:
+    region = getattr(connection, "region", None) or "us-east-1"
+    plan = _rollback_plan_sync(connection, cluster_name)
+
+    if not plan.eligible:
+        raise HTTPException(status_code=409, detail=plan.reason or "This cluster cannot be rolled back.")
+
+    if plan.nodeGroupsToReplace and not payload.confirmNodeGroupsReplaced:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Node group(s) {', '.join(plan.nodeGroupsToReplace)} are on a newer version "
+                f"than the rollback target {plan.rollbackTarget}. EKS cannot downgrade a node "
+                f"group; create a replacement at {plan.rollbackTarget}, drain and remove the "
+                f"old ones, then confirm. Rolling the control plane back first would leave "
+                f"kubelet newer than the API server."
+            ),
+        )
+
+    eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
+
+    slot_key = f"{cluster_name}:rollback"
+    conflict = _claim_mutation(slot_key)
+    if conflict:
+        raise HTTPException(status_code=409, detail=conflict)
+    inflight = _inflight_update_message(eks, cluster_name)
+    if inflight:
+        _release_mutation(slot_key)
+        raise HTTPException(status_code=409, detail=inflight)
+
+    account_id = ""
+    try:
+        sts = _pooled_boto_client("sts", connection, region=region, config=AWS_FAST_CFG)
+        account_id = sts.get_caller_identity().get("Account", "") or ""
+    except Exception:
+        pass
+
+    mutation_row_id = _record_mutation(
+        org_id=org_id,
+        user_email=user_email,
+        account_id=account_id,
+        region=region,
+        cluster_name=cluster_name,
+        mutation_type="rollback",
+        from_version=plan.currentVersion,
+        to_version=plan.rollbackTarget,
+        status="initiated",
+        detail=f"nodeGroupsToReplace={','.join(plan.nodeGroupsToReplace) or 'none'}",
+    )
+
+    try:
+        resp = eks.update_cluster_version(
+            name=cluster_name,
+            version=plan.rollbackTarget,
+            rollbackConfig={"timeoutMinutes": 30},
+        )
+    except Exception as exc:
+        _release_mutation(slot_key)
+        if mutation_row_id:
+            _update_mutation_status(mutation_row_id, "failed", str(exc))
+        raise HTTPException(status_code=400, detail=f"Rollback failed: {exc}")
+
+    _release_mutation(slot_key)
+    update = resp.get("update") or {}
+    update_id = update.get("id") or ""
+    if mutation_row_id:
+        _update_mutation_status(
+            mutation_row_id, "initiated",
+            f"aws update {update_id} {update.get('status') or ''}".strip(),
+        )
+        try:
+            with get_db().session_scope() as session:
+                row = session.get(ClusterMutationRecord, mutation_row_id)
+                if row is not None:
+                    row.aws_update_id = update_id
+        except Exception as exc:
+            logger.error(f"rollback mutation update-id write failed: {exc}")
+
+    invalidate_cluster_list_cache(user_email, org_id=org_id)
+
+    return ClusterRollbackResponse(
+        clusterName=cluster_name,
+        fromVersion=plan.currentVersion,
+        toVersion=plan.rollbackTarget,
+        updateId=update_id,
+        status=update.get("status") or "",
+        nodeGroupsToReplace=plan.nodeGroupsToReplace,
+    )
+
+
+@app.post(
+    "/clusters/{cluster_name}/rollback",
+    response_model=ClusterRollbackResponse,
+    dependencies=[Depends(require_auth_if_configured)],
+)
+async def rollback_cluster_version(
+    cluster_name: str,
+    payload: ClusterRollbackRequest,
+    request: Request,
+    account_id: Optional[str] = None,
+):
+    """Roll the control plane back one minor version.
+
+    Same `UpdateClusterVersion` call as an upgrade, with a `rollbackConfig`. The
+    guards are the plan's, re-checked at execution so a stale plan cannot start a
+    rollback AWS will refuse.
+    """
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:write")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+    return await asyncio.to_thread(
+        _rollback_cluster_sync,
+        connection,
+        cluster_name,
+        payload,
+        tenant.user_email,
+        tenant.org_id,
+    )
+
+
+class AddonUpgradeRequest(BaseModel):
+    """Update one EKS add-on.
+
+    `resolveConflicts` defaults to `PRESERVE`: an add-on upgrade that silently
+    overwrites a customer's configuration is a change they did not ask for and may
+    not be able to undo. `OVERWRITE` is opt-in and must be named by the caller.
+    """
+
+    addonName: str
+    addonVersion: Optional[str] = None
+    resolveConflicts: str = "PRESERVE"
+
+
+class AddonUpgradeResponse(BaseModel):
+    clusterName: str
+    addonName: str
+    fromVersion: str
+    toVersion: str
+    updateId: str = ""
+    status: str = ""
+    resolveConflicts: str = ""
+
+
+_ADDON_CONFLICT_MODES = {"OVERWRITE", "NONE", "PRESERVE"}
+
+
+def _upgrade_addon_sync(
+    connection: Any,
+    cluster_name: str,
+    payload: AddonUpgradeRequest,
+    user_email: str,
+    org_id: Optional[str],
+) -> AddonUpgradeResponse:
+    region = getattr(connection, "region", None) or "us-east-1"
+
+    mode = (payload.resolveConflicts or "PRESERVE").strip().upper()
+    if mode not in _ADDON_CONFLICT_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"resolveConflicts must be one of {sorted(_ADDON_CONFLICT_MODES)}.",
+        )
+
+    addon_name = (payload.addonName or "").strip()
+    if not addon_name:
+        raise HTTPException(status_code=400, detail="addonName is required.")
+
+    eks = _pooled_boto_client("eks", connection, region=region, config=AWS_FAST_CFG)
+
+    cluster = eks.describe_cluster(name=cluster_name)["cluster"]
+    if cluster.get("status") != "ACTIVE":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cluster is {cluster.get('status') or 'UNKNOWN'}; it must be ACTIVE to update an add-on.",
+        )
+
+    try:
+        addon = eks.describe_addon(clusterName=cluster_name, addonName=addon_name)["addon"]
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=f"Add-on {addon_name} not found: {exc}")
+
+    from_version = addon.get("addonVersion") or ""
+
+    # Resolving to the latest compatible version is what AWS does when
+    # `addonVersion` is absent, and it is the right default for "upgrade this
+    # add-on" — pinning a version the caller guessed would defeat it. When a
+    # version is named it is checked against the add-on's own compatibility list
+    # for the cluster's Kubernetes version, because an incompatible pair is
+    # rejected by EKS with an error that does not say why.
+    target_version = (payload.addonVersion or "").strip()
+    cluster_version = cluster.get("version") or ""
+    if target_version and cluster_version:
+        try:
+            available = eks.describe_addon_versions(addonName=addon_name).get("addons", [])
+            compatible: set = set()
+            for entry in available:
+                for ver in entry.get("addonVersions", []):
+                    for compat in ver.get("compatibilities", []):
+                        if compat.get("defaultVersion") or compat.get("compatibleAt") == cluster_version:
+                            compatible.add(ver.get("addonVersion"))
+            if compatible and target_version not in compatible:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"{addon_name} {target_version} is not compatible with cluster version "
+                        f"{cluster_version}. Compatible versions include: "
+                        f"{', '.join(sorted(compatible)[:6])}."
+                    ),
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            # A compatibility lookup failure must not block the update; EKS will
+            # reject an genuinely incompatible pair itself.
+            pass
+
+    account_id = ""
+    try:
+        sts = _pooled_boto_client("sts", connection, region=region, config=AWS_FAST_CFG)
+        account_id = sts.get_caller_identity().get("Account", "") or ""
+    except Exception:
+        pass
+
+    slot_key = f"{cluster_name}:addon:{addon_name}"
+    conflict = _claim_mutation(slot_key)
+    if conflict:
+        raise HTTPException(status_code=409, detail=conflict)
+
+    mutation_row_id = _record_mutation(
+        org_id=org_id,
+        user_email=user_email,
+        account_id=account_id,
+        region=region,
+        cluster_name=cluster_name,
+        mutation_type="addon_upgrade",
+        from_version=from_version,
+        to_version=target_version or "(latest compatible)",
+        status="initiated",
+        detail=f"resolveConflicts={mode}",
+    )
+
+    kwargs: Dict[str, Any] = {
+        "clusterName": cluster_name,
+        "addonName": addon_name,
+        "resolveConflicts": mode,
+    }
+    if target_version:
+        kwargs["addonVersion"] = target_version
+
+    try:
+        resp = eks.update_addon(**kwargs)
+    except Exception as exc:
+        _release_mutation(slot_key)
+        if mutation_row_id:
+            _update_mutation_status(mutation_row_id, "failed", str(exc))
+        raise HTTPException(status_code=400, detail=f"Add-on update failed: {exc}")
+
+    _release_mutation(slot_key)
+
+    update = resp.get("update") or {}
+    update_id = update.get("id") or ""
+    if mutation_row_id:
+        _update_mutation_status(
+            mutation_row_id, "initiated",
+            f"aws update {update_id} {update.get('status') or ''}".strip(),
+        )
+        try:
+            with get_db().session_scope() as session:
+                row = session.get(ClusterMutationRecord, mutation_row_id)
+                if row is not None:
+                    row.aws_update_id = update_id
+        except Exception as exc:
+            logger.error(f"addon mutation update-id write failed: {exc}")
+
+    invalidate_cluster_list_cache(user_email, org_id=org_id)
+
+    return AddonUpgradeResponse(
+        clusterName=cluster_name,
+        addonName=addon_name,
+        fromVersion=from_version,
+        toVersion=target_version or "(latest compatible)",
+        updateId=update_id,
+        status=update.get("status") or "",
+        resolveConflicts=mode,
+    )
+
+
+@app.post(
+    "/clusters/{cluster_name}/addons/upgrade",
+    response_model=AddonUpgradeResponse,
+    dependencies=[Depends(require_auth_if_configured)],
+)
+async def upgrade_cluster_addon(
+    cluster_name: str,
+    payload: AddonUpgradeRequest,
+    request: Request,
+    account_id: Optional[str] = None,
+):
+    """Update one EKS add-on.
+
+    Add-ons are the third step of the upgrade sequence and the only one AWS never
+    rolls back — an add-on upgrade has no automatic inverse, so a rollback leaves
+    add-ons where the upgrade put them. That asymmetry is deliberate and is
+    surfaced in the rollback design rather than hidden.
+    """
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:addons")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+    return await asyncio.to_thread(
+        _upgrade_addon_sync,
+        connection,
+        cluster_name,
+        payload,
+        tenant.user_email,
+        tenant.org_id,
+    )
+
+
+@app.post(
+    "/clusters/{cluster_name}/nodegroups/{nodegroup_name}/upgrade",
+    response_model=NodeGroupUpgradeResponse,
+    dependencies=[Depends(require_auth_if_configured)],
+)
+async def upgrade_cluster_nodegroup(
+    cluster_name: str,
+    nodegroup_name: str,
+    payload: NodeGroupUpgradeRequest,
+    request: Request,
+    account_id: Optional[str] = None,
+):
+    """Update one managed node group's Kubernetes version.
+
+    Node groups do not follow the control plane: AWS upgrades the control plane and
+    leaves every node group where it is. This is the endpoint that closes that gap,
+    and the primitive the rollback design reuses — a rollback replaces a node group
+    at the older version rather than downgrading this one.
+    """
+    tenant = await resolve_tenant_context(request, allow_default_email=False)
+    await _require_platform_scope(tenant, "clusters:nodegroups")
+    connection = await _resolve_account_connection(tenant.user_email, account_id, org_id=tenant.org_id)
+    return await asyncio.to_thread(
+        _upgrade_nodegroup_sync,
+        connection,
+        cluster_name,
+        nodegroup_name,
+        payload,
+        tenant.user_email,
+        tenant.org_id,
+    )
 
 
 @app.patch("/clusters/{cluster_name}/nodegroups/{nodegroup_name}", dependencies=[Depends(require_auth_if_configured)])

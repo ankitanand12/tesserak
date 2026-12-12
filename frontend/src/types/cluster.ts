@@ -1,3 +1,16 @@
+/** Where a cluster's Kubernetes version sits in its AWS support window.
+ *  Optional: a payload cached before the field existed simply has no support
+ *  state, and the column renders an em dash rather than guessing. */
+export interface ClusterSupport {
+    /** standard | standard_ending | extended | ending | expired | unknown */
+    state: string;
+    version?: string | null;
+    endOfStandardSupport?: string | null;
+    endOfExtendedSupport?: string | null;
+    daysToStandardEnd?: number | null;
+    daysToExtendedEnd?: number | null;
+}
+
 export interface Cluster {
     name: string;
     status: string;
@@ -10,6 +23,7 @@ export interface Cluster {
     createdAt: string;
     deletedAt?: string | null;
     deletedBy?: 'aws-console' | 'tool' | null;
+    support?: ClusterSupport | null;
 }
 
 export interface ClusterState {

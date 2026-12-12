@@ -1,0 +1,671 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Alert,
+  Box,
+  Button,
+  Checkbox,
+  FormControlLabel,
+  Chip,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
+  Divider,
+  LinearProgress,
+  Stack,
+  Typography,
+} from '@mui/material';
+import { errorMessage, request } from './api';
+
+interface UpgradeStep {
+  kind: string;
+  name: string;
+  currentVersion: string;
+  targetVersion: string;
+  status: string;
+  reason: string;
+  nodegroupName: string;
+}
+
+interface UpgradePlan {
+  clusterName: string;
+  region: string;
+  accountId: string;
+  clusterStatus: string;
+  currentVersion: string;
+  latestVersion: string;
+  upgradeAvailable: boolean;
+  steps: UpgradeStep[];
+  unavailableReason: string;
+}
+
+interface UpgradeResult {
+  clusterName: string;
+  fromVersion: string;
+  toVersion: string;
+  updateId: string;
+  status: string;
+  forced: boolean;
+}
+
+interface Props {
+  clusterName: string;
+  region: string;
+  accountId: string;
+  open: boolean;
+  onClose: () => void;
+  /** Called after a successful start so the page can revalidate its caches. */
+  onStarted?: (result: UpgradeResult) => void;
+}
+
+const STEP_LABEL: Record<string, string> = {
+  control_plane: 'Control plane',
+  nodegroup: 'Node group',
+  addon: 'Add-on',
+};
+
+/** AWS update statuses that end the poll. `CANCELLED` is terminal too — the
+ *  Auto Mode rollback docs describe cancelling and retrying as distinct actions,
+ *  so a cancelled update does not resume on its own. */
+const TERMINAL_UPDATE_STATUSES = ['SUCCESSFUL', 'FAILED', 'CANCELLED'];
+
+const POLL_INTERVAL_MS = 5000;
+
+interface UpdateState {
+  status?: string;
+  errors?: { errorCode?: string; errorMessage?: string }[];
+}
+
+const statusChip = (status: string) => {
+  switch (status) {
+    case 'available':
+      return { label: 'Ready', bg: '#dcfce7', fg: '#15803d' };
+    case 'in_progress':
+      return { label: 'In progress', bg: '#dbeafe', fg: '#1d4ed8' };
+    case 'failed':
+      return { label: 'Failed', bg: '#fee2e2', fg: '#b91c1c' };
+    default:
+      return { label: 'Not applicable', bg: '#f1f5f9', fg: '#475569' };
+  }
+};
+
+/**
+ * Confirm and start one control-plane upgrade hop.
+ *
+ * The target is fetched here rather than passed in, so the dialog shows the same
+ * plan the backend will act on. A button rendered from a stale list cannot start
+ * an upgrade the server would reject.
+ *
+ * Every outcome is shown, including "this cluster cannot be upgraded" — the
+ * owner's decision is that an unusable control says why rather than disappearing.
+ */
+interface RollbackPlan {
+  clusterName: string;
+  region: string;
+  clusterStatus: string;
+  currentVersion: string;
+  rollbackTarget: string;
+  eligible: boolean;
+  reason: string;
+  nodeGroupsToReplace: string[];
+  needsExtendedPolicy: boolean;
+  currentPolicy: string;
+}
+
+/** Rollback view. Eligibility is fetched fresh rather than assumed, because the
+ *  seven-day window can close between opening the dialog and pressing the button.
+ *  An ineligible cluster is shown the reason rather than a hidden control — that
+ *  is the owner's explicit decision. */
+const RollbackPanel: React.FC<{
+  clusterName: string;
+  query: string;
+  onClose: () => void;
+  onDone?: (r: UpgradeResult) => void;
+}> = ({ clusterName, query, onClose, onDone }) => {
+  const [plan, setPlan] = useState<RollbackPlan | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [confirmed, setConfirmed] = useState(false);
+  const [error, setError] = useState('');
+  const [done, setDone] = useState<UpgradeResult | null>(null);
+
+  const load = React.useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const data = await request<RollbackPlan>(
+        `/clusters/${encodeURIComponent(clusterName)}/rollback-plan${query}`,
+      );
+      setPlan(data);
+    } catch (err) {
+      setError(errorMessage(err) || 'Could not check rollback eligibility.');
+      setPlan(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [clusterName, query]);
+
+  React.useEffect(() => {
+    load();
+  }, [load]);
+
+  const go = async () => {
+    if (!plan) return;
+    setBusy(true);
+    setError('');
+    try {
+      const data = await request<UpgradeResult>(
+        `/clusters/${encodeURIComponent(clusterName)}/rollback${query}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ confirmNodeGroupsReplaced: confirmed }),
+        },
+      );
+      setDone(data);
+      onDone?.(data);
+    } catch (err) {
+      setError(errorMessage(err) || 'The rollback could not be started.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (done) {
+    return (
+      <Stack spacing={2}>
+        <Alert severity="info">
+          AWS has accepted the rollback to <strong>{done.toVersion}</strong>.
+        </Alert>
+        <Button size="small" onClick={onClose}>Close</Button>
+      </Stack>
+    );
+  }
+
+  return (
+    <Stack spacing={2}>
+      {loading ? (
+        <Box>
+          <LinearProgress />
+          <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
+            Checking rollback eligibility…
+          </Typography>
+        </Box>
+      ) : error && !plan ? (
+        <Alert severity="error" action={<Button size="small" onClick={load}>Retry</Button>}>{error}</Alert>
+      ) : !plan ? null : !plan.eligible ? (
+        <Alert severity="info">{plan.reason || 'This cluster cannot be rolled back.'}</Alert>
+      ) : (
+        <>
+          <Typography variant="body2">
+            Roll the control plane back from <strong>{plan.currentVersion}</strong> to{' '}
+            <strong>{plan.rollbackTarget}</strong>.
+          </Typography>
+
+          {plan.needsExtendedPolicy && (
+            <Alert severity="warning">
+              <Stack spacing={1}>
+                <Typography variant="body2">
+                  <strong>{plan.rollbackTarget}</strong> is in extended support and this
+                  cluster's upgrade policy is <strong>{plan.currentPolicy || 'unknown'}</strong>.
+                  AWS requires the policy to be set to EXTENDED before the rollback; change it in
+                  the cluster settings first, or AWS will reject the request.
+                </Typography>
+                {/* This is a cost disclosure, not a formality. AWS charges per
+                    cluster-hour while a cluster runs in extended support, and the
+                    rollback is what puts it there. Saying "the policy must be EXTENDED"
+                    without saying what EXTENDED costs would be the disclosure the
+                    product owes the customer and withholds. */}
+                <Typography variant="body2">
+                  <strong>This costs money.</strong> Extended support is billed per cluster-hour
+                  for as long as the cluster stays on {plan.rollbackTarget}, and AWS does not
+                  switch it off automatically. Rolling back to a version under standard support,
+                  or upgrading forward again, stops the charge.
+                </Typography>
+              </Stack>
+            </Alert>
+          )}
+
+          {plan.nodeGroupsToReplace.length > 0 && (
+            <Alert severity="warning">
+              <Stack spacing={1}>
+                <Typography variant="body2">
+                  Node group {plan.nodeGroupsToReplace.length === 1 ? '' : 's'}{' '}
+                  {plan.nodeGroupsToReplace.map((n) => `“${n}”`).join(', ')} {plan.nodeGroupsToReplace.length === 1 ? 'is' : 'are'} on
+                  a newer version than {plan.rollbackTarget}. EKS cannot downgrade a node group —
+                  create a replacement at {plan.rollbackTarget}, drain and remove the old ones.
+                </Typography>
+                <Typography variant="caption">
+                  Rolling the control plane back first would leave kubelet newer than the API
+                  server, which Kubernetes does not support.
+                </Typography>
+                <FormControlLabel
+                  control={
+                    <Checkbox
+                      size="small"
+                      checked={confirmed}
+                      onChange={(e) => setConfirmed(e.target.checked)}
+                    />
+                  }
+                  label="I have replaced these node groups"
+                />
+              </Stack>
+            </Alert>
+          )}
+
+          <Alert severity="info">
+            Add-ons are <strong>not</strong> rolled back. Their versions stay where the upgrade
+            put them and are managed separately.
+          </Alert>
+
+          {error && <Alert severity="error">{error}</Alert>}
+
+          <Stack direction="row" spacing={1} justifyContent="flex-end">
+            <Button size="small" onClick={onClose}>Cancel</Button>
+            <Button
+              size="small"
+              variant="contained"
+              color="warning"
+              onClick={go}
+              disabled={busy || (plan.nodeGroupsToReplace.length > 0 && !confirmed)}
+            >
+              {busy ? 'Starting…' : `Roll back to ${plan.rollbackTarget}`}
+            </Button>
+          </Stack>
+        </>
+      )}
+    </Stack>
+  );
+};
+
+const ClusterUpgradeDialog: React.FC<Props> = ({
+  clusterName,
+  region,
+  accountId,
+  open,
+  onClose,
+  onStarted,
+}) => {
+  const [plan, setPlan] = useState<UpgradePlan | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [submitError, setSubmitError] = useState('');
+  const [ngBusy, setNgBusy] = useState<string | null>(null);
+  const [rollbackOpen, setRollbackOpen] = useState(false);
+  const [result, setResult] = useState<UpgradeResult | null>(null);
+  const [update, setUpdate] = useState<UpdateState | null>(null);
+
+  const loadPlan = useCallback(async () => {
+    setLoading(true);
+    setLoadError('');
+    setSubmitError('');
+    try {
+      const query = new URLSearchParams();
+      if (region) query.set('region', region);
+      if (accountId) query.set('account_id', accountId);
+      const suffix = query.toString() ? `?${query.toString()}` : '';
+      const data = await request<UpgradePlan>(
+        `/clusters/${encodeURIComponent(clusterName)}/upgrade-plan${suffix}`,
+      );
+      if (!data || typeof data !== 'object' || !('clusterName' in data)) {
+        throw new Error('The upgrade plan came back in an unexpected shape.');
+      }
+      setPlan(data);
+    } catch (err) {
+      setLoadError(errorMessage(err) || 'Could not load the upgrade plan.');
+      setPlan(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [clusterName, region, accountId]);
+
+  useEffect(() => {
+    if (open) {
+      setResult(null);
+      setSubmitError('');
+      loadPlan();
+    }
+  }, [open, loadPlan]);
+
+  // Declared before `start` uses it. It works either way because `start` only runs
+  // after render, but a reference above its own declaration is a trap for the next
+  // edit.
+  const controlPlane = plan?.steps.find((s) => s.kind === 'control_plane');
+  const nodeGroups = plan?.steps.filter((s) => s.kind === 'nodegroup') ?? [];
+
+  /** Update one EKS add-on. `resolveConflicts` is not sent: the backend defaults
+   *  to PRESERVE, and overwriting a customer's add-on configuration is a change
+   *  they did not ask for and may not be able to undo. */
+  const upgradeAddon = async (step: UpgradeStep) => {
+    setNgBusy(step.name);
+    setSubmitError('');
+    try {
+      await request(
+        `/clusters/${encodeURIComponent(clusterName)}/addons/upgrade${accountQuery()}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ addonName: step.name }),
+        },
+      );
+      loadPlan();
+    } catch (err) {
+      setSubmitError(errorMessage(err) || `Could not update add-on ${step.name}.`);
+    } finally {
+      setNgBusy(null);
+    }
+  };
+
+  const accountQuery = (extra?: Record<string, string>) => {
+    const query = new URLSearchParams();
+    if (region) query.set('region', region);
+    if (accountId) query.set('account_id', accountId);
+    Object.entries(extra || {}).forEach(([k, v]) => query.set(k, v));
+    const s = query.toString();
+    return s ? `?${s}` : '';
+  };
+
+  /** Upgrade one node group. Node groups do not follow the control plane, so
+   *  without this the plan lists work the user has no way to start. */
+  const upgradeNodeGroup = async (step: UpgradeStep) => {
+    setNgBusy(step.nodegroupName);
+    setSubmitError('');
+    try {
+      await request(
+        `/clusters/${encodeURIComponent(clusterName)}/nodegroups/${encodeURIComponent(
+          step.nodegroupName,
+        )}/upgrade${accountQuery()}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ targetVersion: step.targetVersion }),
+        },
+      );
+      // Reload so the step's status comes from AWS rather than being assumed.
+      loadPlan();
+    } catch (err) {
+      setSubmitError(errorMessage(err) || `Could not upgrade node group ${step.nodegroupName}.`);
+    } finally {
+      setNgBusy(null);
+    }
+  };
+
+  const start = async () => {
+    if (!plan) return;
+    setSubmitting(true);
+    setSubmitError('');
+    try {
+      const query = new URLSearchParams();
+      if (region) query.set('region', region);
+      if (accountId) query.set('account_id', accountId);
+      const suffix = query.toString() ? `?${query.toString()}` : '';
+      const data = await request<UpgradeResult>(
+        `/clusters/${encodeURIComponent(clusterName)}/upgrade${suffix}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          // Post the plan's own control-plane target, not `latestVersion`. The
+          // backend computes the next version above the cluster; sending `latest`
+          // here would quietly undo that and offer a multi-minor jump.
+          body: JSON.stringify({ targetVersion: controlPlane?.targetVersion || plan.latestVersion }),
+        },
+      );
+      setResult(data);
+      onStarted?.(data);
+    } catch (err) {
+      setSubmitError(errorMessage(err) || 'The upgrade could not be started.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Poll the one AWS update the dialog started. Without this the user could begin
+  // an irreversible control-plane upgrade and then have no way to see how it went,
+  // which is worse than not offering it.
+  useEffect(() => {
+    if (!open || !result?.updateId) return;
+    if (TERMINAL_UPDATE_STATUSES.includes((update?.status || '').toUpperCase())) return;
+
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+
+    const poll = async () => {
+      try {
+        const data = await request<{ update?: { status?: string; errors?: { errorCode?: string; errorMessage?: string }[] } }>(
+          `/clusters/${encodeURIComponent(clusterName)}/upgrade-status${accountQuery({ update_id: result.updateId })}`,
+          { signal: abort.signal },
+        );
+        if (abort.signal.aborted) return;
+        setUpdate(data?.update || null);
+      } catch {
+        // A transient poll failure must not stop the polling or alarm the user;
+        // the next tick retries, and the terminal-state check above ends it.
+      }
+    };
+
+    poll();
+    timer = setInterval(poll, POLL_INTERVAL_MS);
+    return () => {
+      abort.abort();
+      clearInterval(timer);
+    };
+  }, [open, result, clusterName, accountId, region, update?.status]);
+
+  const isTerminal = TERMINAL_UPDATE_STATUSES.includes((update?.status || '').toUpperCase());
+  const updateErrors = update?.errors || [];
+
+  return (
+    <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
+      <DialogTitle>
+        {result
+          ? isTerminal
+            ? (update?.status || '').toUpperCase() === 'FAILED'
+              ? 'Upgrade failed'
+              : 'Upgrade complete'
+            : 'Upgrade in progress'
+          : controlPlane
+          ? `Upgrade ${clusterName} to ${controlPlane.targetVersion}`
+          : `Upgrade ${clusterName}`}
+      </DialogTitle>
+
+      <DialogContent dividers>
+        {result ? (
+          <Stack spacing={2}>
+            <Alert severity={isTerminal ? ((update?.status || '').toUpperCase() === 'FAILED' ? 'error' : 'success') : 'info'}>
+              {isTerminal
+                ? (update?.status || '').toUpperCase() === 'FAILED'
+                  ? `The upgrade to ${result.toVersion} failed.`
+                  : `The upgrade to ${result.toVersion} completed.`
+                : `AWS is upgrading to ${result.toVersion}. The cluster stays usable while it runs.`}
+            </Alert>
+
+            {!isTerminal && <LinearProgress />}
+
+            {updateErrors.length > 0 && (
+              <Stack spacing={0.5}>
+                {updateErrors.map((e, i) => (
+                  <Typography key={i} variant="caption" color="error">
+                    {e.errorCode}: {e.errorMessage}
+                  </Typography>
+                ))}
+              </Stack>
+            )}
+
+            <Stack direction="row" spacing={1} flexWrap="wrap">
+              <Chip size="small" label={`${result.fromVersion} → ${result.toVersion}`} />
+              {result.updateId && (
+                <Chip size="small" variant="outlined" label={`Update ${result.updateId}`} />
+              )}
+              <Chip
+                size="small"
+                variant="outlined"
+                label={update?.status || result.status || 'InProgress'}
+              />
+            </Stack>
+
+            {isTerminal && (update?.status || '').toUpperCase() !== 'FAILED' && (
+              <>
+                <Typography variant="body2" color="text.secondary">
+                  Node groups do not upgrade with the control plane. Bring each node group up to{' '}
+                  {result.toVersion} separately from the plan.
+                </Typography>
+                {/* The drift comparison includes `version`, so the stored state is
+                    now behind AWS and the Clusters list will say "Needs Sync" until
+                    the user runs State Sync. Writing the target into local state
+                    now would claim a version the cluster does not have yet, so the
+                    flag is left to do its job and the cause is named instead. */}
+                <Typography variant="caption" color="text.secondary">
+                  The State Sync column will show “Needs Sync” until you run State Sync —
+                  expected, since the stored version is now behind AWS.
+                </Typography>
+              </>
+            )}
+          </Stack>
+        ) : loading ? (
+          <Box>
+            <LinearProgress />
+            <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
+              Reading the cluster and the supported versions…
+            </Typography>
+          </Box>
+        ) : loadError ? (
+          <Alert severity="error" action={<Button size="small" onClick={loadPlan}>Retry</Button>}>
+            {loadError}
+          </Alert>
+        ) : rollbackOpen ? (
+          <RollbackPanel
+            clusterName={clusterName}
+            query={accountQuery()}
+            onClose={() => setRollbackOpen(false)}
+            onDone={onStarted}
+          />
+        ) : !plan ? null : !plan.upgradeAvailable ? (
+          <Stack spacing={2}>
+            <Alert severity="info">{plan.unavailableReason || 'This cluster cannot be upgraded.'}</Alert>
+            {/* An un-upgradable cluster is exactly where someone looks for an undo,
+                so the rollback control stays reachable here rather than vanishing
+                with the upgrade path. */}
+            <Button size="small" variant="outlined" onClick={() => setRollbackOpen(true)}>
+              Check rollback eligibility
+            </Button>
+          </Stack>
+        ) : (
+          <Stack spacing={2}>
+            <Typography variant="body2">
+              This moves the control plane from{' '}
+              <strong>{plan.currentVersion || 'an unknown version'}</strong> to{' '}
+              <strong>{controlPlane?.targetVersion || plan.latestVersion}</strong>. One hop per
+              upgrade — a cluster several versions behind moves one minor version at a time.
+            </Typography>
+
+            <Divider />
+
+            <Stack spacing={1}>
+              <Typography variant="subtitle2">What this covers</Typography>
+              {plan.steps.map((step, idx) => {
+                const chip = statusChip(step.status);
+                return (
+                  <Stack
+                    key={`${step.kind}-${step.name}-${idx}`}
+                    direction="row"
+                    spacing={1}
+                    alignItems="center"
+                    justifyContent="space-between"
+                  >
+                    <Typography variant="body2">
+                      {STEP_LABEL[step.kind] || step.kind}
+                      {step.kind === 'nodegroup' && step.nodegroupName ? ` — ${step.nodegroupName}` : ''}
+                      {/* The add-on's own name lives in `name`, not `nodegroupName`.
+                          Rendering only the label showed every add-on step as
+                          "Add-on" with nothing identifying which one. */}
+                      {step.kind === 'addon' && step.name ? ` — ${step.name}` : ''}
+                      {step.currentVersion && step.targetVersion ? (
+                        <Typography component="span" variant="body2" color="text.secondary">
+                          {' '}
+                          ({step.currentVersion} → {step.targetVersion})
+                        </Typography>
+                      ) : null}
+                      {step.reason && (
+                        <Typography component="span" variant="caption" color="text.secondary">
+                          {' '}
+                          — {step.reason}
+                        </Typography>
+                      )}
+                    </Typography>
+                    <Stack direction="row" spacing={0.5} alignItems="center">
+                      {step.kind === 'nodegroup' && step.status === 'available' && !result && (
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          disabled={ngBusy === step.nodegroupName || submitting}
+                          onClick={() => upgradeNodeGroup(step)}
+                        >
+                          {ngBusy === step.nodegroupName ? 'Starting…' : 'Upgrade'}
+                        </Button>
+                      )}
+                      {step.kind === 'addon' && step.status === 'available' && !result && (
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          disabled={ngBusy === step.name || submitting}
+                          onClick={() => upgradeAddon(step)}
+                        >
+                          {ngBusy === step.name ? 'Starting…' : 'Update'}
+                        </Button>
+                      )}
+                      <Chip
+                        size="small"
+                        label={chip.label}
+                        sx={{ bgcolor: chip.bg, color: chip.fg, fontWeight: 600, height: 20 }}
+                      />
+                    </Stack>
+                  </Stack>
+                );
+              })}
+              {nodeGroups.length > 0 && (
+                <Alert severity="info">
+                  {nodeGroups.length} node {nodeGroups.length === 1 ? 'group is' : 'groups are'} behind.
+                  Upgrades apply to the control plane only — upgrade each node group separately once the
+                  control plane is back to ACTIVE.
+                </Alert>
+              )}
+            </Stack>
+
+            <Divider />
+
+            <Stack direction="row" alignItems="center" justifyContent="space-between">
+              <Typography variant="caption" color="text.secondary">
+                Need to undo an upgrade? Rollback is only available within 7 days of an
+                in-place upgrade completing.
+              </Typography>
+              <Button size="small" variant="outlined" onClick={() => setRollbackOpen(true)}>
+                Roll back…
+              </Button>
+            </Stack>
+
+            {submitError && <Alert severity="error">{submitError}</Alert>}
+          </Stack>
+        )}
+      </DialogContent>
+
+      <DialogActions>
+        <Button onClick={onClose} disabled={submitting || rollbackOpen}>
+          {result ? 'Close' : 'Cancel'}
+        </Button>
+        {!result && !rollbackOpen && plan?.upgradeAvailable && (
+          <Button
+            variant="contained"
+            onClick={start}
+            disabled={submitting || loading}
+            startIcon={submitting ? <LinearProgress sx={{ width: 14 }} /> : undefined}
+          >
+            {submitting ? 'Starting…' : `Upgrade to ${controlPlane?.targetVersion || plan.latestVersion}`}
+          </Button>
+        )}
+      </DialogActions>
+    </Dialog>
+  );
+};
+
+export default ClusterUpgradeDialog;

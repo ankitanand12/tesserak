@@ -16,5 +16,6 @@ skills-lock.json
 .vscode
 sonarreport.py
 sonarcloud_report.csv
-backend/__pycache__
+__pycache__/
+*.pyc
 .venv

@@ -510,6 +510,52 @@ const ClusterEnvironment: React.FC<Props> = ({ config, onChange }) => {
               </Select>
             </FormControl>
 
+            {/* Extended support is billed per cluster-hour, and AWS puts every new
+                cluster on the EXTENDED upgrade policy by default — so this is not an
+                edge case, it is the default outcome. The two cases are stated
+                differently because they bill differently: a version already in
+                extended support is chargeable from creation, while a version in
+                standard support is free until its standard window closes. Collapsing
+                them into one warning would over-warn on the common choice. */}
+            {(() => {
+              const selected = k8sVersions.find(
+                (v) => v.version === config.environment.kubernetesVersion,
+              );
+              if (!selected) return null;
+              const extDate = selected.endOfExtendedSupport
+                ? selected.endOfExtendedSupport.slice(0, 10)
+                : null;
+              const stdDate = selected.endOfStandardSupport
+                ? selected.endOfStandardSupport.slice(0, 10)
+                : null;
+
+              if (selected.status === 'EXTENDED_SUPPORT') {
+                return (
+                  <Alert severity="warning" variant="outlined">
+                    <Typography variant="body2">
+                      <strong>{selected.version} is already in extended support.</strong>{' '}
+                      AWS bills extended support per cluster-hour, so this cluster is
+                      chargeable from the moment it is created.
+                      {extDate ? ` Support ends ${extDate}.` : ''} Upgrading to a
+                      standard-support version stops the charge.
+                    </Typography>
+                  </Alert>
+                );
+              }
+
+              return (
+                <Alert severity="info" variant="outlined">
+                  <Typography variant="body2">
+                    {selected.version} is in standard support and is not charged today.{' '}
+                    {stdDate
+                      ? `Standard support ends ${stdDate}; after that AWS bills this cluster per cluster-hour under extended support`
+                      : 'After standard support ends, AWS bills this cluster per cluster-hour under extended support'}
+                    , unless it is upgraded to a newer version first.
+                  </Typography>
+                </Alert>
+              );
+            })()}
+
             <Grid container spacing={2}>
               <Grid item xs={12} sm={6}>
                 <FormControl fullWidth disabled={!config.region || !config.environment.kubernetesVersion}>
