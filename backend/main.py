@@ -3516,6 +3516,66 @@ def _newer_compatible_addon_version(
     return newest
 
 
+def _addon_versions_compatible_with(
+    eks: Any,
+    addon_name: str,
+    cluster_version: str,
+) -> Optional[set]:
+    """Every add-on version AWS lists as compatible with `cluster_version`.
+
+    The distinction from `_newer_compatible_addon_version` is the answer when the
+    catalog is unavailable. That helper returns `None` for "no newer version" and
+    "could not read the catalog" alike, which is fine when picking a target and
+    dangerous when refusing a rollback: one of those means the add-on is fine and
+    the other means nothing was checked.
+
+    Here `None` means only "could not read the catalog" (or no version to ask
+    about). An **empty set** means the catalog was read and AWS lists nothing
+    compatible, which is a fact about the add-on. Callers that refuse on this must
+    treat `None` as unknown-and-therefore-not-a-reason, and `set()` as the real
+    answer.
+
+    `Compatibility.defaultVersion` is deliberately not consulted. It marks the
+    version AWS starts new clusters at, which for a rollback would be a reasonable
+    preference, but the rollback-readiness insight asks only whether *some* build is
+    compatible, and picking the newest build below the installed one moves the
+    add-on the shortest distance.
+    """
+    if not cluster_version:
+        return None
+
+    try:
+        response = eks.describe_addon_versions(addonName=addon_name)
+    except Exception as exc:
+        logger.warning(f"could not read add-on versions for {addon_name}: {exc}")
+        return None
+
+    compatible: set = set()
+    for entry in response.get("addons", []) or []:
+        listed = entry.get("addonName")
+        if listed and listed != addon_name:
+            continue
+        for version in entry.get("addonVersions", []) or []:
+            for compat in version.get("compatibilities", []) or []:
+                if compat.get("clusterVersion") != cluster_version:
+                    continue
+                candidate = version.get("addonVersion")
+                if candidate:
+                    compatible.add(candidate)
+    return compatible
+
+
+# Add-on statuses meaning AWS is mid-operation on this add-on. While one of these
+# holds, `addonVersion` still reports the version the add-on is moving *away from*
+# — the switch happens when the operation completes — so the compatibility catalog
+# still offers the target and the row would otherwise look actionable.
+_ADDON_IN_FLIGHT_STATUSES = frozenset({
+    "UPDATE_IN_PROGRESS",
+    "CREATE_IN_PROGRESS",
+    "ROLLBACK_IN_PROGRESS",
+})
+
+
 class UpgradeStep(BaseModel):
     """One unit of work in an upgrade, derived from live state."""
 
@@ -3794,6 +3854,25 @@ def _upgrade_plan_sync(connection: Any, cluster_name: str) -> UpgradePlanRespons
             continue
         installed = addon.get("addonVersion") or ""
         newer = _newer_compatible_addon_version(eks, addon_name, installed, addon_cluster_version)
+
+        addon_state = (addon.get("status") or "").strip().upper()
+        if addon_state in _ADDON_IN_FLIGHT_STATUSES:
+            # An update is already running. Reporting this row as "available" is
+            # what let an operator click Update repeatedly: the POST returns as
+            # soon as AWS accepts the request, but the add-on does not reach its
+            # target for minutes, so the plan kept offering a row that was already
+            # being actioned. Observed on tesserak, where two coredns updates were
+            # created for one intent.
+            plan.steps.append(UpgradeStep(
+                kind="addon",
+                name=addon_name,
+                currentVersion=installed,
+                targetVersion=newer if isinstance(newer, str) else "",
+                status="in_progress",
+                reason=f"An update is already running (add-on status {addon_state}).",
+            ))
+            continue
+
         if newer is False:
             # Nothing to report. An add-on already at the newest version is not
             # behind, so it is not a step -- listing it would put a row of "already
@@ -4298,19 +4377,32 @@ def _upgrade_nodegroup_sync(
     uses_launch_template = bool(launch_template.get("id") or launch_template.get("name"))
 
     if target:
-        cluster_version = cluster.get("version") or ""
-        if cluster_version and parse_version(target) < parse_version(cluster_version):
-            # This is the case where a rollback would want a downgrade. AWS refuses
-            # it outright, and the design's answer is to create a replacement node
-            # group instead. Saying so is more useful than letting AWS error.
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"{target} is older than the cluster's {cluster_version}. EKS does not "
-                    f"allow a node group to be rolled back to an earlier Kubernetes version. "
-                    f"Create a new node group at {target} and remove this one."
-                ),
-            )
+        # A downgrade goes through to AWS. This used to raise a 400 here, on the
+        # reading of the `UpdateNodegroupVersion` API reference that "you cannot roll
+        # back a node group to an earlier Kubernetes version". That reading is wrong,
+        # and the wrongness was load-bearing in two directions.
+        #
+        # The rollback design routed around this call by telling operators to create a
+        # replacement node group at the older version instead. `CreateNodegroup` does
+        # not permit that either — "the Kubernetes version of the cluster is used, and
+        # this is the only accepted specified value" — so the workaround was never
+        # executable, and the dialog was sending people to do something impossible.
+        #
+        # Verified 2026-12-15 against the live API, cluster `tesserak` in us-east-1: a
+        # node group at 1.37 on a 1.37 control plane was rolled back to 1.36 with
+        # `UpdateNodegroupVersion`, the update ran to a terminal state in about seven
+        # minutes, and the group returned ACTIVE with no health issues and no drain
+        # failure. AWS's rollback guide documents this as the required preceding step
+        # ("You must roll back your managed node groups to the previous version before
+        # rolling back the control plane"). The two AWS sources disagree, and the
+        # guide is the one that holds.
+        #
+        # Deliberately NOT guarded: whether a downgrade is accepted outside the 7-day
+        # control-plane rollback window, or further back than one minor version. Only
+        # the N-1, inside-window case was tested. A bound invented from the kubelet
+        # skew policy would refuse calls that may well succeed, and this codebase's
+        # rule for refusing early is that Tesserak knows AWS will refuse — not that
+        # it guesses. Anything outside what was verified is left for AWS to reject.
 
         # AWS: "If you specify launchTemplate, and your launch template uses a custom
         # AMI, then don't specify version, or the node group update will fail."
@@ -4403,6 +4495,25 @@ def _upgrade_nodegroup_sync(
     )
 
 
+class AddonDowngrade(BaseModel):
+    """An installed add-on that has to move before the control plane can roll back.
+
+    Add-ons are the one component AWS never rolls back, so a rollback leaves them
+    wherever the upgrade put them. When the installed build has no counterpart
+    compatible with the target, AWS's rollback-readiness insight reports ERROR and
+    blocks the rollback.
+
+    `targetVersion` is empty when no build satisfies both the target and the
+    cluster's current version. That is the deadlock case: the add-on cannot be
+    moved first, because the update call is checked against the version the cluster
+    is on right now. The UI shows the name and the reason instead of a button.
+    """
+
+    name: str
+    currentVersion: str
+    targetVersion: str = ""
+
+
 class RollbackPlanResponse(BaseModel):
     clusterName: str
     region: str
@@ -4412,8 +4523,16 @@ class RollbackPlanResponse(BaseModel):
     eligible: bool = False
     # Why it is not eligible. The UI shows this rather than hiding the control.
     reason: str = ""
-    # Node groups that must be replaced before the control plane can move.
+    # Node groups that must be moved down to the rollback target before the control
+    # plane can move. Named `...ToReplace` for historical reasons — they used to have
+    # to be replaced by new groups, which `CreateNodegroup` never allowed. See
+    # `_rollback_plan_sync` for why the wire name is kept.
     nodeGroupsToReplace: List[str] = []
+    # Add-ons whose installed build has no counterpart for the rollback target, and
+    # the build each should move to. Empty when every add-on already has one, and
+    # also empty when the catalog could not be read — the latter is unknown rather
+    # than clear, and AWS's own insight gates the rollback either way.
+    addonsToDowngrade: List[AddonDowngrade] = []
     # True when the upgrade policy must become EXTENDED before the rollback.
     needsExtendedPolicy: bool = False
     currentPolicy: str = ""
@@ -4599,9 +4718,11 @@ def _rollback_plan_sync(
     if str(target_entry.get("status") or "").upper() == "EXTENDED_SUPPORT" and policy != "EXTENDED":
         plan.needsExtendedPolicy = True
 
-    # Node groups must be replaced before the control plane moves, or kubelet ends
-    # up newer than the API server. EKS cannot downgrade a node group, so the
-    # replacement is a new node group rather than a version change.
+    # Node groups must be rolled back before the control plane moves, or kubelet ends
+    # up newer than the API server. The field is still called `nodeGroupsToReplace`
+    # because renaming it would falsify the historical entries in `docs/FEATURES.md`
+    # and the design docs that quote the old wire name; read it as "must be rolled
+    # back", which is what it has always had to be.
     #
     # This is the one read in the rollback path whose failure cannot be waved
     # through. Every other check here answers "may we roll back?"; this one answers
@@ -4638,17 +4759,99 @@ def _rollback_plan_sync(
         plan.reason = (
             ("The node group list could not be read" if not node_groups_readable
              else "Node group(s) " + ", ".join(unreadable_groups) + " could not be read")
-            + ". A rollback moves the control plane below the node groups and EKS cannot "
-              "downgrade a node group, so they have to be replaced first. Without a "
-              "complete list that ordering cannot be guaranteed, so the rollback is "
-              "refused rather than assumed safe."
+            + ". A rollback moves the control plane below the node groups, which would "
+              "leave kubelet newer than the API server, so they have to be rolled back "
+              "first. Without a complete list that ordering cannot be guaranteed, so "
+              "the rollback is refused rather than assumed safe."
         )
         return plan
 
-    # Only now, with every AWS prerequisite checked, is the plan eligible. Setting
-    # these earlier would let a plan carry both a target and a reason, and the UI
-    # would render a button and an explanation of why the button cannot be pressed.
+    # The target is known now and is useful even to a plan that is not eligible: the
+    # add-on actions below name it. The rollback button is still gated on `eligible`
+    # in the UI, so a plan carrying both a target and a reason does not render a
+    # button beside the explanation of why it cannot be pressed.
     plan.rollbackTarget = rollback_target
+
+    # Add-ons are the one component AWS never rolls back, so a rollback leaves them
+    # wherever the upgrade put them. When the installed build has no counterpart
+    # compatible with the target, AWS's rollback-readiness insight reports ERROR and
+    # blocks the rollback — and Tesserak sends no `force`, which is the documented
+    # bypass. Checking here tells the operator which add-on to move *before* they
+    # press the button, instead of after AWS rejects the call with an error that does
+    # not name the add-on.
+    #
+    # A candidate has to satisfy two versions at once: compatible with the target, so
+    # the insight clears, and compatible with the cluster's *current* version, because
+    # the add-on update endpoint validates a named version against the version the
+    # cluster is on right now. `kube-proxy v1.36.0-eksbuild.71` is listed against both
+    # 1.36 and 1.37 — verified 2026-12-15 — which is what makes a 1.37 -> 1.36
+    # rollback possible at all. An add-on whose only target-compatible builds are
+    # incompatible with the current version cannot be moved first; that is reported
+    # with an empty target rather than hidden behind a generic refusal.
+    try:
+        addon_names = eks.list_addons(clusterName=cluster_name).get("addons", []) or []
+    except Exception as exc:
+        addon_names = []
+        logger.warning(f"rollback: could not list add-ons for {cluster_name}: {exc}")
+
+    for addon_name in addon_names:
+        try:
+            addon = eks.describe_addon(clusterName=cluster_name, addonName=addon_name)["addon"]
+        except Exception as exc:
+            logger.warning(f"rollback: could not read add-on {addon_name} of {cluster_name}: {exc}")
+            continue
+        installed = addon.get("addonVersion") or ""
+        if not installed:
+            continue
+
+        # `None` means the catalog could not be read. That is unknown rather than
+        # incompatible, and is not a reason to refuse: AWS re-runs its own readiness
+        # insight when the rollback is initiated, so an unreadable catalog here costs
+        # a warning and nothing else.
+        target_compatible = _addon_versions_compatible_with(eks, addon_name, target)
+        if target_compatible is None:
+            continue
+        if installed in target_compatible:
+            continue
+
+        current_compatible = _addon_versions_compatible_with(eks, addon_name, current) or set()
+        candidates = {
+            v for v in target_compatible
+            if v in current_compatible and parse_version(v) < parse_version(installed)
+        }
+        plan.addonsToDowngrade.append(AddonDowngrade(
+            name=addon_name,
+            currentVersion=installed,
+            # The newest build below the installed one is the shortest move that
+            # clears the insight, and it keeps this helper's "newest compatible"
+            # convention rather than AWS's `defaultVersion`.
+            targetVersion=(max(candidates, key=parse_version) if candidates else ""),
+        ))
+
+    if plan.addonsToDowngrade:
+        movable = [a for a in plan.addonsToDowngrade if a.targetVersion]
+        stuck = [a for a in plan.addonsToDowngrade if not a.targetVersion]
+        parts = []
+        if movable:
+            parts.append(
+                "Move " + ", ".join(f"{a.name} to {a.targetVersion}" for a in movable)
+                + ", and let each settle before rolling back."
+            )
+        if stuck:
+            parts.append(
+                ", ".join(a.name for a in stuck)
+                + f" has no build compatible with both {target} and the cluster's current "
+                + f"{current}, so it cannot be moved first and AWS will block the rollback "
+                + "until that is resolved."
+            )
+        plan.eligible = False
+        plan.reason = (
+            "Add-ons are not rolled back, and AWS blocks a rollback while an installed "
+            "add-on has no build compatible with the target version. " + " ".join(parts)
+        )
+        return plan
+
+    # Only now, with every AWS prerequisite checked, is the plan eligible.
     plan.eligible = True
     return plan
 
@@ -4679,10 +4882,12 @@ class ClusterRollbackRequest(BaseModel):
     """Start a control-plane rollback.
 
     `confirmNodeGroupsReplaced` is required and must be true. A control plane at
-    the older version with node groups still newer breaks the kubelet skew rule,
-    and EKS cannot downgrade a node group — the only remedy is a replacement, which
-    the operator has to perform. Requiring an explicit confirmation is what stops
-    Tesserak starting a rollback that leaves the cluster in that state.
+    the older version with node groups still newer breaks the kubelet skew rule —
+    kubelet may not be newer than the API server — so those groups have to be rolled
+    back first. That is a node-replacing operation the operator has to start
+    deliberately, and requiring an explicit confirmation is what stops Tesserak
+    starting a control-plane rollback that leaves the cluster in that state. The
+    field name is historical; see `RollbackPlanResponse`.
     """
 
     confirmNodeGroupsReplaced: bool = False
@@ -4715,10 +4920,10 @@ def _rollback_cluster_sync(
             status_code=409,
             detail=(
                 f"Node group(s) {', '.join(plan.nodeGroupsToReplace)} are on a newer version "
-                f"than the rollback target {plan.rollbackTarget}. EKS cannot downgrade a node "
-                f"group; create a replacement at {plan.rollbackTarget}, drain and remove the "
-                f"old ones, then confirm. Rolling the control plane back first would leave "
-                f"kubelet newer than the API server."
+                f"than the rollback target {plan.rollbackTarget}. Roll each one back to "
+                f"{plan.rollbackTarget} and let it settle before confirming — EKS accepts "
+                f"the downgrade through the node group update. Rolling the control plane "
+                f"back first would leave kubelet newer than the API server."
             ),
         )
 

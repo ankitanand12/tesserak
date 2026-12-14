@@ -365,6 +365,66 @@ class PostControlPlaneUpgradeTests(unittest.TestCase):
         self.assertFalse(plan.upgradeAvailable)
         self.assertEqual([s.kind for s in plan.steps if s.kind == "addon"], [])
 
+    def test_an_addon_with_an_update_in_flight_is_shown_not_offered(self):
+        """The POST returns as soon as AWS accepts the request, but the add-on does
+        not reach its target for minutes, and `addonVersion` still reports the old
+        version throughout. Reporting that row as "available" is what let an operator
+        click Update repeatedly -- two coredns updates were created for one intent on
+        tesserak on 2026-12-14."""
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            addons={"coredns": {
+                "addonName": "coredns",
+                "addonVersion": "v1.11.1-eksbuild.1",
+                "status": "UPDATE_IN_PROGRESS",
+            }},
+            addon_catalog={"coredns": _addon_catalog(
+                "coredns", ("v1.11.1-eksbuild.1", "1.35"), ("v1.11.1-eksbuild.9", "1.35"))},
+        )
+        plan = self._plan(eks, versions=_catalog("1.35"))
+
+        addon = [s for s in plan.steps if s.kind == "addon"]
+        self.assertEqual(len(addon), 1)
+        self.assertEqual(addon[0].status, "in_progress")
+        self.assertEqual(addon[0].currentVersion, "v1.11.1-eksbuild.1")
+        self.assertEqual(addon[0].targetVersion, "v1.11.1-eksbuild.9")
+        self.assertIn("UPDATE_IN_PROGRESS", addon[0].reason)
+
+    def test_an_in_flight_addon_is_not_counted_as_actionable_work(self):
+        """Nothing new can be clicked while an update runs, so the plan must not
+        advertise an upgrade for it."""
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            addons={"coredns": {
+                "addonName": "coredns",
+                "addonVersion": "v1.11.1-eksbuild.1",
+                "status": "UPDATE_IN_PROGRESS",
+            }},
+            addon_catalog={"coredns": _addon_catalog(
+                "coredns", ("v1.11.1-eksbuild.1", "1.35"), ("v1.11.1-eksbuild.9", "1.35"))},
+        )
+        plan = self._plan(eks, versions=_catalog("1.35"))
+        self.assertFalse(plan.upgradeAvailable)
+
+    def test_an_in_flight_addon_is_still_listed_rather_than_dropped(self):
+        """An add-on already at the newest version is normally omitted entirely,
+        because it is not behind. That rule must not swallow an add-on whose update
+        is still running -- the work is genuinely happening and is visible."""
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            addons={"coredns": {
+                "addonName": "coredns",
+                "addonVersion": "v1.11.1-eksbuild.9",
+                "status": "CREATE_IN_PROGRESS",
+            }},
+            addon_catalog={"coredns": _addon_catalog("coredns", ("v1.11.1-eksbuild.9", "1.35"))},
+        )
+        plan = self._plan(eks, versions=_catalog("1.35"))
+
+        addon = [s for s in plan.steps if s.kind == "addon"]
+        self.assertEqual(len(addon), 1)
+        self.assertEqual(addon[0].status, "in_progress")
+
     def test_an_unreadable_addon_catalog_does_not_invent_work(self):
         """A failed catalog read must not become "upgrade available"."""
         eks = _FakeEks(
@@ -694,10 +754,9 @@ class NodeGroupUpgradeTests(unittest.TestCase):
 
     """The endpoint that closes the control-plane/node-group gap.
 
-    Node groups do not follow the control plane, and this is also the primitive the
-    rollback design reuses — a rollback creates a replacement node group at the
-    older version rather than downgrading this one, so the downgrade guard below is
-    load-bearing for that design too.
+    Node groups do not follow the control plane. This is also the primitive the
+    rollback design reuses: a rollback rolls each node group down to the target
+    version through this same call, rather than replacing it with a new group.
     """
 
     def _run(self, eks, target=None, force=False):
@@ -742,17 +801,29 @@ class NodeGroupUpgradeTests(unittest.TestCase):
         self.assertNotIn("version", eks.version_calls[0])
         self.assertEqual(result.toVersion, "1.33")
 
-    def test_a_downgrade_is_refused_with_the_replacement_instruction(self):
-        """EKS refuses a node group version rollback outright. Telling the user to
-        create a replacement is the design's answer, and it must not reach AWS."""
+    def test_a_downgrade_reaches_aws(self):
+        """A node group CAN be rolled back. Verified 2026-12-15 against the live API:
+        `tesserak-ng` went 1.37 -> 1.36 on a 1.37 control plane, reached a terminal
+        state in about seven minutes, and came back ACTIVE with no health issues.
+
+        This test inverts an earlier one that asserted the opposite, because that
+        assertion was load-bearing for a design built on it. The old code refused a
+        downgrade and told the operator to "create a replacement node group" — which
+        `CreateNodegroup` does not permit either, since it only accepts the cluster's
+        own version. The refusal sent people to do something impossible while blocking
+        the one call that worked.
+        """
         eks = _FakeNgEks(
             cluster=self._cluster(version="1.35"),
             ng={"ng-a": {"version": "1.35", "status": "ACTIVE"}},
         )
         result, _, _, err = self._run(eks, target="1.34")
-        self.assertIsNone(result)
-        self.assertIn("new node group", str(err))
-        self.assertEqual(eks.version_calls, [])
+        self.assertIsNone(err)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.fromVersion, "1.35")
+        self.assertEqual(result.toVersion, "1.34")
+        self.assertEqual(len(eks.version_calls), 1)
+        self.assertEqual(eks.version_calls[0].get("version"), "1.34")
 
     def test_a_launch_template_group_cannot_take_a_version(self):
         """AWS: a launch-template group with a custom AMI must not be sent `version`.
@@ -1391,7 +1462,7 @@ class RollbackPlanTests(unittest.TestCase):
         plan = self._plan(eks, versions=versions)
         self.assertFalse(plan.needsExtendedPolicy)
 
-    def test_node_groups_ahead_of_the_target_must_be_replaced(self):
+    def test_node_groups_ahead_of_the_target_must_be_rolled_back(self):
         eks = _FakeRollbackEks(
             cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
             upgrades=self._upgrade(),
@@ -1399,6 +1470,103 @@ class RollbackPlanTests(unittest.TestCase):
         )
         plan = self._plan(eks)
         self.assertEqual(plan.nodeGroupsToReplace, ["ahead"])
+
+    # -- add-on compatibility against the rollback target --------------------
+    # Add-ons are the one component AWS never rolls back. The live case that prompted
+    # this: `tesserak` rolling 1.37 -> 1.36 while kube-proxy sat on
+    # `v1.37.0-eksbuild.48`, which the catalog lists against 1.37 only. AWS's
+    # rollback-readiness insight reports ERROR for it and blocks the call.
+
+    def test_an_addon_that_can_be_moved_offers_the_target_and_blocks_until_it_is(self):
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=self._upgrade(),
+            addons={"kube-proxy": {"addonVersion": "v1.35.0-eksbuild.9", "status": "ACTIVE"}},
+            addon_catalog={
+                "kube-proxy": {"addons": [{"addonName": "kube-proxy", "addonVersions": [
+                    {"addonVersion": "v1.35.0-eksbuild.9",
+                     "compatibilities": [{"clusterVersion": "1.35", "defaultVersion": True}]},
+                    # The shape `kube-proxy v1.36.0-eksbuild.71` has in the live
+                    # catalog: listed against both versions, which is what makes the
+                    # move possible while the control plane is still on the old one.
+                    {"addonVersion": "v1.34.0-eksbuild.7",
+                     "compatibilities": [
+                         {"clusterVersion": "1.34", "defaultVersion": True},
+                         {"clusterVersion": "1.35", "defaultVersion": False},
+                     ]},
+                    # Also compatible with 1.34, but not with the current version, so
+                    # the update endpoint would reject it. Must not be chosen.
+                    {"addonVersion": "v1.34.0-eksbuild.2",
+                     "compatibilities": [{"clusterVersion": "1.34", "defaultVersion": False}]},
+                ]}]},
+            },
+        )
+        plan = self._plan(eks)
+        self.assertFalse(plan.eligible)
+        self.assertEqual(len(plan.addonsToDowngrade), 1)
+        moved = plan.addonsToDowngrade[0]
+        self.assertEqual(moved.name, "kube-proxy")
+        self.assertEqual(moved.currentVersion, "v1.35.0-eksbuild.9")
+        # The newest build below the installed one that BOTH versions accept. Not the
+        # 1.34-only `.2`, which the update call would refuse, and not the installed one.
+        self.assertEqual(moved.targetVersion, "v1.34.0-eksbuild.7")
+        self.assertIn("kube-proxy to v1.34.0-eksbuild.7", plan.reason)
+
+    def test_an_addon_with_no_build_for_the_target_reports_the_deadlock(self):
+        """Nothing is compatible with the target, so there is no move that clears the
+        insight. Reporting an empty target lets the UI name the add-on and say why
+        there is no button, instead of rendering one that fails."""
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=self._upgrade(),
+            addons={"kube-proxy": {"addonVersion": "v1.35.0-eksbuild.9", "status": "ACTIVE"}},
+            addon_catalog={
+                "kube-proxy": {"addons": [{"addonName": "kube-proxy", "addonVersions": [
+                    {"addonVersion": "v1.35.0-eksbuild.9",
+                     "compatibilities": [{"clusterVersion": "1.35", "defaultVersion": True}]},
+                ]}]},
+            },
+        )
+        plan = self._plan(eks)
+        self.assertFalse(plan.eligible)
+        self.assertEqual(len(plan.addonsToDowngrade), 1)
+        self.assertEqual(plan.addonsToDowngrade[0].targetVersion, "")
+        self.assertIn("kube-proxy", plan.reason)
+
+    def test_an_addon_already_compatible_with_the_target_is_not_listed(self):
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=self._upgrade(),
+            addons={"coredns": {"addonVersion": "v1.11.4-eksbuild.2", "status": "ACTIVE"}},
+            addon_catalog={
+                "coredns": {"addons": [{"addonName": "coredns", "addonVersions": [
+                    {"addonVersion": "v1.11.4-eksbuild.2",
+                     "compatibilities": [
+                         {"clusterVersion": "1.34", "defaultVersion": True},
+                         {"clusterVersion": "1.35", "defaultVersion": True},
+                     ]},
+                ]}]},
+            },
+        )
+        plan = self._plan(eks)
+        self.assertEqual(plan.addonsToDowngrade, [])
+        self.assertTrue(plan.eligible)
+
+    def test_an_unreadable_addon_catalog_does_not_block_the_rollback(self):
+        """An unreadable catalog is unknown, not incompatible, and must not be read as
+        a refusal. Unlike the node group list, a blind spot here does not let the
+        control plane move into an unsafe state — AWS re-runs its own readiness insight
+        when the rollback is initiated — so refusing would block a rollback that AWS
+        may well allow, inside a seven-day window that does not wait."""
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=self._upgrade(),
+            addons={"kube-proxy": {"addonVersion": "v1.35.0-eksbuild.9", "status": "ACTIVE"}},
+            addon_catalog={"kube-proxy": RuntimeError("eks:DescribeAddonVersions denied")},
+        )
+        plan = self._plan(eks)
+        self.assertEqual(plan.addonsToDowngrade, [])
+        self.assertTrue(plan.eligible)
 
     def test_an_unreadable_node_group_list_blocks_the_rollback(self):
         """The one rollback read whose failure cannot be waved through.
@@ -1423,7 +1591,7 @@ class RollbackPlanTests(unittest.TestCase):
         self.assertIn("could not be read", plan.reason)
         # The refusal has to name the ordering it could not verify, or the operator
         # reads it as a transient failure and retries into the same hole.
-        self.assertIn("replace", plan.reason)
+        self.assertIn("rolled back", plan.reason)
 
     def test_an_unreadable_single_node_group_also_blocks_the_rollback(self):
         """One group that cannot be read may be the one that is ahead of the target."""

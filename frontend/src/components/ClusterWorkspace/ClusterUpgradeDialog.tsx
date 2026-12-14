@@ -129,6 +129,18 @@ const statusChip = (status: string) => {
  * Every outcome is shown, including "this cluster cannot be upgraded" — the
  * owner's decision is that an unusable control says why rather than disappearing.
  */
+/** An add-on the rollback would strand: its installed build has no counterpart for
+ *  the target version, so AWS blocks the rollback until it is moved.
+ *
+ *  An empty `targetVersion` is the deadlock case — no build is compatible with both
+ *  the target and the version the cluster is on now, so the add-on cannot be moved
+ *  first. The panel names it rather than rendering a button that would fail. */
+interface AddonDowngrade {
+  name: string;
+  currentVersion: string;
+  targetVersion?: string;
+}
+
 interface RollbackPlan {
   clusterName: string;
   region: string;
@@ -138,6 +150,9 @@ interface RollbackPlan {
   eligible: boolean;
   reason: string;
   nodeGroupsToReplace: string[];
+  /** Optional: an older backend omits it, and an absent list must read as "nothing
+   *  to move" rather than as a render error. */
+  addonsToDowngrade?: AddonDowngrade[];
   needsExtendedPolicy: boolean;
   currentPolicy: string;
   /** Where the 7-day window was anchored. AWS publishes no upgrade completion
@@ -160,6 +175,10 @@ const RollbackPanel: React.FC<{
   const [plan, setPlan] = useState<RollbackPlan | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  /** Which node group's roll-back is in flight. Null when none is. */
+  const [ngBusy, setNgBusy] = useState<string | null>(null);
+  /** Which add-on's move is in flight. Null when none is. */
+  const [addonBusy, setAddonBusy] = useState<string | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState('');
   const [done, setDone] = useState<UpgradeResult | null>(null);
@@ -183,6 +202,75 @@ const RollbackPanel: React.FC<{
   React.useEffect(() => {
     load();
   }, [load]);
+
+  /** Roll one node group down to the rollback target.
+   *
+   *  This is the step AWS's rollback guide requires before the control plane moves,
+   *  and it is destructive — it drains and replaces the group's nodes — so it is a
+   *  separate action the operator starts, not something the rollback button does on
+   *  their behalf. It goes through the same node-group upgrade endpoint as an
+   *  upgrade; the backend sends the target version either way.
+   *
+   *  The confirmation checkbox is deliberately not cleared or auto-checked here.
+   *  Rolling a group back starts an async rollout, and the operator still has to
+   *  confirm once it has settled. */
+  const rollBackNodeGroup = async (ngName: string) => {
+    if (!plan) return;
+    setNgBusy(ngName);
+    setError('');
+    try {
+      await request(
+        `/clusters/${encodeURIComponent(clusterName)}/nodegroups/${encodeURIComponent(ngName)}/upgrade${query}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ targetVersion: plan.rollbackTarget }),
+        },
+      );
+      load();
+    } catch (err) {
+      setError(errorMessage(err) || `Could not roll node group ${ngName} back.`);
+    } finally {
+      setNgBusy(null);
+    }
+  };
+
+  /** Move one add-on down to a build the rollback target supports.
+   *
+   *  This goes to the add-on *upgrade* endpoint, which already accepts an explicit
+   *  `addonVersion` and validates it against the cluster's current Kubernetes
+   *  version — not against the rollback target. That is correct here: the control
+   *  plane has not moved yet, so the version being named has to be one the current
+   *  version accepts. The backend only lists add-ons whose only target-compatible
+   *  builds also satisfy the current version.
+   *
+   *  The endpoint is named for the upgrade direction and this is a downgrade. It is
+   *  the same operation — "update this add-on to this version" — and a second
+   *  endpoint would duplicate the compatibility check, the mutation guard and the
+   *  audit record for nothing. */
+  const downgradeAddon = async (addon: AddonDowngrade) => {
+    if (!addon.targetVersion) return;
+    setAddonBusy(addon.name);
+    setError('');
+    try {
+      await request(
+        `/clusters/${encodeURIComponent(clusterName)}/addons/upgrade${query}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            addonName: addon.name,
+            addonVersion: addon.targetVersion,
+          }),
+        },
+      );
+      load();
+    } catch (err) {
+      setError(errorMessage(err) || `Could not move add-on ${addon.name}.`);
+    } finally {
+      setAddonBusy(null);
+    }
+  };
 
   const go = async () => {
     if (!plan) return;
@@ -229,7 +317,53 @@ const RollbackPanel: React.FC<{
       ) : error && !plan ? (
         <Alert severity="error" action={<Button size="small" onClick={load}>Retry</Button>}>{error}</Alert>
       ) : !plan ? null : !plan.eligible ? (
-        <Alert severity="info">{plan.reason || 'This cluster cannot be rolled back.'}</Alert>
+        <>
+          <Alert severity="info">{plan.reason || 'This cluster cannot be rolled back.'}</Alert>
+          {/* Add-ons are the one reason a rollback is refused where the fix is
+              actionable from here, so the refusal and the way out are shown together.
+              Rendering only the reason left the operator with a dead end and no
+              indication of which add-on to move. */}
+          {(plan.addonsToDowngrade || []).length > 0 && (
+            <Alert severity="warning">
+              <Stack spacing={1}>
+                <Typography variant="body2">
+                  Add-on {plan.addonsToDowngrade!.length === 1 ? '' : 's'}{' '}
+                  {plan.addonsToDowngrade!.map((a) => `“${a.name}”`).join(', ')}{' '}
+                  {plan.addonsToDowngrade!.length === 1 ? 'has' : 'have'} no build compatible
+                  with <strong>{plan.rollbackTarget}</strong>. AWS blocks the rollback until
+                  each one is moved.
+                </Typography>
+                <Typography variant="caption">
+                  Add-ons are never rolled back with the control plane, so they stay on the
+                  version the upgrade put them at. Moving one replaces its pods.
+                </Typography>
+                <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
+                  {plan.addonsToDowngrade!.map((a) =>
+                    a.targetVersion ? (
+                      <Button
+                        key={a.name}
+                        size="small"
+                        variant="outlined"
+                        disabled={addonBusy !== null}
+                        onClick={() => downgradeAddon(a)}
+                      >
+                        {addonBusy === a.name
+                          ? 'Moving…'
+                          : `Move “${a.name}” ${a.currentVersion} → ${a.targetVersion}`}
+                      </Button>
+                    ) : (
+                      <Typography key={a.name} variant="body2" color="text.secondary">
+                        {a.name} {a.currentVersion}: no build is compatible with both{' '}
+                        {plan.rollbackTarget} and the cluster's current{' '}
+                        {plan.currentVersion}, so it cannot be moved first.
+                      </Typography>
+                    ),
+                  )}
+                </Stack>
+              </Stack>
+            </Alert>
+          )}
+        </>
       ) : (
         <>
           <Typography variant="body2">
@@ -273,13 +407,29 @@ const RollbackPanel: React.FC<{
                 <Typography variant="body2">
                   Node group {plan.nodeGroupsToReplace.length === 1 ? '' : 's'}{' '}
                   {plan.nodeGroupsToReplace.map((n) => `“${n}”`).join(', ')} {plan.nodeGroupsToReplace.length === 1 ? 'is' : 'are'} on
-                  a newer version than {plan.rollbackTarget}. EKS cannot downgrade a node group —
-                  create a replacement at {plan.rollbackTarget}, drain and remove the old ones.
+                  a newer version than {plan.rollbackTarget}. Roll {plan.nodeGroupsToReplace.length === 1 ? 'it' : 'them'} back and
+                  wait for each to settle before rolling the control plane.
                 </Typography>
                 <Typography variant="caption">
                   Rolling the control plane back first would leave kubelet newer than the API
-                  server, which Kubernetes does not support.
+                  server, which Kubernetes does not support. Rolling a node group back drains
+                  and replaces its nodes.
                 </Typography>
+                <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
+                  {plan.nodeGroupsToReplace.map((n) => (
+                    <Button
+                      key={n}
+                      size="small"
+                      variant="outlined"
+                      disabled={busy || ngBusy !== null}
+                      onClick={() => rollBackNodeGroup(n)}
+                    >
+                      {ngBusy === n
+                        ? 'Rolling back…'
+                        : `Roll “${n}” back to ${plan.rollbackTarget}`}
+                    </Button>
+                  ))}
+                </Stack>
                 <FormControlLabel
                   control={
                     <Checkbox
@@ -288,7 +438,7 @@ const RollbackPanel: React.FC<{
                       onChange={(e) => setConfirmed(e.target.checked)}
                     />
                   }
-                  label="I have replaced these node groups"
+                  label="These node groups have settled on the target version"
                 />
               </Stack>
             </Alert>

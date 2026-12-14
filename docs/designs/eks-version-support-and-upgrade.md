@@ -290,6 +290,27 @@ hint at best.
 The contradiction is real and both sources are AWS. Rather than settle it empirically, the owner
 resolved it around: **do not downgrade the node group. Replace it.**
 
+> **CORRECTED 2026-12-15 — this resolution is void, and the workaround it chose was never
+> executable.**
+>
+> 1. **The contradiction was settled.** On the live `tesserak` cluster a node group at 1.37 on a
+>    1.37 control plane was rolled back to 1.36 with `UpdateNodegroupVersion`. Update `306618d3`
+>    reached a terminal state in about seven minutes and the group returned ACTIVE on
+>    `1.36.7-20261210` with empty health. The rollback user guide is the source that holds; the
+>    API reference's sentence is wrong. Still unverified: whether this works outside the 7-day
+>    window, or further back than one minor version.
+> 2. **"Replace it" was never possible.** `CreateNodegroup` accepts only the cluster's own
+>    Kubernetes version — *"the Kubernetes version of the cluster is used, and this is the only
+>    accepted specified value"*. Step 1 below ("create the replacement node group at the target
+>    version") describes an operation AWS refuses. Everything in this section that depends on it
+>    is void, including the three-step sequence.
+>
+> The ordering constraint survives and is still correct: kubelet may not be newer than the API
+> server, so node groups move before the control plane. What changed is *how* — roll each group
+> back through `UpdateNodegroupVersion`, which is the call this section declined to use.
+>
+> See the 2026-12-15 entries in `CHANGELOG.md` and `docs/FEATURES.md`.
+
 For a rollback from 1.35 to 1.34, Tesserak instructs the operator to create a **new** node group
 at 1.34 before the control plane is rolled back. Tesserak already resolves the AMI for a node
 group from its Kubernetes version — `_get_eks_ami_sync` reads

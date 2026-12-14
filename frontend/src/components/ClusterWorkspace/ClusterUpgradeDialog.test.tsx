@@ -234,6 +234,16 @@ describe('ClusterUpgradeDialog — rollback panel', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: /^Roll back to 1\.34$/i })).toBeInTheDocument());
   };
 
+  /** Open the panel without waiting for the rollback button.
+   *
+   *  An ineligible plan never renders that button, so `openRollback` would time out
+   *  on exactly the plans where the actionable content matters most — the refused
+   *  rollback that still offers add-on or node group moves. */
+  const openRollbackPanel = async () => {
+    const button = await waitFor(() => screen.getByRole('button', { name: /Roll back…/i }));
+    fireEvent.click(button);
+  };
+
   it('reaches the rollback panel from the plan view', async () => {
     mockFetch({});
     render(<ClusterUpgradeDialog {...baseProps} />);
@@ -296,7 +306,7 @@ describe('ClusterUpgradeDialog — rollback panel', () => {
     expect(screen.getByText(/billed per cluster-hour/i)).toBeInTheDocument();
   });
 
-  it('requires confirming node group replacement before the button enables', async () => {
+  it('offers to roll the node group back and gates the button on confirming', async () => {
     mockFetch({
       rollback: { nodeGroupsToReplace: ['ng-old'], currentVersion: '1.35', rollbackTarget: '1.34' },
     });
@@ -305,10 +315,116 @@ describe('ClusterUpgradeDialog — rollback panel', () => {
 
     const go = await waitFor(() => screen.getByRole('button', { name: /^Roll back to 1\.34$/i }));
     expect(go).toBeDisabled();
-    expect(screen.getByText(/EKS cannot downgrade a node group/i)).toBeInTheDocument();
+    // The instruction is actionable now. It used to read "create a replacement at
+    // 1.34", which `CreateNodegroup` does not permit — it only accepts the cluster's
+    // own version — so it sent the operator somewhere that does not exist.
+    expect(
+      screen.getByRole('button', { name: /Roll .ng-old. back to 1\.34/i }),
+    ).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('checkbox'));
     await waitFor(() => expect(go).toBeEnabled());
+  });
+
+  it('posts the node group downgrade at the rollback target', async () => {
+    const calls = mockFetch({
+      rollback: { nodeGroupsToReplace: ['ng-old'], currentVersion: '1.35', rollbackTarget: '1.34' },
+    });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await openRollback();
+
+    const roll = await waitFor(() =>
+      screen.getByRole('button', { name: /Roll .ng-old. back to 1\.34/i }),
+    );
+    fireEvent.click(roll);
+
+    await waitFor(() => {
+      expect(
+        calls.find((c) => c.method === 'POST' && c.url.includes('/nodegroups/ng-old/upgrade')),
+      ).toBeTruthy();
+    });
+    const post = calls.find(
+      (c) => c.method === 'POST' && c.url.includes('/nodegroups/ng-old/upgrade'),
+    )!;
+    expect(post.body).toEqual({ targetVersion: '1.34' });
+  });
+
+  it('offers to move an incompatible add-on when the rollback is refused', async () => {
+    mockFetch({
+      rollback: {
+        eligible: false,
+        reason: 'Add-ons are not rolled back and AWS blocks this rollback.',
+        addonsToDowngrade: [
+          { name: 'kube-proxy', currentVersion: 'v1.37.0-eksbuild.48', targetVersion: 'v1.36.0-eksbuild.74' },
+        ],
+      },
+    });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await openRollbackPanel();
+
+    // The refusal and the way out render together. Showing only the reason left the
+    // operator with a dead end and no indication of which add-on to move.
+    expect(await screen.findByText(/Add-ons are not rolled back/i)).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: /Move .kube-proxy./ }),
+    ).toBeInTheDocument();
+  });
+
+  it('posts the add-on move with an explicit version', async () => {
+    const calls = mockFetch({
+      rollback: {
+        eligible: false,
+        reason: 'blocked',
+        addonsToDowngrade: [
+          { name: 'kube-proxy', currentVersion: 'v1.37.0-eksbuild.48', targetVersion: 'v1.36.0-eksbuild.74' },
+        ],
+      },
+    });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await openRollbackPanel();
+
+    const move = await waitFor(() => screen.getByRole('button', { name: /Move .kube-proxy./ }));
+    fireEvent.click(move);
+
+    await waitFor(() => {
+      expect(calls.find((c) => c.method === 'POST' && c.url.includes('/addons/upgrade'))).toBeTruthy();
+    });
+    const post = calls.find((c) => c.method === 'POST' && c.url.includes('/addons/upgrade'))!;
+    // The version is named explicitly. Letting the endpoint resolve "newest
+    // compatible" would pick a 1.37 build and leave the insight failing.
+    expect(post.body).toEqual({
+      addonName: 'kube-proxy',
+      addonVersion: 'v1.36.0-eksbuild.74',
+    });
+  });
+
+  it('names a stuck add-on without offering a button', async () => {
+    mockFetch({
+      rollback: {
+        eligible: false,
+        reason: 'blocked',
+        addonsToDowngrade: [
+          { name: 'kube-proxy', currentVersion: 'v1.37.0-eksbuild.48', targetVersion: '' },
+        ],
+      },
+    });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await openRollbackPanel();
+
+    // An empty target means no build satisfies both the target and the cluster's
+    // current version, so there is nothing to click. Saying so beats rendering a
+    // button that the backend would reject.
+    expect(await waitFor(() => screen.getByText(/cannot be moved first/i))).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Move .kube-proxy./ })).toBeNull();
+  });
+
+  it('renders an older backend that sends no addonsToDowngrade', async () => {
+    mockFetch({ rollback: { eligible: true } });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await openRollback();
+
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Roll back to 1\.34$/i })).toBeInTheDocument());
+    expect(screen.queryByText(/cannot be moved first/i)).toBeNull();
   });
 
   it('posts the confirmation flag once checked', async () => {
