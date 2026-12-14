@@ -363,6 +363,14 @@ const RollbackPanel: React.FC<{
               </Stack>
             </Alert>
           )}
+          {/* The eligible branch renders its own Cancel beside the rollback button.
+              This branch renders no button at all, and the dialog's footer Cancel is
+              disabled while the panel is open, so without one here the panel cannot be
+              dismissed — an ineligible plan became a dead end the operator could only
+              leave by reloading the page. */}
+          <Stack direction="row" spacing={1} justifyContent="flex-end">
+            <Button size="small" onClick={onClose}>Cancel</Button>
+          </Stack>
         </>
       ) : (
         <>

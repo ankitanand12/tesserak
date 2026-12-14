@@ -418,6 +418,23 @@ describe('ClusterUpgradeDialog — rollback panel', () => {
     expect(screen.queryByRole('button', { name: /Move .kube-proxy./ })).toBeNull();
   });
 
+  it('lets the operator dismiss an ineligible rollback panel', async () => {
+    mockFetch({ rollback: { eligible: false, reason: 'The last in-place upgrade was 9 days ago.' } });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await openRollbackPanel();
+
+    // The eligible branch renders Cancel beside the rollback button. An ineligible
+    // plan rendered neither, and the dialog's footer Cancel is disabled while the
+    // panel is open — so the panel could not be dismissed at all and the only way
+    // out was reloading the page. Found by clicking through the live UI.
+    await waitFor(() =>
+      expect(
+        screen.getAllByRole('button', { name: /^Cancel$/i })
+          .some((b) => !(b as HTMLButtonElement).disabled),
+      ).toBe(true),
+    );
+  });
+
   it('renders an older backend that sends no addonsToDowngrade', async () => {
     mockFetch({ rollback: { eligible: true } });
     render(<ClusterUpgradeDialog {...baseProps} />);
