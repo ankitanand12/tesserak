@@ -1024,9 +1024,16 @@ class AddonUpgradeTests(unittest.TestCase):
         return result, None
 
     def _eks(self, cluster_version="1.34"):
+        # The catalog is part of the default fixture because `_upgrade_addon_sync`
+        # now resolves the target version itself. Without it the resolver cannot
+        # answer and the call is refused rather than sent as a no-op.
         return _FakeAddonEks(
             cluster={"name": "demo", "version": cluster_version, "status": "ACTIVE"},
             addons={"vpc-cni": {"addonName": "vpc-cni", "addonVersion": "v1.18.0"}},
+            addon_versions={"vpc-cni": [{"addonVersions": [
+                {"addonVersion": "v1.18.0", "compatibilities": [{"clusterVersion": cluster_version, "defaultVersion": True}]},
+                {"addonVersion": "v1.19.0", "compatibilities": [{"clusterVersion": cluster_version, "defaultVersion": False}]},
+            ]}]},
         )
 
     def test_an_addon_update_defaults_to_preserve(self):
@@ -1048,12 +1055,52 @@ class AddonUpgradeTests(unittest.TestCase):
         self.assertIn("resolveConflicts", str(err))
         self.assertEqual(eks.addon_calls, [])
 
-    def test_omitting_the_version_lets_aws_resolve_the_compatible_one(self):
+    def test_omitting_the_version_resolves_one_rather_than_trusting_aws(self):
+        """EKS does NOT resolve to the newest compatible build when the version is
+        absent. On 2026-12-14 an omitted `addonVersion` returned Successful with an
+        empty error list and left kube-proxy on the version it already ran.
+
+        This test used to assert the opposite -- that omitting it was fine and the
+        response would carry the literal "(latest compatible)" -- which is why the
+        defect shipped with a green suite.
+        """
         eks = self._eks()
         result, err = self._run(eks, addonName="vpc-cni")
         self.assertIsNone(err)
-        self.assertNotIn("addonVersion", eks.addon_calls[0])
-        self.assertEqual(result.toVersion, "(latest compatible)")
+        self.assertEqual(eks.addon_calls[0].get("addonVersion"), "v1.19.0")
+        self.assertEqual(result.toVersion, "v1.19.0")
+
+    def test_the_placeholder_string_is_never_a_target_version(self):
+        eks = self._eks()
+        result, err = self._run(eks, addonName="vpc-cni")
+        self.assertIsNone(err)
+        self.assertNotIn("(latest compatible)", result.toVersion)
+        self.assertRegex(result.toVersion, r"^v\d")
+
+    def test_already_newest_is_refused_instead_of_sent_as_a_no_op(self):
+        eks = self._eks()
+        eks._addons["vpc-cni"]["addonVersion"] = "v1.19.0"
+        result, err = self._run(eks, addonName="vpc-cni")
+        self.assertIsNone(result)
+        self.assertEqual(getattr(err, "status_code", None), 409)
+        self.assertEqual(eks.addon_calls, [])
+
+    def test_an_unreadable_catalog_is_refused_instead_of_sent_as_a_no_op(self):
+        # Refusing beats sending a request known to do nothing while reporting
+        # success. The caller can still name a version explicitly.
+        eks = self._eks()
+        eks._addon_versions = {}
+        result, err = self._run(eks, addonName="vpc-cni")
+        self.assertIsNone(result)
+        self.assertEqual(getattr(err, "status_code", None), 502)
+        self.assertEqual(eks.addon_calls, [])
+
+    def test_a_catalog_failure_for_one_addon_does_not_break_an_explicit_version(self):
+        eks = self._eks()
+        eks._addon_versions = {}
+        result, err = self._run(eks, addonName="vpc-cni", addonVersion="v1.19.0")
+        self.assertIsNone(err)
+        self.assertEqual(eks.addon_calls[0].get("addonVersion"), "v1.19.0")
 
     def test_an_incompatible_version_is_refused_before_aws_sees_it(self):
         eks = self._eks()

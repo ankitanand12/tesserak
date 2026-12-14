@@ -363,6 +363,19 @@ Resources:
                   Resource:
                     - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/*'
                     - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/*'
+                # IRSA roles for AWS add-ons whose controller calls EC2/EKS from
+                # inside the cluster (aws-ebs-csi-driver today). Scoped to the
+                # TesserakEksAddon- name prefix so this cannot be used to mint
+                # an arbitrary role. Without it create_addon's
+                # serviceAccountRoleArn has nothing to point at and the add-on
+                # controller falls back to instance metadata and crash-loops.
+                - Sid: AddonIrsaRoles
+                  Effect: Allow
+                  Action:
+                    - iam:CreateRole
+                    - iam:AttachRolePolicy
+                    - iam:TagRole
+                  Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/TesserakEksAddon-*'
                 - Sid: PassDedicatedEksRolesOnly
                   Effect: Allow
                   Action: iam:PassRole

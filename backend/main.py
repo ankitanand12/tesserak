@@ -6,6 +6,7 @@ from pydantic import BaseModel
 import asyncio
 import boto3
 from botocore.config import Config
+from botocore.exceptions import ClientError
 from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
@@ -929,17 +930,183 @@ async def get_addon_versions(
         logger.error(f"Error in get_addon_versions: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
-async def install_aws_addon(eks_client, cluster_name: str, addon: AddonModel, eks_version: str) -> dict:
+# --- Add-on IRSA ------------------------------------------------------------
+#
+# EKS add-ons whose controller calls AWS APIs from inside the cluster need an
+# IAM role bound to their Kubernetes ServiceAccount. Without that binding the
+# controller falls back to EC2 instance metadata, which a pod cannot always
+# reach; the driver's startup probe then fails and the controller crash-loops.
+#
+# On cluster "tesserak" that left aws-ebs-csi-driver DEGRADED with a
+# CrashLoopBackOff controller, and because the add-on's own PodDisruptionBudget
+# then reported zero healthy pods it blocked node group drains with
+# PodEvictionFailure — on two separate attempts.
+#
+# Only add-ons that genuinely need this are listed. The add-ons Tesserak
+# selects by default (vpc-cni, kube-proxy, coredns) do not, which is why
+# cluster creation works without any of this.
+
+_ADDON_IRSA_PROFILES: Dict[str, Dict[str, str]] = {
+    "aws-ebs-csi-driver": {
+        "serviceAccount": "ebs-csi-controller-sa",
+        "namespace": "kube-system",
+        "policyArn": "arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy",
+        "roleSlug": "ebs-csi-driver",
+    },
+}
+
+# Amazon Root CA 1. Amazon rotates its root CAs, and a stale thumbprint fails
+# trust validation silently rather than raising, so operators can override the
+# list without a code change.
+_DEFAULT_OIDC_THUMBPRINTS: Tuple[str, ...] = ("06b25927c42a721631c1efd9431e648fa62e1e39",)
+
+_ADDON_ROLE_PREFIX = "TesserakEksAddon"
+
+
+def _oidc_thumbprint_list() -> List[str]:
+    raw = os.getenv("TESSERAK_OIDC_THUMBPRINTS", "")
+    thumbs = [t.strip().lower() for t in raw.split(",") if t.strip()]
+    return thumbs or list(_DEFAULT_OIDC_THUMBPRINTS)
+
+
+def _addon_irsa_role_name(cluster_name: str, role_slug: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", (cluster_name or "").strip()).strip("-").lower()[:20] or "cluster"
+    return f"{_ADDON_ROLE_PREFIX}-{role_slug}-{slug}"[:64]
+
+
+def _arn_partition_and_account(cluster_arn: str) -> Tuple[str, str]:
+    parts = (cluster_arn or "").split(":")
+    partition = parts[1] if len(parts) > 1 and parts[1] else "aws"
+    account_id = parts[4] if len(parts) > 4 else ""
+    return partition, account_id
+
+
+def _ensure_oidc_provider_sync(iam_client, oidc_issuer: str, partition: str, account_id: str) -> Optional[str]:
+    """Return the IAM OIDC provider ARN for an EKS issuer, creating it if absent."""
+    issuer = (oidc_issuer or "").rstrip("/")
+    if not issuer:
+        return None
+    host = issuer.split("://", 1)[-1]
+    provider_arn = f"arn:{partition}:iam::{account_id}:oidc-provider/{host}"
+    try:
+        iam_client.get_open_id_connect_provider(OpenIDConnectProviderArn=provider_arn)
+        return provider_arn
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "NoSuchEntity":
+            raise
+    iam_client.create_open_id_connect_provider(
+        Url=issuer,
+        ClientIDList=["sts.amazonaws.com"],
+        ThumbprintList=_oidc_thumbprint_list(),
+        Tags=[{"Key": "ManagedBy", "Value": "Tesserak"}],
+    )
+    logger.info("Created IAM OIDC provider %s", _sanitize_log_value(provider_arn))
+    return provider_arn
+
+
+def _ensure_addon_irsa_role_sync(
+    iam_client,
+    oidc_issuer: str,
+    cluster_arn: str,
+    cluster_name: str,
+    addon_id: str,
+) -> Optional[str]:
+    """Create (or reuse) the IRSA role an add-on's controller needs, and return its ARN."""
+    profile = _ADDON_IRSA_PROFILES.get(addon_id)
+    if not profile:
+        return None
+    partition, account_id = _arn_partition_and_account(cluster_arn)
+    if not account_id:
+        logger.warning("Cannot build an IRSA role without an account id; skipping %s", _sanitize_log_value(addon_id))
+        return None
+
+    provider_arn = _ensure_oidc_provider_sync(iam_client, oidc_issuer, partition, account_id)
+    if not provider_arn:
+        return None
+
+    role_name = _addon_irsa_role_name(cluster_name, profile["roleSlug"])
+    oidc_host = (oidc_issuer or "").rstrip("/").split("://", 1)[-1]
+    subject = f"system:serviceaccount:{profile['namespace']}:{profile['serviceAccount']}"
+    trust = {
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"Federated": provider_arn},
+            "Action": "sts:AssumeRoleWithWebIdentity",
+            "Condition": {"StringEquals": {
+                f"{oidc_host}:aud": "sts.amazonaws.com",
+                f"{oidc_host}:sub": subject,
+            }},
+        }],
+    }
+
+    try:
+        role_arn = iam_client.get_role(RoleName=role_name)["Role"]["Arn"]
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "NoSuchEntity":
+            raise
+        iam_client.create_role(
+            RoleName=role_name,
+            AssumeRolePolicyDocument=json.dumps(trust),
+            Description=f"IRSA role for the {profile['roleSlug']} add-on on cluster {cluster_name}",
+            Tags=[{"Key": "ManagedBy", "Value": "Tesserak"}, {"Key": "Cluster", "Value": cluster_name}],
+        )
+        role_arn = f"arn:{partition}:iam::{account_id}:role/{role_name}"
+
+    try:
+        iam_client.attach_role_policy(RoleName=role_name, PolicyArn=profile["policyArn"])
+    except ClientError as exc:
+        # Re-attaching an already-attached policy is the common case, not a fault.
+        if exc.response.get("Error", {}).get("Code") not in ("EntityAlreadyExists", "LimitExceeded"):
+            logger.warning(
+                "Could not attach %s to %s: %s",
+                _sanitize_log_value(profile["policyArn"]),
+                _sanitize_log_value(role_name),
+                _sanitize_log_value(exc),
+            )
+    return role_arn
+
+
+async def install_aws_addon(
+    eks_client,
+    cluster_name: str,
+    addon: AddonModel,
+    eks_version: str,
+    iam_client: Any = None,
+    oidc_issuer: str = "",
+    cluster_arn: str = "",
+) -> dict:
     """Install an AWS addon in the cluster, checking compatibility first."""
     compatible_version = await get_compatible_aws_addon_version(eks_client, addon.id, eks_version, addon.version)
     if not compatible_version:
         return {"status": "error", "details": f"No compatible version found for {addon.id} with EKS {eks_version}"}
+
+    extra: Dict[str, Any] = {}
+    if iam_client is not None and addon.id in _ADDON_IRSA_PROFILES:
+        try:
+            role_arn = await asyncio.to_thread(
+                _ensure_addon_irsa_role_sync, iam_client, oidc_issuer, cluster_arn, cluster_name, addon.id
+            )
+            if role_arn:
+                extra["serviceAccountRoleArn"] = role_arn
+        except Exception as exc:
+            # Best-effort: a failure here must not abort the install, but it has
+            # to be logged or the controller crash-loops with nothing in the
+            # Tesserak logs to explain it.
+            logger.warning(
+                "IRSA setup failed for add-on %s on %s; installing without it: %s",
+                _sanitize_log_value(addon.id),
+                _sanitize_log_value(cluster_name),
+                _sanitize_log_value(exc),
+            )
+
     try:
         response = eks_client.create_addon(
             clusterName=cluster_name,
             addonName=addon.id,
             addonVersion=compatible_version,
-            resolveConflicts='OVERWRITE'
+            resolveConflicts='OVERWRITE',
+            **extra,
         )
         return {"status": "success", "details": response["addon"], "usedVersion": compatible_version}
     except Exception as e:
@@ -1820,9 +1987,29 @@ async def _finalize_cluster_addons(
                 )
 
         community_results: List[Dict[str, Any]] = []
+        oidc_issuer = (((cluster_info.get("identity") or {}).get("oidc")) or {}).get("issuer") or ""
+        needs_irsa = any(a.type == "aws" and a.id in _ADDON_IRSA_PROFILES for a in addons)
+        iam_client = None
+        if needs_irsa:
+            try:
+                iam_client = _pooled_boto_client("iam", conn, region=region, config=AWS_FAST_CFG)
+            except Exception as exc:
+                logger.warning(
+                    "Could not build an IAM client for add-on IRSA on %s: %s",
+                    _sanitize_log_value(cluster_name),
+                    _sanitize_log_value(exc),
+                )
         for addon in addons:
             if addon.type == "aws":
-                await install_aws_addon(eks_client, cluster_name, addon, eks_version)
+                await install_aws_addon(
+                    eks_client,
+                    cluster_name,
+                    addon,
+                    eks_version,
+                    iam_client=iam_client,
+                    oidc_issuer=oidc_issuer,
+                    cluster_arn=cluster_info.get("arn") or "",
+                )
             else:
                 res = await install_community_addon(conn, region, cluster_name, addon, cluster_info)
                 community_results.append(res)
@@ -4708,14 +4895,41 @@ def _upgrade_addon_sync(
 
     from_version = addon.get("addonVersion") or ""
 
-    # Resolving to the latest compatible version is what AWS does when
-    # `addonVersion` is absent, and it is the right default for "upgrade this
-    # add-on" — pinning a version the caller guessed would defeat it. When a
-    # version is named it is checked against the add-on's own compatibility list
-    # for the cluster's Kubernetes version, because an incompatible pair is
-    # rejected by EKS with an error that does not say why.
+    # Resolve the target here rather than leaning on AWS. EKS does NOT pick the
+    # newest compatible build when `addonVersion` is absent: on 2026-12-14 an
+    # omitted version produced an update that returned Successful with an empty
+    # error list and left kube-proxy on the version it already ran. Resolving in
+    # Tesserak also makes the target the plan advertised, the version sent, and
+    # the version applied one value instead of three.
+    #
+    # When a version IS named it is checked against the add-on's own
+    # compatibility list for the cluster's Kubernetes version, because an
+    # incompatible pair is rejected by EKS with an error that does not say why.
     target_version = (payload.addonVersion or "").strip()
     cluster_version = cluster.get("version") or ""
+
+    if not target_version and cluster_version:
+        newer = _newer_compatible_addon_version(eks, addon_name, from_version, cluster_version)
+        if newer is False:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"{addon_name} is already on the newest version compatible with "
+                    f"cluster {cluster_version}; there is nothing to upgrade to."
+                ),
+            )
+        if not isinstance(newer, str):
+            # Refusing is better than sending a request known to be a no-op that
+            # reports success. The caller can still name a version explicitly.
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    f"Could not determine a compatible target version for {addon_name} "
+                    f"on cluster {cluster_version}, so no upgrade was sent. "
+                    f"Pass addonVersion explicitly to proceed."
+                ),
+            )
+        target_version = newer
     if target_version and cluster_version:
         try:
             available = eks.describe_addon_versions(addonName=addon_name).get("addons", [])
@@ -4754,6 +4968,18 @@ def _upgrade_addon_sync(
     except Exception:
         pass
 
+    if not target_version:
+        # Reached only when the cluster reported no Kubernetes version to resolve
+        # against. Sending the request without a version is the silent no-op this
+        # branch exists to prevent.
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                f"Could not determine a target version for {addon_name}: the cluster "
+                f"reported no Kubernetes version. Pass addonVersion explicitly."
+            ),
+        )
+
     slot_key = f"{cluster_name}:addon:{addon_name}"
     conflict = _claim_mutation(slot_key)
     if conflict:
@@ -4767,7 +4993,7 @@ def _upgrade_addon_sync(
         cluster_name=cluster_name,
         mutation_type="addon_upgrade",
         from_version=from_version,
-        to_version=target_version or "(latest compatible)",
+        to_version=target_version,
         status="initiated",
         detail=f"resolveConflicts={mode}",
     )
@@ -4811,7 +5037,7 @@ def _upgrade_addon_sync(
         clusterName=cluster_name,
         addonName=addon_name,
         fromVersion=from_version,
-        toVersion=target_version or "(latest compatible)",
+        toVersion=target_version,
         updateId=update_id,
         status=update.get("status") or "",
         resolveConflicts=mode,
