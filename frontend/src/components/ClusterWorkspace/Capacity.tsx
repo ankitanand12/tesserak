@@ -48,7 +48,7 @@ import {
 } from './api';
 import ClusterUpgradeDialog from './ClusterUpgradeDialog';
 import SupportChip from '../SupportChip';
-import { isNewer } from './versionCompare';
+import { isNewer, upgradeButtonCopy } from './versionCompare';
 import type { ClusterSupport } from '../../types/cluster';
 
 /** One entry per region: the newest EKS version AWS will create a control plane at.
@@ -241,13 +241,12 @@ export function ClusterSummaryPanel({
   // upgrade; `support.version` is what AWS reports for the cluster itself, and is
   // what an upgrade actually moves.
   const controlPlaneVersion = support?.version || '';
-  // A cluster with no version must not be offered an upgrade. `isNewer` parses "" as
-  // [0] and returns true against any target, so without this the panel rendered
-  // "Upgrade to 1.37" with a tooltip reading "from  to 1.37" — reachable for a
-  // CREATE_PENDING cluster, and for one AWS no longer has. The Fleet table has always
-  // carried this guard (`if (!current || !latest || !isNewer(...))`); the panel was
-  // missing the `!current` half.
-  const upgradeAvailable = controlPlaneVersion !== '' && isNewer(regionLatest, controlPlaneVersion);
+  // "Does this cluster have anything to upgrade?", not "is the control plane
+  // behind?". A current control plane still leaves node groups and add-ons behind,
+  // and this panel was the only way in to them. The Fleet table below keeps the
+  // control-plane-only gate on purpose: it renders one row per cluster and cannot
+  // afford a plan read per row, so it stays a glance at the control plane.
+  const upgradeCopy = upgradeButtonCopy(regionLatest, controlPlaneVersion);
 
   const browse = workspacePath(cluster, 'browse');
   const totalNodes = data.nodes?.total ?? 0;
@@ -284,8 +283,8 @@ export function ClusterSummaryPanel({
               Observed {new Date(data.observed_at).toLocaleString()}
               {data.namespace ? ` · NS ${data.namespace}` : ''}
             </Typography>
-            {upgradeAvailable && (
-              <Tooltip title={`Upgrade the control plane from ${controlPlaneVersion} to ${regionLatest}`}>
+            {upgradeCopy && (
+              <Tooltip title={upgradeCopy.title}>
                 <span>
                   <Button
                     size="small"
@@ -294,7 +293,7 @@ export function ClusterSummaryPanel({
                     onClick={() => setUpgradeOpen(true)}
                     sx={{ mt: 1.25, fontWeight: 700, textTransform: 'none' }}
                   >
-                    Upgrade to {regionLatest}
+                    {upgradeCopy.label}
                   </Button>
                 </span>
               </Tooltip>

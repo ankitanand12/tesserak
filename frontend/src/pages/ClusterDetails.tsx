@@ -86,7 +86,7 @@ import { apiUrl } from '../config/api';
 import { request, withQuery, workspacePath } from '../components/ClusterWorkspace/api';
 import { ClusterAccessPanel } from '../components/ClusterWorkspace/ClusterAccessPanel';
 import ClusterUpgradeDialog from '../components/ClusterWorkspace/ClusterUpgradeDialog';
-import { isNewer } from '../components/ClusterWorkspace/versionCompare';
+import { upgradeButtonCopy } from '../components/ClusterWorkspace/versionCompare';
 import SupportChip from '../components/SupportChip';
 import type { ClusterSupport } from '../types/cluster';
 import { fetchWithSwr, invalidateSwrCache, readSwrCache } from '../utils/swrCache';
@@ -747,13 +747,11 @@ export const ClusterDetails: React.FC = () => {
   // describe_cluster, so unlike the workspace panel it is a usable comparison even
   // when the support read failed and `support.version` is missing.
   const controlPlaneVersion = support?.version || c?.version || '';
-  // The current version must exist before an upgrade can be offered. `isNewer` parses
-  // "" as [0], so it returns true against any target, which put an "Upgrade to 1.37"
-  // button with a tooltip reading "from  to 1.37" on both states that have no version:
-  // an `awsMissing` cluster (describe_cluster 404s, `cluster` is null, the support read
-  // 500s, but the catalog read still succeeds) and a CREATE_PENDING one. The Fleet
-  // table has always guarded this; the workspace panel did not until the same fix.
-  const upgradeAvailable = controlPlaneVersion !== '' && isNewer(regionLatest, controlPlaneVersion);
+  // Not "is the control plane behind?" — "does this cluster have anything to
+  // upgrade?". A current control plane still leaves node groups and add-ons behind,
+  // and this page was the only way in to them. See upgradeButtonCopy for why the
+  // empty-version guards stay.
+  const upgradeCopy = upgradeButtonCopy(regionLatest, controlPlaneVersion);
   const tagEntries = Object.entries(detail?.tags || {});
   const loggingEntries = c?.logging || [];
   const activeSelectedAwsAddon = selectedAwsAddon
@@ -972,8 +970,8 @@ export const ClusterDetails: React.FC = () => {
                   }}
                 />
               )}
-              {upgradeAvailable && (
-                <Tooltip title={`Upgrade the control plane from ${controlPlaneVersion} to ${regionLatest}`}>
+              {upgradeCopy && (
+                <Tooltip title={upgradeCopy.title}>
                   <span>
                     <Button
                       size="small"
@@ -982,7 +980,7 @@ export const ClusterDetails: React.FC = () => {
                       onClick={() => setUpgradeOpen(true)}
                       sx={{ fontWeight: 700, textTransform: 'none' }}
                     >
-                      Upgrade to {regionLatest}
+                      {upgradeCopy.label}
                     </Button>
                   </span>
                 </Tooltip>

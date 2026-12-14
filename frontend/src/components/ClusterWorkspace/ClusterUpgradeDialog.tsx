@@ -37,6 +37,9 @@ interface UpgradePlan {
   upgradeAvailable: boolean;
   steps: UpgradeStep[];
   unavailableReason: string;
+  /** Reads that failed. Optional because a plan from an older backend has no such
+   *  field, and treating its absence as "nothing failed" is the safer reading. */
+  warnings?: string[];
 }
 
 interface UpgradeResult {
@@ -63,6 +66,33 @@ const STEP_LABEL: Record<string, string> = {
   nodegroup: 'Node group',
   addon: 'Add-on',
 };
+
+/** What to tell an operator when the plan has no upgradeable step.
+ *
+ *  The backend's `unavailableReason` covers the failures it knows about — a
+ *  cluster that is not ACTIVE, a catalog it could not read. It does not cover a
+ *  plan that simply came back empty, because that is not a failure, and saying
+ *  "this cluster cannot be upgraded" about a cluster that is perfectly current
+ *  reads as a fault. The fallback names the ordinary case instead. */
+export function noWorkReason(plan: UpgradePlan): string {
+  return plan.unavailableReason || 'No upgrades are available for this cluster right now.';
+}
+
+/** Reads that failed, shown where they change what the list means.
+ *
+ *  A plan step is missing for one of two reasons — there was nothing to list, or the
+ *  read was refused — and the step list looks identical either way. Without these the
+ *  operator reads an empty list as a clean bill of health. */
+export function PlanWarnings({ warnings }: { warnings?: string[] }) {
+  if (!warnings || warnings.length === 0) return null;
+  return (
+    <Stack spacing={0.75}>
+      {warnings.map((warning) => (
+        <Alert key={warning} severity="warning">{warning}</Alert>
+      ))}
+    </Stack>
+  );
+}
 
 /** AWS update statuses that end the poll. `CANCELLED` is terminal too — the
  *  Auto Mode rollback docs describe cancelling and retrying as distinct actions,
@@ -344,6 +374,16 @@ const ClusterUpgradeDialog: React.FC<Props> = ({
   // edit.
   const controlPlane = plan?.steps.find((s) => s.kind === 'control_plane');
   const nodeGroups = plan?.steps.filter((s) => s.kind === 'nodegroup') ?? [];
+  /** Groups listed as behind that the upgrade path will refuse — a launch template,
+   *  or a group still settling. The advisory below counts them separately, because
+   *  "2 node groups are behind, upgrade each one" is wrong when one has no button. */
+  const blockedNodeGroups = nodeGroups.filter((s) => s.status !== 'available').length;
+  // A plan can be available with no control-plane step at all — that is the state
+  // immediately after a successful control plane upgrade, when the node groups and
+  // add-ons are what is left. Everything below that names a control plane target has
+  // to branch on this, or the dialog offers to move the control plane to the version
+  // it is already on and the backend rejects the call.
+  const hasControlPlaneWork = Boolean(controlPlane);
 
   /** Update one EKS add-on. `resolveConflicts` is not sent: the backend defaults
    *  to PRESERVE, and overwriting a customer's add-on configuration is a change
@@ -551,9 +591,10 @@ const ClusterUpgradeDialog: React.FC<Props> = ({
             onClose={() => setRollbackOpen(false)}
             onDone={onStarted}
           />
-        ) : !plan ? null : !plan.upgradeAvailable ? (
+        ) : !plan ? null : (!plan.upgradeAvailable && plan.steps.length === 0) ? (
           <Stack spacing={2}>
-            <Alert severity="info">{plan.unavailableReason || 'This cluster cannot be upgraded.'}</Alert>
+            <Alert severity="info">{noWorkReason(plan)}</Alert>
+            <PlanWarnings warnings={plan.warnings} />
             {/* An un-upgradable cluster is exactly where someone looks for an undo,
                 so the rollback control stays reachable here rather than vanishing
                 with the upgrade path. */}
@@ -563,11 +604,24 @@ const ClusterUpgradeDialog: React.FC<Props> = ({
           </Stack>
         ) : (
           <Stack spacing={2}>
+            {!plan.upgradeAvailable && <Alert severity="info">{noWorkReason(plan)}</Alert>}
+            <PlanWarnings warnings={plan.warnings} />
             <Typography variant="body2">
-              This moves the control plane from{' '}
-              <strong>{plan.currentVersion || 'an unknown version'}</strong> to{' '}
-              <strong>{controlPlane?.targetVersion || plan.latestVersion}</strong>. One hop per
-              upgrade — a cluster several versions behind moves one minor version at a time.
+              {hasControlPlaneWork ? (
+                <>
+                  This moves the control plane from{' '}
+                  <strong>{plan.currentVersion || 'an unknown version'}</strong> to{' '}
+                  <strong>{controlPlane?.targetVersion || plan.latestVersion}</strong>. One hop per
+                  upgrade — a cluster several versions behind moves one minor version at a time.
+                </>
+              ) : (
+                <>
+                  The control plane is already on{' '}
+                  <strong>{plan.currentVersion || 'an unknown version'}</strong>. These are the{' '}
+                  node groups and add-ons still behind it. Upgrade the control plane first if it
+                  is behind, then work down this list.
+                </>
+              )}
             </Typography>
 
             <Divider />
@@ -636,9 +690,13 @@ const ClusterUpgradeDialog: React.FC<Props> = ({
               })}
               {nodeGroups.length > 0 && (
                 <Alert severity="info">
-                  {nodeGroups.length} node {nodeGroups.length === 1 ? 'group is' : 'groups are'} behind.
-                  Upgrades apply to the control plane only — upgrade each node group separately once the
-                  control plane is back to ACTIVE.
+                  {nodeGroups.length} node {nodeGroups.length === 1 ? 'group is' : 'groups are'} behind
+                  {blockedNodeGroups > 0
+                    ? `, and ${blockedNodeGroups} of them cannot be moved from here — read its reason on the row below`
+                    : ''}
+                  {hasControlPlaneWork
+                    ? '. Upgrades apply to the control plane only — upgrade each node group separately once the control plane is back to ACTIVE.'
+                    : '. Use Upgrade on each row to take it across.'}
                 </Alert>
               )}
             </Stack>
@@ -664,7 +722,7 @@ const ClusterUpgradeDialog: React.FC<Props> = ({
         <Button onClick={onClose} disabled={submitting || rollbackOpen}>
           {result ? 'Close' : 'Cancel'}
         </Button>
-        {!result && !rollbackOpen && plan?.upgradeAvailable && (
+        {!result && !rollbackOpen && plan?.upgradeAvailable && hasControlPlaneWork && (
           <Button
             variant="contained"
             onClick={start}

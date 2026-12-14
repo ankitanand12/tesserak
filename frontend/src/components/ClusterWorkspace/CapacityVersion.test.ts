@@ -9,7 +9,7 @@
  * so in practice the gitVersion form is the common case.
  */
 
-import { compareVersions, isNewer, normalizeVersion } from './versionCompare';
+import { compareVersions, isNewer, normalizeVersion, upgradeButtonCopy } from './versionCompare';
 
 describe('normalizeVersion', () => {
   it('strips the leading v from a kubelet gitVersion', () => {
@@ -72,5 +72,45 @@ describe('isNewer as the button gate', () => {
     for (const [latest, current, note, expected] of cases) {
       expect(isNewer(latest, current)).toBe(expected);
     }
+  });
+});
+
+describe('upgradeButtonCopy', () => {
+  it('names the control plane target when the control plane is behind', () => {
+    const copy = upgradeButtonCopy('1.37', '1.36')!;
+    expect(copy.label).toBe('Upgrade to 1.37');
+    expect(copy.title).toContain('from 1.36 to 1.37');
+  });
+
+  it('keeps showing the button once the control plane is current', () => {
+    /** The regression this exists for. Gating on `isNewer(latest, current)` hid
+     *  the only entry point to node group and add-on upgrades for the whole
+     *  window between a control plane upgrade succeeding and the node groups
+     *  catching up -- which is exactly when they are the remaining work. */
+    const copy = upgradeButtonCopy('1.37', '1.37');
+    expect(copy).not.toBeNull();
+    expect(copy!.label).toBe('Check upgrades');
+    expect(copy!.title).toMatch(/node group and add-on/i);
+  });
+
+  it('never names a control plane target it does not have', () => {
+    const copy = upgradeButtonCopy('1.37', '1.37')!;
+    expect(copy.label).not.toMatch(/Upgrade to/);
+    expect(copy.title).not.toMatch(/to 1\.37/);
+  });
+
+  it('withholds the button when there is no version to compare', () => {
+    /** Both states that have no version must render nothing: `compareVersions`
+     *  parses "" as [0], so every guard below would otherwise read as "behind"
+     *  and render "Upgrade to 1.37" over a tooltip reading "from  to 1.37". */
+    expect(upgradeButtonCopy('1.37', '')).toBeNull();
+    expect(upgradeButtonCopy('', '1.37')).toBeNull();
+    expect(upgradeButtonCopy('', '')).toBeNull();
+  });
+
+  it('handles a cluster newer than the catalog it was read against', () => {
+    /** A version dropping out of standard support leaves the cluster above the
+     *  catalog's newest. That is not an upgrade, and must not be offered one. */
+    expect(upgradeButtonCopy('1.35', '1.37')!.label).toBe('Check upgrades');
   });
 });

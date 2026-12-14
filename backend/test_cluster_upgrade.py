@@ -10,6 +10,9 @@ Everything runs against a stubbed boto boundary -- no credentials, no AWS.
 """
 
 import json
+import pathlib
+import re
+import sys
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -31,12 +34,15 @@ class _FakeEks:
     route actually asked AWS for, not merely what it returned."""
 
     def __init__(self, *, cluster=None, versions=None, nodegroups=None,
-                 update_response=None, update_error=None):
+                 update_response=None, update_error=None,
+                 addons=None, addon_catalog=None):
         self._cluster = cluster or {}
         self._versions = versions or []
         self._nodegroups = nodegroups or {}
         self._update_response = update_response
         self._update_error = update_error
+        self._addons = addons or {}
+        self._addon_catalog = addon_catalog or {}
         self.calls = []
 
     # -- reads ---------------------------------------------------------------
@@ -56,6 +62,31 @@ class _FakeEks:
         if name not in self._nodegroups:
             raise RuntimeError("not found")
         return {"nodegroup": self._nodegroups[name]}
+
+    # -- add-ons -------------------------------------------------------------
+    # Present rather than absent on purpose. The plan reads add-ons, and a stub
+    # that does not define `list_addons` makes the production `except Exception`
+    # swallow an AttributeError -- so the add-on code under test never runs and
+    # every add-on test passes by proving nothing.
+    def list_addons(self, **kwargs):
+        self.calls.append(("list_addons", kwargs))
+        return {"addons": list(self._addons.keys())}
+
+    def describe_addon(self, **kwargs):
+        self.calls.append(("describe_addon", kwargs))
+        name = kwargs.get("addonName")
+        if name not in self._addons:
+            raise RuntimeError("not found")
+        return {"addon": self._addons[name]}
+
+    def describe_addon_versions(self, **kwargs):
+        self.calls.append(("describe_addon_versions", kwargs))
+        payload = self._addon_catalog.get(kwargs.get("addonName"), {"addons": []})
+        # An exception instance in the map means "this read fails", which is how
+        # the unreadable-catalog branch is reached without patching the client.
+        if isinstance(payload, Exception):
+            raise payload
+        return payload
 
     # -- writes --------------------------------------------------------------
     def update_cluster_version(self, **kwargs):
@@ -87,6 +118,33 @@ def _catalog(*names):
     each carrying a `version` key. Passing bare strings here would make
     `v.get("version")` raise in production code that is correct."""
     return [{"version": n, "status": "STANDARD_SUPPORT", "isLatest": n == names[-1]} for n in names]
+
+
+def _addon_catalog(addon_name, *entries):
+    """Build a `describe_addon_versions` payload.
+
+    Each entry is ``(addonVersion, *clusterVersions)``. The shape is the one the
+    botocore model describes -- `AddonVersionInfo.addonVersion` plus
+    `AddonVersionInfo.compatibilities`, where each `Compatibility` names a
+    `clusterVersion`. Deliberately *not* including an `isLatest` key or a
+    `defaultVersion` version string: the model has no `isLatest` member at all,
+    and `defaultVersion` is a Boolean saying whether this is the default for that
+    cluster version, so a fixture carrying either would encode a belief AWS does
+    not hold.
+    """
+    return {"addons": [{
+        "addonName": addon_name,
+        "addonVersions": [
+            {
+                "addonVersion": version,
+                "compatibilities": [
+                    {"clusterVersion": cv, "defaultVersion": False, "platformVersions": []}
+                    for cv in clusters
+                ],
+            }
+            for version, *clusters in entries
+        ],
+    }]}
 
 
 class UpgradePlanTests(unittest.TestCase):
@@ -214,6 +272,285 @@ class UpgradePlanTests(unittest.TestCase):
             plan = self._plan(eks, versions=_catalog("1.35"))
         self.assertTrue(plan.upgradeAvailable)
         self.assertEqual([s.kind for s in plan.steps], ["control_plane"])
+
+
+class PostControlPlaneUpgradeTests(unittest.TestCase):
+    """The plan for a cluster whose control plane is already current.
+
+    This is the state a cluster is in for the whole window between a successful
+    control plane upgrade and the node groups catching up -- and node groups lag
+    legitimately, kubelet may sit a minor version behind on 1.28+. `_upgrade_plan_sync`
+    used to return early the moment the control plane reached the newest version,
+    before deriving any node group or add-on step, and every upgrade button in the
+    UI gated on `isNewer(latest, controlPlaneVersion)`. Together those two meant a
+    cluster had no way to reach the remaining steps at all: the one moment in the
+    sequence where they are the only work left.
+    """
+
+    def setUp(self):
+        _reset_mutation_state()
+        self.addCleanup(_reset_mutation_state)
+
+    def _plan(self, eks, region="us-east-1", versions=None):
+        conn = SimpleNamespace(region=region)
+        with patch.object(main, "_pooled_boto_client", return_value=eks), \
+             patch.object(main, "_get_eks_supported_versions_sync",
+                          return_value={"versions": versions or [], "latest": (versions[-1]["version"] if versions else "")}):
+            return main._upgrade_plan_sync(conn, "demo")
+
+    def test_a_current_control_plane_still_lists_a_node_group_behind_it(self):
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            nodegroups={"tesserak-ng": {"version": "1.34"}},
+        )
+        plan = self._plan(eks, versions=_catalog("1.34", "1.35"))
+
+        self.assertTrue(plan.upgradeAvailable)
+        self.assertNotIn("control_plane", [s.kind for s in plan.steps],
+                         "the control plane is on the newest version; it is not a step")
+        ng = [s for s in plan.steps if s.kind == "nodegroup"]
+        self.assertEqual([s.name for s in ng], ["tesserak-ng"])
+        self.assertEqual(ng[0].status, "available")
+        self.assertEqual(ng[0].currentVersion, "1.34")
+        self.assertEqual(ng[0].targetVersion, "1.35")
+        self.assertEqual(plan.unavailableReason, "")
+
+    def test_a_current_cluster_with_a_stale_addon_is_still_upgradeable(self):
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            addons={"vpc-cni": {"addonName": "vpc-cni", "addonVersion": "v1.15.0-eksbuild.2"}},
+            addon_catalog={"vpc-cni": _addon_catalog(
+                "vpc-cni",
+                ("v1.15.0-eksbuild.2", "1.34", "1.35"),
+                ("v1.16.0-eksbuild.1", "1.35"),
+            )},
+        )
+        plan = self._plan(eks, versions=_catalog("1.35"))
+
+        self.assertTrue(plan.upgradeAvailable)
+        addon = [s for s in plan.steps if s.kind == "addon"][0]
+        self.assertEqual(addon.name, "vpc-cni")
+        self.assertEqual(addon.status, "available")
+        self.assertEqual(addon.targetVersion, "v1.16.0-eksbuild.1")
+
+    def test_a_fully_current_cluster_reports_no_work_at_all(self):
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            nodegroups={"ng": {"version": "1.35"}},
+            addons={"vpc-cni": {"addonName": "vpc-cni", "addonVersion": "v1.16.0-eksbuild.1"}},
+            addon_catalog={"vpc-cni": _addon_catalog(
+                "vpc-cni", ("v1.16.0-eksbuild.1", "1.35"))},
+        )
+        plan = self._plan(eks, versions=_catalog("1.35"))
+
+        self.assertFalse(plan.upgradeAvailable)
+        self.assertEqual(plan.steps, [])
+        # Not the old control-plane-only wording: the reason now has to cover the
+        # node groups and add-ons too, or it tells the operator the wrong thing.
+        self.assertIn("node groups", plan.unavailableReason)
+
+    def test_an_addon_already_at_the_newest_version_is_not_a_step_at_all(self):
+        """An add-on that is current is not behind, so it is not a step. Listing it
+        would put a row of "already up to date" in front of every operator on a
+        current cluster -- noise, and it also suppressed the reason a fully current
+        cluster is supposed to be given."""
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            addons={"coredns": {"addonName": "coredns", "addonVersion": "v1.11.1-eksbuild.1"}},
+            addon_catalog={"coredns": _addon_catalog(
+                "coredns", ("v1.11.1-eksbuild.1", "1.35"))},
+        )
+        plan = self._plan(eks, versions=_catalog("1.35"))
+
+        self.assertFalse(plan.upgradeAvailable)
+        self.assertEqual([s.kind for s in plan.steps if s.kind == "addon"], [])
+
+    def test_an_unreadable_addon_catalog_does_not_invent_work(self):
+        """A failed catalog read must not become "upgrade available"."""
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            addons={"vpc-cni": {"addonName": "vpc-cni", "addonVersion": "v1.15.0-eksbuild.2"}},
+            addon_catalog={"vpc-cni": RuntimeError("eks:DescribeAddonVersions denied")},
+        )
+        plan = self._plan(eks, versions=_catalog("1.35"))
+
+        self.assertFalse(plan.upgradeAvailable)
+        addon = [s for s in plan.steps if s.kind == "addon"][0]
+        self.assertEqual(addon.status, "not_applicable")
+        self.assertIn("Could not determine", addon.reason)
+
+    def test_a_denied_addon_read_is_reported_rather_than_looked_empty(self):
+        """A category read that failed and a category that is empty produce the same
+        step list. Without a warning the plan reads as "nothing to upgrade" for a
+        cluster whose add-ons were never looked at."""
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+        )
+        with patch.object(eks, "list_addons", side_effect=RuntimeError("eks:ListAddons denied")):
+            plan = self._plan(eks, versions=_catalog("1.35"))
+
+        self.assertTrue(any("add-ons" in w for w in plan.warnings), plan.warnings)
+        self.assertIn("incomplete", plan.unavailableReason)
+        self.assertNotIn("already on the latest supported version", plan.unavailableReason)
+
+    def test_a_denied_node_group_read_is_reported_rather_than_looked_empty(self):
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            nodegroups={"ng-a": {"version": "1.34"}},
+        )
+        with patch.object(eks, "list_nodegroups", side_effect=RuntimeError("denied")):
+            plan = self._plan(eks, versions=_catalog("1.35"))
+
+        self.assertTrue(any("node groups" in w for w in plan.warnings), plan.warnings)
+
+    def test_one_unreadable_addon_names_the_addon_that_was_missed(self):
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            addons={"vpc-cni": {"addonName": "vpc-cni", "addonVersion": "v1.1.0-eksbuild.1"},
+                    "coredns": {"addonName": "coredns", "addonVersion": "v1.1.0-eksbuild.1"}},
+            addon_catalog={"coredns": _addon_catalog(
+                "coredns", ("v1.2.0-eksbuild.1", "1.35"))},
+        )
+        with patch.object(eks, "describe_addon", side_effect=RuntimeError("denied")):
+            plan = self._plan(eks, versions=_catalog("1.35"))
+
+        # coredns has work waiting and is the one that could not be read, so the
+        # warning has to name it rather than report a count.
+        self.assertTrue(any("coredns" in w for w in plan.warnings), plan.warnings)
+        self.assertFalse(plan.upgradeAvailable)
+        self.assertIn("incomplete", plan.unavailableReason)
+
+    def test_warnings_are_empty_when_every_read_succeeded(self):
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            nodegroups={"ng": {"version": "1.35"}},
+            addons={"vpc-cni": {"addonName": "vpc-cni", "addonVersion": "v1.1.0-eksbuild.1"}},
+            addon_catalog={"vpc-cni": _addon_catalog("vpc-cni", ("v1.1.0-eksbuild.1", "1.35"))},
+        )
+        plan = self._plan(eks, versions=_catalog("1.35"))
+        self.assertEqual(plan.warnings, [])
+        self.assertIn("already on the latest supported version", plan.unavailableReason)
+
+    def test_the_addon_is_asked_about_at_the_version_the_cluster_will_be_on(self):
+        """One hop: the plan targets 1.34, so 1.34 is the version whose
+        compatibility list decides what the add-on can move to. A 1.35-only release
+        is newer and must still be passed over, because the cluster is not on 1.35
+        and the update call would refuse it."""
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
+            addons={"kube-proxy": {"addonName": "kube-proxy", "addonVersion": "v1.33.0-eksbuild.0"}},
+            addon_catalog={"kube-proxy": _addon_catalog(
+                "kube-proxy",
+                ("v1.35.0-eksbuild.0", "1.35"),   # newest overall, wrong cluster version
+                ("v1.34.0-eksbuild.0", "1.34"),   # the one that applies here
+            )},
+        )
+        plan = self._plan(eks, versions=_catalog("1.34", "1.35"))
+
+        asked = [kw for call, kw in eks.calls if call == "describe_addon_versions"]
+        self.assertTrue(asked, "the plan must actually consult the add-on catalog")
+        addon = [s for s in plan.steps if s.kind == "addon"][0]
+        self.assertEqual(addon.status, "available")
+        self.assertEqual(addon.targetVersion, "v1.34.0-eksbuild.0")
+
+    def test_the_addon_is_asked_about_the_version_the_cluster_is_on_not_a_target(self):
+        """The case where the control plane is current and the plan has no target
+        to offer: a cluster newer than the catalog it was read against, which is
+        what a version dropping out of standard support looks like.
+
+        There is no hop to plan, so `target` falls back to `latest` -- which here
+        is *below* the cluster's own version. Asking the add-on catalog about
+        `latest` matches nothing and reports "could not determine" for every add-on
+        on a cluster that in fact has an update waiting. Asking about the version
+        the cluster is on is the only question that has an answer.
+        """
+        eks = _FakeEks(
+            cluster={"name": "demo", "version": "1.37", "status": "ACTIVE"},
+            addons={"coredns": {"addonName": "coredns", "addonVersion": "v1.10.1-eksbuild.1"}},
+            addon_catalog={"coredns": _addon_catalog(
+                "coredns", ("v1.11.1-eksbuild.1", "1.37"))},
+        )
+        plan = self._plan(eks, versions=_catalog("1.34", "1.35"))
+
+        self.assertTrue(plan.upgradeAvailable)
+        addon = [s for s in plan.steps if s.kind == "addon"][0]
+        self.assertEqual(addon.status, "available")
+        self.assertEqual(addon.targetVersion, "v1.11.1-eksbuild.1")
+
+
+class AddonVersionSelectionTests(unittest.TestCase):
+    """`_newer_compatible_addon_version` in isolation.
+
+    The three-way return is the whole point of the helper -- "newer version",
+    "already newest" and "cannot tell" are different facts and the plan renders
+    them differently.
+    """
+
+    def _newer(self, catalog, installed="v1.0.0-eksbuild.1", cluster="1.35", name="vpc-cni"):
+        eks = _FakeEks(addon_catalog={name: catalog})
+        return main._newer_compatible_addon_version(eks, name, installed, cluster)
+
+    def test_returns_the_newest_compatible_version(self):
+        got = self._newer(_addon_catalog("vpc-cni", ("v1.9.0-eksbuild.1", "1.35")))
+        self.assertEqual(got, "v1.9.0-eksbuild.1")
+
+    def test_returns_false_when_already_at_the_newest(self):
+        got = self._newer(
+            _addon_catalog("vpc-cni", ("v1.9.0-eksbuild.1", "1.35")),
+            installed="v1.9.0-eksbuild.1",
+        )
+        self.assertIs(got, False)
+
+    def test_returns_none_when_the_read_fails(self):
+        got = self._newer(RuntimeError("denied"))
+        self.assertIsNone(got)
+
+    def test_returns_none_when_no_entry_names_the_cluster_version(self):
+        got = self._newer(_addon_catalog("vpc-cni", ("v1.9.0-eksbuild.1", "1.34")), cluster="1.35")
+        self.assertIsNone(got)
+
+    def test_ignores_versions_compatible_with_a_different_cluster_version(self):
+        """The trap this replaces: `defaultVersion` is a Boolean, and reading it
+        truthy accepted every default version whatever the cluster was running."""
+        catalog = {"addons": [{"addonName": "vpc-cni", "addonVersions": [
+            {"addonVersion": "v1.9.0-eksbuild.1",
+             "compatibilities": [{"clusterVersion": "1.34", "defaultVersion": True,
+                                  "platformVersions": []}]},
+        ]}]}
+        self.assertIsNone(self._newer(catalog, cluster="1.35"))
+
+    def test_picks_the_highest_version_not_the_first_listed(self):
+        """AWS returns these in no particular order. A stable sort over an
+        unordered list marks whichever entry came first."""
+        catalog = _addon_catalog(
+            "vpc-cni",
+            ("v1.9.0-eksbuild.1", "1.35"),
+            ("v1.11.0-eksbuild.1", "1.35"),
+            ("v1.10.0-eksbuild.1", "1.35"),
+        )
+        self.assertEqual(self._newer(catalog, installed="v1.8.0-eksbuild.1"), "v1.11.0-eksbuild.1")
+
+    def test_the_build_number_breaks_a_tie_on_major_minor_patch(self):
+        """EKS add-on releases share MAJOR.MINOR.PATCH and differ only in build.
+        Dropping the build would tie them and return whichever came first."""
+        catalog = _addon_catalog(
+            "vpc-cni",
+            ("v1.15.0-eksbuild.1", "1.35"),
+            ("v1.15.0-eksbuild.3", "1.35"),
+            ("v1.15.0-eksbuild.2", "1.35"),
+        )
+        self.assertEqual(self._newer(catalog, installed="v1.15.0-eksbuild.1"),
+                         "v1.15.0-eksbuild.3")
+
+    def test_returns_none_when_the_installed_version_is_unknown(self):
+        """Guessing from an empty installed version would offer work that may not
+        exist, so it reports that it cannot tell."""
+        self.assertIsNone(self._newer(
+            _addon_catalog("vpc-cni", ("v1.9.0-eksbuild.1", "1.35")), installed=""))
+
+    def test_returns_none_when_the_cluster_version_is_unknown(self):
+        self.assertIsNone(self._newer(
+            _addon_catalog("vpc-cni", ("v1.9.0-eksbuild.1", "1.35")), cluster=""))
 
 
 class UpgradeWriteTests(unittest.TestCase):
@@ -1016,6 +1353,43 @@ class RollbackPlanTests(unittest.TestCase):
         plan = self._plan(eks)
         self.assertEqual(plan.nodeGroupsToReplace, ["ahead"])
 
+    def test_an_unreadable_node_group_list_blocks_the_rollback(self):
+        """The one rollback read whose failure cannot be waved through.
+
+        Every other check here answers "may we roll back?". This one answers "would
+        rolling back break the cluster?". A denied `list_nodegroups` used to fall
+        through to an empty list, which is indistinguishable from a fleet with no
+        node groups ahead of the target — and `_rollback_cluster_sync` gates
+        `confirmNodeGroupsReplaced` on that list being non-empty, so the denial
+        skipped the confirmation and let the control plane move down past node groups
+        nobody had read. Kubelet would have ended up newer than the API server.
+        """
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=self._upgrade(),
+            nodegroups={"ahead": {"version": "1.35"}},
+        )
+        with patch.object(eks, "list_nodegroups", side_effect=RuntimeError("eks:ListNodes denied")):
+            plan = self._plan(eks)
+        self.assertFalse(plan.eligible)
+        self.assertEqual(plan.nodeGroupsToReplace, [])
+        self.assertIn("could not be read", plan.reason)
+        # The refusal has to name the ordering it could not verify, or the operator
+        # reads it as a transient failure and retries into the same hole.
+        self.assertIn("replace", plan.reason)
+
+    def test_an_unreadable_single_node_group_also_blocks_the_rollback(self):
+        """One group that cannot be read may be the one that is ahead of the target."""
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=self._upgrade(),
+            nodegroups={"ahead": {"version": "1.35"}, "bad": {"version": "1.33"}},
+        )
+        with patch.object(eks, "describe_nodegroup", side_effect=RuntimeError("denied")):
+            plan = self._plan(eks)
+        self.assertFalse(plan.eligible)
+        self.assertIn("bad", plan.reason)
+
     def test_a_cluster_on_the_lowest_version_has_nothing_to_roll_back_to(self):
         eks = _FakeRollbackEks(
             cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
@@ -1265,12 +1639,18 @@ def _botocore_shape_members(shape_name):
     return set(shape.members.keys()) if shape else set()
 
 
-class WireContractTests(unittest.TestCase):
+class AwsApiContractTests(unittest.TestCase):
     """Guards against the code and the fakes agreeing on something AWS does not do.
 
     A stub proves the code does what the author believed. These tests check the
     belief itself against the API definition, which is the one thing a mocked
     boundary cannot do.
+
+    Named distinctly from the `WireContractTests` above on purpose. An earlier
+    version of this file defined both under the same name; Python kept only the
+    second binding, so the three serialisation tests in the first class never ran
+    and the suite reported OK while they sat dead. `TestModuleStructureTests`
+    below now fails if that happens again.
     """
 
     def test_describe_update_is_called_with_a_parameter_eks_accepts(self):
@@ -1605,6 +1985,44 @@ class CoerceTimestampTests(unittest.TestCase):
         got = main._coerce_utc_naive(0)
         self.assertIsNotNone(got)
         self.assertEqual(got.year, 1970)
+
+
+class TestModuleStructureTests(unittest.TestCase):
+    """Guards on this file's own structure, not on the code under test.
+
+    The duplicate-class failure this exists for is silent: two classes with the
+    same name in one module leave only the second bound, the first one's tests
+    never run, and `unittest` still reports OK. Nothing else in the suite would
+    have noticed, because a test that never runs cannot fail.
+    """
+
+    def test_no_two_test_classes_share_a_name(self):
+        source = pathlib.Path(__file__).read_text(encoding="utf-8")
+        names = re.findall(r"^class\s+(\w+)\s*\(", source, re.MULTILINE)
+        seen = {}
+        for name in names:
+            seen[name] = seen.get(name, 0) + 1
+        duplicates = sorted(n for n, count in seen.items() if count > 1)
+        self.assertEqual(
+            duplicates, [],
+            f"duplicate test class names shadow each other, silently dropping tests: {duplicates}",
+        )
+
+    def test_every_test_method_in_the_source_is_reachable(self):
+        """The count of `def test_` in the source must match what the loader finds.
+
+        Catches any future way of hiding a test — a shadowed class, an
+        over-indented method, a name that does not start with `test_` inside a
+        TestCase. The two numbers are computed from different sources, so this
+        is a real check rather than a restatement.
+        """
+        source = pathlib.Path(__file__).read_text(encoding="utf-8")
+        declared = len(re.findall(r"^\s+def (test_\w+)", source, re.MULTILINE))
+        loaded = unittest.TestLoader().loadTestsFromModule(sys.modules[__name__])
+        self.assertEqual(
+            loaded.countTestCases(), declared,
+            f"{declared - loaded.countTestCases()} test method(s) in this file never run",
+        )
 
 
 if __name__ == "__main__":

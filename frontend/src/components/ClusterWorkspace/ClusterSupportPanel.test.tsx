@@ -135,13 +135,17 @@ describe('ClusterSummaryPanel upgrade button', () => {
     // after every upgrade. Here the summary reports v1.35.4-eks-... while AWS
     // reports the control plane at 1.36 and the region's newest is also 1.36.
     //
-    // The correct answer is no button: the control plane is already there.
-    // Comparing against the kubelet instead would say 1.36 > 1.35 and offer an
-    // upgrade to a version the cluster is already running.
+    // The correct answer is no *version* button: the control plane is already
+    // there. Comparing against the kubelet instead would say 1.36 > 1.35 and
+    // render "Upgrade to 1.36" for a cluster running 1.36.
     //
     // The inputs matter. With the kubelet at v1.36.2 both sources return "no
-    // button", so a test using that shape passes whichever source the code reads
-    // and proves nothing — this shape is the one that distinguishes them.
+    // version button", so a test using that shape passes whichever source the code
+    // reads and proves nothing — this shape is the one that distinguishes them.
+    //
+    // "Check upgrades" is expected and correct. The control plane being current
+    // does not make the cluster current: its node groups and add-ons can still be
+    // behind, and this button is the only way in to them.
     const seen = routeFetch({
       latest: '1.36',
       support: supportPayload({ state: 'standard', version: '1.36' }),
@@ -150,7 +154,8 @@ describe('ClusterSummaryPanel upgrade button', () => {
     render(<ClusterSummaryPanel cluster={cluster} revision={0} navigate={mockNavigate} />);
     await screen.findByText('Standard');
     await settled(seen);
-    expect(screen.queryByRole('button', { name: /Upgrade/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Upgrade to/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Check upgrades/i })).toBeInTheDocument();
   });
 
   it('offers no upgrade when the catalog cannot be read', async () => {
@@ -178,7 +183,10 @@ describe('ClusterSummaryPanel upgrade button', () => {
   });
 
   it('refuses to offer a downgrade as an upgrade', async () => {
-    // A cluster ahead of the region's newest must not be told to upgrade.
+    // A cluster ahead of the region's newest must not be told to upgrade to
+    // anything. It still gets the check button, because a cluster above the
+    // catalog's newest can have node groups and add-ons behind it — but nothing
+    // on screen may name a version it would be moving down to.
     const seen = routeFetch({
       latest: '1.35',
       support: supportPayload({ state: 'standard', version: '1.36' }),
@@ -186,7 +194,8 @@ describe('ClusterSummaryPanel upgrade button', () => {
     render(<ClusterSummaryPanel cluster={cluster} revision={0} navigate={mockNavigate} />);
     await screen.findByText('Standard');
     await settled(seen);
-    expect(screen.queryByRole('button', { name: /Upgrade/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Upgrade to/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Check upgrades/i })).toBeInTheDocument();
   });
 
   it('opens the upgrade dialog when clicked', async () => {

@@ -3269,6 +3269,66 @@ def _next_version_above(current: str, versions: List[str]) -> str:
     return min(candidates, key=lambda v: parse_version(v))
 
 
+def _newer_compatible_addon_version(
+    eks: Any,
+    addon_name: str,
+    installed: str,
+    cluster_version: str,
+) -> Any:
+    """The newest version of an add-on that AWS will install on this cluster.
+
+    Returns three different answers, and the difference between them is the point:
+
+    * ``str``  -- there is a compatible version newer than what is installed.
+    * ``False`` -- the installed version already is the newest compatible one.
+    * ``None`` -- the question could not be answered, either because the
+      compatibility catalog could not be read or because nothing in it names
+      `cluster_version`.
+
+    Collapsing the last two into one answer is what made this worth a helper of its
+    own. A plan that reports "up to date" for an add-on whose catalog it failed to
+    read is asserting something it never checked, and a plan that reports "up to
+    date" for every add-on because the catalog is down hides real work.
+
+    Only versions whose ``Compatibility.clusterVersion`` equals `cluster_version`
+    are considered, for the same reason `_upgrade_addon_sync` rejects anything else
+    before calling AWS: offering a version the update call would refuse is worse
+    than offering none. Note that `Compatibility.defaultVersion` is not usable
+    here -- it is a Boolean saying whether this is the default *for that cluster
+    version*, not the newest, so picking on it selects the version AWS starts new
+    clusters at rather than the newest one.
+    """
+    if not cluster_version:
+        return None
+
+    try:
+        response = eks.describe_addon_versions(addonName=addon_name)
+    except Exception as exc:
+        logger.warning(f"could not read add-on versions for {addon_name}: {exc}")
+        return None
+
+    compatible: set = set()
+    for entry in response.get("addons", []) or []:
+        listed = entry.get("addonName")
+        if listed and listed != addon_name:
+            continue
+        for version in entry.get("addonVersions", []) or []:
+            for compat in version.get("compatibilities", []) or []:
+                if compat.get("clusterVersion") != cluster_version:
+                    continue
+                candidate = version.get("addonVersion")
+                if candidate:
+                    compatible.add(candidate)
+
+    if not compatible or not installed:
+        return None
+
+    newest = max(compatible, key=lambda v: parse_version(v))
+    if parse_version(newest) <= parse_version(installed):
+        return False
+    return newest
+
+
 class UpgradeStep(BaseModel):
     """One unit of work in an upgrade, derived from live state."""
 
@@ -3290,6 +3350,13 @@ class UpgradePlanResponse(BaseModel):
     latestVersion: str = ""
     upgradeAvailable: bool = False
     steps: List[UpgradeStep] = []
+    # Reads that failed. An empty step list means something very different depending
+    # on whether the read succeeded and found nothing, or was denied — and the two are
+    # indistinguishable on the wire unless the plan says which happened. Every
+    # category read in `_upgrade_plan_sync` was previously wrapped in a bare
+    # `except Exception` that fell through to an empty list, so a denied call rendered
+    # as "nothing to upgrade here".
+    warnings: List[str] = []
     # Set when the plan could not be produced. The UI shows it rather than hiding
     # the control, matching the owner's decision for the rollback case.
     unavailableReason: str = ""
@@ -3415,9 +3482,11 @@ def _upgrade_plan_sync(connection: Any, cluster_name: str) -> UpgradePlanRespons
         plan.unavailableReason = "No supported target version could be determined."
         return plan
 
-    if current and parse_version(latest) <= parse_version(current):
-        plan.unavailableReason = "This cluster is already on the latest supported version."
-        return plan
+    # Read failures accumulate here and are sent with the plan. Every category read
+    # below is best-effort — one denied call must not blank the whole plan, which is
+    # the part that carries the control plane hop — but best-effort is not the same as
+    # silent, and a caller cannot tell a failed read from an empty one.
+    warnings: List[str] = []
 
     # One hop per click, so the target is the NEXT version above the cluster's, not
     # the newest available. Offering `latest` would put a four-minor jump on a button
@@ -3428,14 +3497,24 @@ def _upgrade_plan_sync(connection: Any, cluster_name: str) -> UpgradePlanRespons
     catalog = [v.get("version") for v in supported.get("versions", []) if v.get("version")]
     target = _next_version_above(current, catalog) or latest
 
-    plan.upgradeAvailable = True
-    plan.steps.append(UpgradeStep(
-        kind="control_plane",
-        name="Control plane",
-        currentVersion=current,
-        targetVersion=target,
-        status="available",
-    ))
+    # A current control plane does not make a current cluster. This used to return
+    # here the moment the control plane reached the newest version, before any node
+    # group or add-on step was derived -- so the plan answered "already on the latest
+    # supported version" with zero steps for a cluster whose node group sat a minor
+    # version behind. That is the normal state immediately after a successful
+    # control plane upgrade, and the dialog's own text tells the operator to work
+    # down the node groups at exactly that moment. Node groups and add-ons are listed
+    # as work even when the control plane is done; only the control-plane step is
+    # withheld.
+    control_plane_current = bool(current) and parse_version(latest) <= parse_version(current)
+    if not control_plane_current:
+        plan.steps.append(UpgradeStep(
+            kind="control_plane",
+            name="Control plane",
+            currentVersion=current,
+            targetVersion=target,
+            status="available",
+        ))
 
     # Node groups legitimately lag the control plane -- kubelet may sit up to three
     # minor versions behind on 1.28+ -- so only groups actually behind the target
@@ -3445,15 +3524,24 @@ def _upgrade_plan_sync(connection: Any, cluster_name: str) -> UpgradePlanRespons
     # reason rather than omitted. Omitting it would make the plan claim the fleet is
     # current when the group is in fact behind, which is worse than showing work the
     # upgrade path will refuse.
+    # A category that could not be read produces the same `plan.steps` as a category
+    # with nothing in it, so without recording the failure the plan reports "no node
+    # group work" for a cluster whose node groups were never looked at. Unlike the
+    # rollback plan this does not have to refuse: an upgrade step is opt-in per row,
+    # so an incomplete plan is a caveat to show rather than a hazard to block.
     try:
         group_names = eks.list_nodegroups(clusterName=cluster_name).get("nodegroups", []) or []
-    except Exception:
+    except Exception as exc:
         group_names = []
+        warnings.append(f"Could not list node groups: {exc}")
 
+    unreadable_groups: List[str] = []
     for ng_name in group_names:
         try:
             ng = eks.describe_nodegroup(clusterName=cluster_name, nodegroupName=ng_name)["nodegroup"]
-        except Exception:
+        except Exception as exc:
+            unreadable_groups.append(ng_name)
+            logger.warning(f"could not read node group {ng_name} of {cluster_name}: {exc}")
             continue
         ng_version = ng.get("version") or ""
         behind = bool(ng_version) and parse_version(ng_version) < parse_version(target)
@@ -3495,29 +3583,93 @@ def _upgrade_plan_sync(connection: Any, cluster_name: str) -> UpgradePlanRespons
                 status="available",
             ))
 
-    # Add-ons are the third step, and the only one AWS never rolls back. They are
-    # listed with an empty target rather than a guessed version: AWS resolves the
-    # latest compatible version when `addonVersion` is absent, and inventing one
-    # here would put a pin on the plan that the update does not actually use.
+    # Add-ons are the third step, and the only one AWS never rolls back. The version
+    # an add-on can move to is decided by AWS against the cluster's Kubernetes
+    # version, so which cluster version to ask about matters: after the control plane
+    # hop in this same plan the cluster is at `target`, and when the control plane is
+    # already current it stays at `current`. Asking about `target` in the second case
+    # would ask about a version the cluster is not on and get an empty catalog back.
+    addon_cluster_version = current if control_plane_current else target
+
     try:
         addon_names = eks.list_addons(clusterName=cluster_name).get("addons", []) or []
-    except Exception:
+    except Exception as exc:
         addon_names = []
+        warnings.append(f"Could not list add-ons: {exc}")
 
+    unreadable_addons: List[str] = []
     for addon_name in addon_names:
         try:
             addon = eks.describe_addon(clusterName=cluster_name, addonName=addon_name)["addon"]
-        except Exception:
+        except Exception as exc:
+            unreadable_addons.append(addon_name)
+            logger.warning(f"could not read add-on {addon_name} of {cluster_name}: {exc}")
+            continue
+        installed = addon.get("addonVersion") or ""
+        newer = _newer_compatible_addon_version(eks, addon_name, installed, addon_cluster_version)
+        if newer is False:
+            # Nothing to report. An add-on already at the newest version is not
+            # behind, so it is not a step -- listing it would put a row of "already
+            # up to date" in front of every operator on a current cluster, which is
+            # noise rather than a plan. This is the one status that is omitted;
+            # a node group that is behind but cannot move is kept, because omitting
+            # that would claim the fleet is current when it is not.
+            continue
+        if not isinstance(newer, str):
+            # Genuinely unknown: the compatibility catalog could not be read, or
+            # nothing in it names this cluster's version. There may be work here and
+            # there is no way to tell, so it is listed as such rather than dropped.
+            plan.steps.append(UpgradeStep(
+                kind="addon",
+                name=addon_name,
+                currentVersion=installed,
+                targetVersion="",
+                status="not_applicable",
+                reason=(
+                    "Could not determine a compatible version; AWS resolves the "
+                    "newest one when you update."
+                ),
+            ))
             continue
         plan.steps.append(UpgradeStep(
             kind="addon",
             name=addon_name,
-            currentVersion=addon.get("addonVersion") or "",
-            targetVersion="",
+            currentVersion=installed,
+            targetVersion=newer,
             status="available",
-            reason="AWS resolves the latest version compatible with the cluster.",
         ))
 
+    if unreadable_groups:
+        warnings.append(
+            f"Could not read {len(unreadable_groups)} node group(s): "
+            + ", ".join(unreadable_groups)
+            + ". They are not in the list below."
+        )
+    if unreadable_addons:
+        warnings.append(
+            f"Could not read {len(unreadable_addons)} add-on(s): "
+            + ", ".join(unreadable_addons)
+            + ". They are not in the list below."
+        )
+
+    # `upgradeAvailable` now means "there is work here", not "the control plane is
+    # behind". Derived from the steps rather than asserted, so a plan can never claim
+    # work it does not list.
+    plan.upgradeAvailable = any(s.status == "available" for s in plan.steps)
+    # A plan with nothing available AND something unreadable is not "already current"
+    # — it is "unknown". Saying so beats letting the operator read the empty step list
+    # as a clean bill of health.
+    if warnings and not plan.upgradeAvailable and not plan.unavailableReason:
+        plan.unavailableReason = (
+            "Some of this cluster could not be read, so the plan is incomplete. "
+            "See the warnings below."
+        )
+    if not plan.steps and not plan.unavailableReason:
+        plan.unavailableReason = (
+            "This cluster is already on the latest supported version, and none of its "
+            "node groups or add-ons are behind."
+        )
+    plan.warnings = warnings
     return plan
 
 
@@ -4263,19 +4415,48 @@ def _rollback_plan_sync(
     # Node groups must be replaced before the control plane moves, or kubelet ends
     # up newer than the API server. EKS cannot downgrade a node group, so the
     # replacement is a new node group rather than a version change.
+    #
+    # This is the one read in the rollback path whose failure cannot be waved
+    # through. Every other check here answers "may we roll back?"; this one answers
+    # "would rolling back break the cluster?". An empty `nodeGroupsToReplace` from a
+    # denied list is indistinguishable from a genuinely clean fleet, and the caller
+    # gates `confirmNodeGroupsReplaced` on that list being non-empty — so swallowing
+    # the error would skip the confirmation entirely and let the control plane move
+    # down past node groups nobody looked at. A read that cannot be made is therefore
+    # a reason the rollback is not eligible, not a reason to assume the worst case
+    # is absent.
+    node_groups_readable = True
     try:
         group_names = eks.list_nodegroups(clusterName=cluster_name).get("nodegroups", []) or []
-    except Exception:
+    except Exception as exc:
         group_names = []
+        node_groups_readable = False
+        logger.warning(f"rollback: could not list node groups for {cluster_name}: {exc}")
 
+    unreadable_groups: List[str] = []
     for ng_name in group_names:
         try:
             ng = eks.describe_nodegroup(clusterName=cluster_name, nodegroupName=ng_name)["nodegroup"]
-        except Exception:
+        except Exception as exc:
+            unreadable_groups.append(ng_name)
+            logger.warning(f"rollback: could not read node group {ng_name} of {cluster_name}: {exc}")
             continue
         ng_version = ng.get("version") or ""
         if ng_version and parse_version(ng_version) > parse_version(target):
             plan.nodeGroupsToReplace.append(ng_name)
+
+    if not node_groups_readable or unreadable_groups:
+        plan.nodeGroupsToReplace = []
+        plan.eligible = False
+        plan.reason = (
+            ("The node group list could not be read" if not node_groups_readable
+             else "Node group(s) " + ", ".join(unreadable_groups) + " could not be read")
+            + ". A rollback moves the control plane below the node groups and EKS cannot "
+              "downgrade a node group, so they have to be replaced first. Without a "
+              "complete list that ordering cannot be guaranteed, so the rollback is "
+              "refused rather than assumed safe."
+        )
+        return plan
 
     # Only now, with every AWS prerequisite checked, is the plan eligible. Setting
     # these earlier would let a plan carry both a target and a reason, and the UI

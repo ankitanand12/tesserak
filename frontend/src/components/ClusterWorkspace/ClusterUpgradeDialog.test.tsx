@@ -377,6 +377,20 @@ describe('ClusterUpgradeDialog — component steps', () => {
     expect(screen.getByText(/Not applicable/i)).toBeInTheDocument();
   });
 
+  it('counts a blocked node group separately from one that can be upgraded', async () => {
+    mockFetch({
+      plan: {
+        steps: [
+          { kind: 'control_plane', name: 'Control plane', nodegroupName: '', currentVersion: '1.33', targetVersion: '1.34', status: 'available', reason: '' },
+          { kind: 'nodegroup', name: 'ng-a', nodegroupName: 'ng-a', currentVersion: '1.33', targetVersion: '1.34', status: 'available', reason: '' },
+          { kind: 'nodegroup', name: 'ng-lt', nodegroupName: 'ng-lt', currentVersion: '1.33', targetVersion: '1.34', status: 'not_applicable', reason: 'Deployed with a launch template; update the template version instead.' },
+        ],
+      },
+    });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await waitFor(() => expect(screen.getByText(/cannot be moved from here/i)).toBeInTheDocument());
+  });
+
   it('offers an add-on update', async () => {
     mockFetch({
       plan: {
@@ -410,5 +424,166 @@ describe('ClusterUpgradeDialog — component steps', () => {
     });
     const post = calls.find((c) => c.url.includes('/addons/upgrade'))!;
     expect(post.body).toEqual({ addonName: 'vpc-cni' });
+  });
+});
+
+/** The state a cluster sits in from the moment its control plane upgrade succeeds
+ *  until its node groups catch up. The backend used to answer this with an empty
+ *  plan, and every entry point to the dialog was gated on the control plane being
+ *  behind, so the remaining steps were unreachable. */
+const postControlPlanePlan = {
+  currentVersion: '1.37',
+  latestVersion: '1.37',
+  upgradeAvailable: true,
+  steps: [
+    { kind: 'nodegroup', name: 'tesserak-ng', nodegroupName: 'tesserak-ng', currentVersion: '1.36', targetVersion: '1.37', status: 'available', reason: '' },
+    { kind: 'addon', name: 'aws-ebs-csi-driver', nodegroupName: '', currentVersion: 'v1.25.0-eksbuild.1', targetVersion: 'v1.31.0-eksbuild.1', status: 'available', reason: '' },
+  ],
+  unavailableReason: '',
+};
+
+describe('ClusterUpgradeDialog — after the control plane is done', () => {
+  it('offers the node group upgrade when the control plane is already current', async () => {
+    mockFetch({ plan: postControlPlanePlan });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    const button = await waitFor(() => screen.getByRole('button', { name: /^Upgrade$/i }));
+    expect(button).toBeInTheDocument();
+    expect(screen.getByText(/tesserak-ng/)).toBeInTheDocument();
+  });
+
+  it('offers the add-on update when the control plane is already current', async () => {
+    mockFetch({ plan: postControlPlanePlan });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    const button = await waitFor(() => screen.getByRole('button', { name: /^Update$/i }));
+    expect(button).toBeInTheDocument();
+  });
+
+  it('does not describe a move the control plane is not going to make', async () => {
+    mockFetch({ plan: postControlPlanePlan });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await waitFor(() => expect(screen.getByText(/tesserak-ng/)).toBeInTheDocument());
+    // There is no control plane step, so naming a target for one is a lie, and
+    // posting it would be refused: the backend rejects a target no newer than the
+    // cluster's current version.
+    expect(screen.queryByText(/This moves the control plane/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/already on/i)).toBeInTheDocument();
+  });
+
+  it('hides the control plane confirm button when there is no control plane step', async () => {
+    mockFetch({ plan: postControlPlanePlan });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Upgrade$/i })).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: /^Upgrade to /i })).not.toBeInTheDocument();
+  });
+
+  it('shows blocked steps rather than only the reason there is no work', async () => {
+    mockFetch({
+      plan: {
+        currentVersion: '1.37',
+        latestVersion: '1.37',
+        upgradeAvailable: false,
+        steps: [
+          { kind: 'nodegroup', name: 'ng-lt', nodegroupName: 'ng-lt', currentVersion: '1.36', targetVersion: '1.37', status: 'not_applicable', reason: 'Deployed with a launch template; update the template’s version instead.' },
+        ],
+        unavailableReason: '',
+      },
+    });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    // The group IS behind and cannot move this way. Saying only "no upgrades are
+    // available" hides the one thing the operator needs to act on.
+    await waitFor(() => expect(screen.getByText(/launch template/i)).toBeInTheDocument());
+    expect(screen.queryByText(/cannot be upgraded/i)).not.toBeInTheDocument();
+  });
+
+  it('calls a fully current cluster current rather than un-upgradable', async () => {
+    mockFetch({
+      plan: {
+        currentVersion: '1.37',
+        latestVersion: '1.37',
+        upgradeAvailable: false,
+        steps: [],
+        unavailableReason: '',
+      },
+    });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await waitFor(() => expect(screen.getByRole('button', { name: /Check rollback eligibility/i })).toBeInTheDocument());
+    expect(screen.getByText(/No upgrades are available/i)).toBeInTheDocument();
+    expect(screen.queryByText(/cannot be upgraded/i)).not.toBeInTheDocument();
+  });
+
+  it('posts the node group upgrade for a post-control-plane plan', async () => {
+    const calls = mockFetch({ plan: postControlPlanePlan });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    const button = await waitFor(() => screen.getByRole('button', { name: /^Upgrade$/i }));
+    fireEvent.click(button);
+    await waitFor(() => {
+      expect(calls.find((c) => c.url.includes('/nodegroups/tesserak-ng'))).toBeTruthy();
+    });
+  });
+
+  it('tells the operator to use the row buttons when there is no control plane hop', async () => {
+    mockFetch({ plan: postControlPlanePlan });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await waitFor(() => expect(screen.getByText(/tesserak-ng/)).toBeInTheDocument());
+    // "once the control plane is back to ACTIVE" is meaningless here: it is
+    // already current and was never part of this plan.
+    expect(screen.queryByText(/back to ACTIVE/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/Use Upgrade on each row/i)).toBeInTheDocument();
+  });
+});
+
+describe('ClusterUpgradeDialog — unreadable reads', () => {
+  /** A category read that was refused and a category that is genuinely empty produce
+   *  an identical step list. The backend sends `warnings` so the two can be told
+   *  apart; without it the operator reads a hole in the plan as a clean bill of
+   *  health, which is the same class of wrong answer as a stale version. */
+  it('shows a denied read rather than presenting an empty list as nothing to do', async () => {
+    mockFetch({
+      plan: {
+        currentVersion: '1.35',
+        latestVersion: '1.35',
+        upgradeAvailable: false,
+        steps: [],
+        unavailableReason: 'Some of this cluster could not be read, so the plan is incomplete. See the warnings below.',
+        warnings: ['Could not list add-ons: eks:ListAddons denied'],
+      },
+    });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await waitFor(() => expect(screen.getByText(/Could not list add-ons/)).toBeInTheDocument());
+    const alerts = screen.getAllByRole('alert').map((a) => a.textContent || '');
+    // The reason and the warning are separate alerts; what matters is that both the
+    // "incomplete" caveat and the specific denied read reach the screen.
+    expect(alerts.some((a) => /incomplete/i.test(a))).toBe(true);
+    expect(alerts.some((a) => /Could not list add-ons/.test(a))).toBe(true);
+  });
+
+  it('names the add-on that could not be read', async () => {
+    mockFetch({
+      plan: {
+        steps: [
+          { kind: 'control_plane', name: 'Control plane', nodegroupName: '', currentVersion: '1.35', targetVersion: '1.36', status: 'available', reason: '' },
+        ],
+        unavailableReason: '',
+        warnings: ['Could not read 1 add-on(s): coredns. They are not in the list below.'],
+      },
+    });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await waitFor(() => expect(screen.getByText(/coredns/)).toBeInTheDocument());
+  });
+
+  it('shows nothing when every read succeeded', async () => {
+    mockFetch({ plan: postControlPlanePlan });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Upgrade$/i })).toBeInTheDocument());
+    const alerts = screen.queryAllByRole('alert');
+    expect(alerts.some((a) => /could not/i.test(a.textContent || ''))).toBe(false);
+  });
+
+  it('treats a plan with no warnings field as clean rather than as an error', async () => {
+    // An older backend sends no `warnings` key at all. Absence must not render a
+    // warning, and must not crash.
+    mockFetch({ plan: { ...postControlPlanePlan, warnings: undefined } });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Upgrade$/i })).toBeInTheDocument());
   });
 });

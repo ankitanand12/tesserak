@@ -316,15 +316,36 @@ Fifteen architectural decisions were taken above. Exactly one is still open, and
 listed last; everything before it needs a live AWS call or a deployed environment rather
 than a choice.
 
-*   **Verify — are `eks:ListUpdates` and `eks:DescribeUpdate` permitted in practice?**
-    They appear nowhere in `backend/templates/tesserak-aws-role.yml`. Reads otherwise come
-    from the AWS-managed `ViewOnlyAccess` and `SecurityAudit` policies, so they are probably
-    covered the same way `eks:ListClusters` is. The design adds both explicitly to
-    `EksK8sAndCatalogReads` rather than depending on a managed policy that cannot be
-    inspected — the repo already had to supplement `eks:DescribeClusterVersions` for exactly
-    this reason. Note that roles already deployed from the old template will not pick the
-    change up until re-provisioned, so the upgrade and rollback routes must map an
-    `AccessDenied` to a message naming the missing action rather than assuming it.
+*   **RESOLVED 2026-12-14 — `eks:ListUpdates` and `eks:DescribeUpdate` are permitted, and the
+    proposal to add them is withdrawn.** They appear nowhere in
+    `backend/templates/tesserak-aws-role.yml` as inline actions, but the role attaches
+    `job-function/ViewOnlyAccess` and `SecurityAudit` as `ManagedPolicyArns` at `:266-268`,
+    unconditionally and in every `PermissionTier`. AWS publishes the full JSON of both
+    managed policies, so the earlier claim in this document that they "cannot be inspected"
+    was **wrong**, and it is load-bearing: it is the stated reason for supplementing the
+    actions, and the same reasoning had already been used to add `eks:DescribeClusterVersions`.
+    Verified against <https://docs.aws.amazon.com/aws-managed-policy/latest/reference/ViewOnlyAccess.html>,
+    `ViewOnlyAccess` v50, statement `GeneralViewOnlyAccessStatement`, `Resource: "*"`, no
+    `Condition` anywhere in the policy and no `Deny` or `NotAction` in the template. It
+    enumerates — not wildcards — `eks:DescribeCluster`, `eks:DescribeUpdate`, `eks:ListUpdates`,
+    `eks:ListAddons`, `eks:DescribeAddon`, `eks:DescribeAddonVersions`, `eks:DescribeNodegroup`,
+    `eks:ListNodegroups`, `eks:ListClusters` and the rest of the EKS read surface this feature
+    touches. **Adding them anyway would be a no-op that misleads**: it would tell the next
+    reader the managed policies do not cover these actions, which is false, and invite the
+    same false-positive audit again. The genuine residual risk runs the other way — the
+    template depends on the *contents* of two AWS-managed policies AWS can revise without
+    notice — and the honest response to that is a drift check, not a duplicated grant.
+
+    What *is* worth doing is the half of the original concern that was never about grants.
+    An `AccessDenied` on any of these reads must not read as "there is nothing here", and
+    until 2026-12-14 it did not: every category read in `_upgrade_plan_sync` and
+    `_rollback_plan_sync` was wrapped in a bare `except Exception` that fell through to an
+    empty list. That mattered most in the rollback plan, where an empty `nodeGroupsToReplace`
+    is also what `_rollback_cluster_sync` tests before demanding `confirmNodeGroupsReplaced`
+    — a denied `list_nodegroups` therefore skipped the confirmation and let the control plane
+    move down past node groups nobody had read. The rollback plan now refuses rather than
+    assuming the worst case is absent, and the upgrade plan carries a `warnings` list so a
+    read that failed is distinguishable from a read that found nothing.
 *   **Verify — does the deployed connector role carry the write actions at all?**
     `UpdateClusterVersion`, `UpdateNodegroupVersion` and `UpdateAddon` sit behind
     `!If CreateWorkloadRoles`, so a read-only connector has none of them. The Upgrade and

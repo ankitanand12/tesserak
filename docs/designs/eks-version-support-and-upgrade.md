@@ -195,7 +195,13 @@ Readiness comes from AWS's own `UPGRADE_READINESS` insights rather than recomput
 add-on compatibility and cluster health locally. The connector already holds the grants —
 `ViewOnlyAccess` v50 and `SecurityAudit` v96 both include `ListInsights`, `DescribeInsight`,
 `ListUpdates` and `DescribeUpdate`, attached unconditionally, so this needs **no IAM change and
-no customer stack re-deploy**.
+no customer stack re-deploy**. (Confirmed 2026-12-14 against the published policy JSON —
+`ViewOnlyAccess` v50 enumerates the whole EKS read surface this feature touches, `Resource: "*"`,
+no conditions. A later proposal in
+[eks-version-support-alerts-and-upgrade.md](eks-version-support-alerts-and-upgrade.md) to add
+`eks:ListUpdates` and `eks:DescribeUpdate` explicitly was withdrawn on the same evidence; it
+rested on the false premise that a managed policy cannot be inspected, which AWS's own
+documentation page for its contents disproves.)
 
 Every step reports four outcomes: done, in progress, failed, not applicable — with a reason on
 the last. CUSTOM-AMI node groups, Fargate profiles and community Helm add-ons are the cases that
