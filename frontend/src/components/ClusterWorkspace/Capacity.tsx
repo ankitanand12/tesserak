@@ -25,7 +25,6 @@ import {
 import {
   CheckCircle as HealthyIcon,
   ErrorOutline as ErrorIcon,
-  OpenInNew as OpenIcon,
   Refresh as RefreshIcon,
   Storage as NodeIcon,
   Terminal as TerminalIcon,
@@ -1072,17 +1071,13 @@ export function KubernetesFleet() {
                       <TableCell>{s ? new Date(s.observed_at).toLocaleTimeString() : '—'}</TableCell>
                       <TableCell sx={{ whiteSpace: 'nowrap' }}>
                         <Stack direction="row" spacing={0.5}>
-                          <Button size="small" onClick={() => navigate(workspacePath(cluster, 'overview'))}>
-                            Inspect cluster
-                          </Button>
-                          <Button
-                            size="small"
-                            variant="outlined"
-                            endIcon={<OpenIcon fontSize="inherit" />}
-                            onClick={() => navigate(workspacePath(cluster, 'browse'))}
-                          >
-                            Browse
-                          </Button>
+                          {/* Only the upgrade action lives here. "Inspect cluster" and
+                              "Browse" were both navigation to the same two workspace
+                              pages the cluster name already opens — the name goes to
+                              browse, and the workspace's own tabs reach overview from
+                              there — so the Actions column repeated them twice per row
+                              and pushed the one action that changes something out to
+                              the right edge. */}
                           {(() => {
                             const current = s?.version || cluster.version || '';
                             const latest = regionLatest[cluster.region || '']?.latest || '';

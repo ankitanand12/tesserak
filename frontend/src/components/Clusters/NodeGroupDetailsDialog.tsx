@@ -21,6 +21,7 @@ import {
   Tabs,
   Tooltip,
   Typography,
+  Stack,
 } from '@mui/material';
 import {
   Close as CloseIcon,
@@ -74,7 +75,7 @@ export interface ClusterNodegroup {
     type?: string;
     status?: string;
     createdAt?: string;
-    errors?: Array<{ errorCode?: string; errorMessage?: string }>;
+    errors?: Array<{ errorCode?: string; errorMessage?: string; resourceIds?: string[] }>;
   }>;
 }
 
@@ -572,20 +573,60 @@ export const NodeGroupDetailsDialog: React.FC<NodeGroupDetailsDialogProps> = ({
                     </TableRow>
                   </TableHead>
                   <TableBody>
-                    {updates.map((u) => (
-                      <TableRow key={u.id}>
-                        <TableCell sx={{ fontFamily: 'monospace', fontWeight: 700 }}>{u.id}</TableCell>
-                        <TableCell>{u.type || '—'}</TableCell>
-                        <TableCell>
-                          <Chip
-                            size="small"
-                            label={u.status || 'Unknown'}
-                            color={u.status === 'Successful' ? 'success' : u.status === 'Failed' ? 'error' : 'warning'}
-                          />
-                        </TableCell>
-                        <TableCell>{formatClusterDateTime(u.createdAt)}</TableCell>
-                      </TableRow>
-                    ))}
+                    {updates.map((u) => {
+                      const errs = u.errors || [];
+                      return (
+                        <React.Fragment key={u.id}>
+                          <TableRow>
+                            <TableCell sx={{ fontFamily: 'monospace', fontWeight: 700 }}>{u.id}</TableCell>
+                            <TableCell>{u.type || '—'}</TableCell>
+                            <TableCell>
+                              <Chip
+                                size="small"
+                                label={u.status || 'Unknown'}
+                                color={u.status === 'Successful' ? 'success' : u.status === 'Failed' ? 'error' : 'warning'}
+                              />
+                            </TableCell>
+                            <TableCell>{formatClusterDateTime(u.createdAt)}</TableCell>
+                          </TableRow>
+                          {/* The reason a failed update failed, on the same screen.
+
+                              AWS returns it — errorCode, errorMessage and the affected
+                              resource ids — and this table already had the field typed,
+                              but rendered four columns and dropped it. A customer whose
+                              node group upgrade failed saw a red "Failed" and nothing
+                              else, and had to open the AWS console to learn that EKS
+                              could not evict pods off one node. That is precisely the
+                              trip this product exists to remove. */}
+                          {errs.length > 0 && (
+                            <TableRow sx={{ bgcolor: '#fef2f2' }}>
+                              <TableCell />
+                              <TableCell colSpan={3} sx={{ borderLeft: '3px solid #ef4444' }}>
+                                <Stack spacing={0.5}>
+                                  {errs.map((e, i) => (
+                                    <Box key={i}>
+                                      <Typography variant="body2" sx={{ color: '#991b1b', fontWeight: 700 }}>
+                                        {e.errorCode || 'Update failed'}
+                                      </Typography>
+                                      {e.errorMessage && (
+                                        <Typography variant="body2" sx={{ color: '#7f1d1d' }}>
+                                          {e.errorMessage}
+                                        </Typography>
+                                      )}
+                                      {e.resourceIds && e.resourceIds.length > 0 && (
+                                        <Typography variant="caption" sx={{ color: '#7f1d1d' }}>
+                                          Affected: {e.resourceIds.join(', ')}
+                                        </Typography>
+                                      )}
+                                    </Box>
+                                  ))}
+                                </Stack>
+                              </TableCell>
+                            </TableRow>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
                   </TableBody>
                 </Table>
               </TableContainer>

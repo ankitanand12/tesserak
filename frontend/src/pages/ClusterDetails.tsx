@@ -30,6 +30,7 @@ import {
   TextField,
   Tooltip,
   Typography,
+  Stack,
 } from '@mui/material';
 import {
   Add as AddIcon,
@@ -147,7 +148,7 @@ interface ClusterDetailResponse {
     status?: string;
     createdAt?: string;
     params?: Array<{ type?: string; value?: string }>;
-    errors?: Array<{ errorCode?: string; errorMessage?: string }>;
+    errors?: Array<{ errorCode?: string; errorMessage?: string; resourceIds?: string[] }>;
   }>;
   localState: {
     lastUpdated?: string | null;
@@ -1888,8 +1889,11 @@ export const ClusterDetails: React.FC = () => {
                         </TableRow>
                       </TableHead>
                       <TableBody>
-                        {detail.updateHistory.map((upd) => (
-                          <TableRow key={upd.id}>
+                        {detail.updateHistory.map((upd) => {
+                          const errs = upd.errors || [];
+                          return (
+                        <React.Fragment key={upd.id}>
+                          <TableRow>
                             <TableCell sx={{ fontWeight: 600 }}>{upd.type || upd.id}</TableCell>
                             <TableCell>
                               <Chip
@@ -1908,7 +1912,40 @@ export const ClusterDetails: React.FC = () => {
                               {upd.createdAt ? new Date(upd.createdAt).toLocaleString() : '—'}
                             </TableCell>
                           </TableRow>
-                        ))}
+                          {/* Same omission as the node group table: AWS returns the
+                              errorCode, message and affected resource, the type already
+                              declared `errors`, and the table rendered three columns and
+                              dropped it. A failed update read as a red chip with no
+                              reason, sending the customer to the AWS console. */}
+                          {errs.length > 0 && (
+                            <TableRow sx={{ bgcolor: '#fef2f2' }}>
+                              <TableCell />
+                              <TableCell colSpan={2} sx={{ borderLeft: '3px solid #ef4444' }}>
+                                <Stack spacing={0.5}>
+                                  {errs.map((e, i) => (
+                                    <Box key={i}>
+                                      <Typography variant="body2" sx={{ color: '#991b1b', fontWeight: 700 }}>
+                                        {e.errorCode || 'Update failed'}
+                                      </Typography>
+                                      {e.errorMessage && (
+                                        <Typography variant="body2" sx={{ color: '#7f1d1d' }}>
+                                          {e.errorMessage}
+                                        </Typography>
+                                      )}
+                                      {e.resourceIds && e.resourceIds.length > 0 && (
+                                        <Typography variant="caption" sx={{ color: '#7f1d1d' }}>
+                                          Affected: {e.resourceIds.join(', ')}
+                                        </Typography>
+                                      )}
+                                    </Box>
+                                  ))}
+                                </Stack>
+                              </TableCell>
+                            </TableRow>
+                          )}
+                        </React.Fragment>
+                          );
+                        })}
                       </TableBody>
                     </Table>
                   </TableContainer>

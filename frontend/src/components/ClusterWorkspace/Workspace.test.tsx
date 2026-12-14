@@ -80,8 +80,10 @@ test('does not count a forbidden same-name cluster as healthy or include it in c
   render(<KubernetesFleet />);
   expect(await screen.findByText('403 Not permitted')).toBeVisible();
   expect(screen.getAllByText('1 of 2 clusters reporting')).toHaveLength(2);
-  fireEvent.click(screen.getAllByRole('button', {name:'Inspect cluster'})[1]);
-  expect(mockNavigate).toHaveBeenCalledWith(workspacePath(another,'overview'));
+  // The row's cluster name is the only navigation left in the table now that
+  // "Inspect cluster" and "Browse" are gone; it opens the resource browser.
+  fireEvent.click(screen.getAllByRole('button', {name:'shared-name'})[1]);
+  expect(mockNavigate).toHaveBeenCalledWith(workspacePath(another,'browse'));
 });
 
 test('falls back to legacy clusters and summary endpoints on 404 but surfaces 500 errors without fallback', async () => {

@@ -436,6 +436,38 @@ is actually accepted (the plan now reports eligible, but no rollback was execute
 `UpdateNodegroupVersion` accepts a downgrade, the launch-template detection false-positive risk,
 and the `UNKNOWN`-insight tiebreak.
 
+### What the node group upgrade proved, on the same cluster
+
+`tesserak-ng` 1.36 → 1.37 was then started directly against the endpoint, because the plan would
+not offer it — see the gating bug below. It ran about fifty minutes and **failed**:
+
+```
+PodEvictionFailure — Reached max retries while trying to evict pods
+from nodes in node group tesserak-ng   (ip-10-42-1-49.ec2.internal)
+```
+
+The node group reverted to `ACTIVE` on 1.36. The cluster was left with the control plane on 1.37
+and the node group on 1.36, which AWS treats as healthy — kubelet may lag the API server — while
+`aws-ebs-csi-driver` stayed `DEGRADED` with `InsufficientNumberOfReplicas` for the whole rollout.
+
+Four things follow, and none were reachable from a stub:
+
+*   **`UpdateNodegroupVersion` can fail, and fails cleanly.** The group returns to `ACTIVE` on the
+    old version rather than half-migrating. Since AWS forbids downgrading a node group, a failed
+    update is recoverable only by retrying or replacing.
+*   **The cluster is left in a mixed-version state the product does not mention.** The plan reports
+    "already on the latest supported version" with no steps, so nothing tells the operator a node
+    group is behind or that its upgrade failed.
+*   **A failed update was invisible.** Both update-history tables rendered status, type and time
+    and dropped the `errors` AWS returns. Fixed — see the changelog. This is the clearest case in
+    the whole feature of a defect that only a real failure could expose.
+*   **The upgrade plan's early return is a real blocker, not a cosmetic one.** Once the control
+    plane reaches the newest version, `main.py:3418` returns before deriving node group and
+    add-on steps, and both Fleet and cluster-page buttons are gated on the control plane being
+    behind. The result is that after any successful control-plane upgrade there is no UI path to
+    upgrade node groups or add-ons — the normal end state of this feature's own happy path. The
+    plan's reason is true of the control plane and false of the cluster. **Still unfixed.**
+
 ### What a live test must settle
 
 These cannot be resolved from documentation, because for each one the sources either contradict
@@ -681,7 +713,10 @@ this is the alternative to reopen it with.
 
 **Bulk upgrade across selected clusters.** Rejected for this increment. Neither page has a
 selection surface: `ClusterTable.tsx` imports no `Checkbox` and its Actions cell holds four inline
-buttons, while the Fleet table's Actions cell offers "Inspect cluster" and "Browse". The Clusters
+buttons, while the Fleet table's Actions cell offers "Inspect cluster" and "Browse". *(Superseded
+2026-12-13: the owner removed both Fleet buttons — the cluster name already opens the same two
+pages — leaving the upgrade action alone in that cell. The argument below is unaffected: neither
+cell has any selection surface.)* The Clusters
 list is also single-region — `_list_clusters_sync` binds its client to `connection.region` at
 `main.py:1986` — so it cannot display a cluster in a second region, let alone select one. There is
 no orchestration state to fan out over. Bulk belongs with a queue, not here.
