@@ -3,8 +3,10 @@
 *   **Author:** Ankit Anand
 *   **Status:** Approved
 *   **Implemented:** Yes — all three sections, 7 backend routes, full frontend wiring
-*   **Verified:** No — tested against stubs only. Nothing has run against a live AWS cluster.
-*   **Date:** 2026-12-12
+*   **Verified:** Partially. The control plane upgrade, the node group upgrade and the upgrade
+    plan have each run against a live cluster; the add-on upgrade and the rollback have never run.
+    See [what a live test must settle](#what-a-live-test-must-settle).
+*   **Date:** 2026-12-12, updated 2026-12-14
 *   **Supersedes:** [eks-version-support-alerts-and-upgrade.md](eks-version-support-alerts-and-upgrade.md) (2026-12-11)
 
 > **Owner decisions taken 2026-12-12:**
@@ -472,7 +474,11 @@ Four things follow, and none were reachable from a stub:
     add-on steps, and both Fleet and cluster-page buttons are gated on the control plane being
     behind. The result is that after any successful control-plane upgrade there is no UI path to
     upgrade node groups or add-ons — the normal end state of this feature's own happy path. The
-    plan's reason is true of the control plane and false of the cluster. **Still unfixed.**
+    plan's reason is true of the control plane and false of the cluster. **Fixed 2026-12-14** —
+    and the fix was confirmed against this same cluster, which is the case that motivated it:
+    `GET /clusters/tesserak/upgrade-plan` now returns `currentVersion` 1.37, `latestVersion` 1.37,
+    **no control-plane step**, and `upgradeAvailable: true` with `tesserak-ng` 1.36 → 1.37 plus
+    `coredns` and `kube-proxy` add-on steps. It returned zero steps before.
 
 ### What a live test must settle
 
@@ -494,6 +500,23 @@ each other or are silent:
 *   **Does launch-template detection match what a real node group reports?** It refuses version
     updates for launch-template groups, so a false positive silently disables working nodes.
 *   **Do the polling interval and terminal-state handling match real update statuses?**
+*   **Does `UpdateAddon` succeed on a real cluster, and what does `resolveConflicts: PRESERVE`
+    actually preserve?** This is the one upgrade step in the feature with **no live run at all** —
+    not a failed one, not a partial one. It is absent from this list until 2026-12-14, which is
+    the more serious finding: the doc tracked two of the three steps it ships and never listed
+    the third. Three things are unverified about it specifically. Whether an add-on can be moved
+    while its control plane hop is still in flight. Whether `PRESERVE` keeps a customer's edited
+    `configurationValues` or silently resets them to AWS defaults, which is the difference between
+    an update and an overwrite. And what `resolveConflicts` does when the installed version has no
+    compatible target for the cluster's version — the plan now refuses to offer those, but the
+    refusal is computed client-side against the catalog and has only ever been checked against a
+    fake.
+*   **Does the node group upgrade succeed, and what does a successful one look like in the
+    update history?** The only live run failed with `PodEvictionFailure`, so the failure path is
+    verified and the success path is not. Worth understanding the eviction failure before
+    repeating it rather than simply retrying: `aws-ebs-csi-driver` was `DEGRADED` with
+    `InsufficientNumberOfReplicas` for the whole rollout, and the node group wanted 2 nodes while
+    the collector later reported 3.
 
 ### Verification debt carried out of the design pass
 
