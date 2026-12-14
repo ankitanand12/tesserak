@@ -121,19 +121,19 @@ test('falls back to legacy clusters and summary endpoints on 404 but surfaces 50
 });
 
 describe('KubernetesFleet upgrade button', () => {
-  /** A row shaped the way fleet-summary actually sends one. `version` on that
-   *  payload is filled from the collector's summary, so it is the KUBELET version;
-   *  `controlPlaneVersion` is the describe_cluster version and the only one that
-   *  answers "is there a control plane hop?". Sending just `version` — as the first
-   *  attempt at this fix did — compares the kubelet against the catalog. */
-  const fleetRow = (controlPlaneVersion: string, kubeletVersion?: string) => ({
+  /** A row shaped the way fleet-summary actually sends one. `version` comes from
+   *  the Kubernetes API's /version endpoint, whose gitVersion is the API SERVER's —
+   *  so it is the control plane version, not the kubelet's
+   *  (cluster_explorer.py:1469). Verified live 2026-12-14: a cluster whose control
+   *  plane was 1.37 and whose kubelets were on v1.36.7 reported
+   *  version="v1.37.1-eks-91f89a9", i.e. the control plane in its precise form. */
+  const fleetRow = (version: string) => ({
     ...cluster,
-    version: kubeletVersion ?? controlPlaneVersion,
-    controlPlaneVersion,
+    version,
     status: 'ACTIVE',
     stateStatus: 'synced' as const,
     createdAt: '2026-01-01T00:00:00Z',
-    summary: { ...summary, version: kubeletVersion ?? controlPlaneVersion },
+    summary: { ...summary, version },
   });
 
   const routeFleet = (rows: unknown[], latest: string | null = '1.37') => {
@@ -164,13 +164,14 @@ describe('KubernetesFleet upgrade button', () => {
     expect(screen.queryByRole('button', { name: /Upgrade to/ })).not.toBeInTheDocument();
   });
 
-  it('does not compare against the kubelet gitVersion', async () => {
-    // The control plane is on 1.37 and the region's newest is 1.37, so there is no
-    // hop to offer. The kubelet still reports the pre-upgrade version, which is
-    // normal and lasts a while after every upgrade. Reading `summary.version` here
-    // said 1.36 < 1.37 and rendered "Upgrade to 1.37" — a button the backend
-    // refuses, because a target is not newer than the cluster's current version.
-    routeFleet([fleetRow('1.37', 'v1.36.2-eks-9ff89a9')]);
+  it('treats a patch release of the newest version as current, not as a hop', async () => {
+    // The row arrives as the API server's gitVersion, "v1.37.1-eks-91f89a9", while
+    // the catalog's newest is "1.37". 1.37.1 is not newer than 1.37 in the sense
+    // that matters — there is no minor to move to — so this must offer the check,
+    // not a hop the backend would refuse as "not newer than the cluster's current
+    // version". Both forms reduce through compareVersions, which is what makes this
+    // work at all.
+    routeFleet([fleetRow('v1.37.1-eks-91f89a9')]);
     render(<KubernetesFleet />);
     expect(await screen.findByRole('button', { name: /Check upgrades/i })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Upgrade to/ })).not.toBeInTheDocument();
@@ -206,23 +207,10 @@ describe('KubernetesFleet upgrade button', () => {
     expect(screen.queryByRole('button', { name: /Upgrade/ })).not.toBeInTheDocument();
   });
 
-  it('reads the control plane version, not the version field, when the two differ', async () => {
-    /** The distinguishing case, and the one that caught the first attempt at this
-     *  fix. A cluster on control plane 1.37 whose kubelet still reports 1.36.2:
-     *  the payload's `version` is the kubelet's, so a row reading that offers
-     *  "Upgrade to 1.37" for a control plane already on 1.37. Only
-     *  `controlPlaneVersion` says the truth. */
-    routeFleet([fleetRow('1.37', 'v1.36.2-eks-9ff89a9')]);
-    render(<KubernetesFleet />);
-    expect(await screen.findByRole('button', { name: /Check upgrades/i })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /Upgrade to/ })).not.toBeInTheDocument();
-  });
-
-  it('still offers the hop when only the legacy version field is present', async () => {
-    /** The legacy `/api/kubernetes/clusters` fallback fills `version` from
-     *  describe_cluster and sends no `controlPlaneVersion`. Withholding the button
-     *  there would silently remove the action on every fleet served by the
-     *  fallback path. */
+  it('offers the hop on the coarse describe_cluster form too', async () => {
+    /** The summary-less fallback fills `version` from describe_cluster, which sends
+     *  "1.34" rather than a gitVersion. The same gate has to work on that form or
+     *  every fleet served by the fallback path loses its button. */
     routeFleet([{ ...cluster, version: '1.34', status: 'ACTIVE' }]);
     render(<KubernetesFleet />);
     expect(await screen.findByRole('button', { name: /Upgrade to 1\.37/ })).toBeInTheDocument();

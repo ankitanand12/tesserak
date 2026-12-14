@@ -534,18 +534,21 @@ class ExplorerPerfAndIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s3.status_code, 200)
         self.assertEqual(sum(1 for _, p, _ in self.access.calls if p == "/apis/metrics.k8s.io/v1beta1/nodes"), 1)
 
-    async def test_fleet_summary_separates_the_control_plane_version_from_the_kubelet(self):
-        """`version` on a fleet row is the collector's — the kubelet's gitVersion —
-        and the two disagree for a while after every upgrade.
+    async def test_fleet_summary_version_is_the_api_server_gitVersion(self):
+        """`version` on a fleet row is the Kubernetes API's gitVersion, which answers
+        for the API SERVER — so it is the control plane version, not the kubelet's
+        (cluster_explorer.py:1469).
 
-        The upgrade button has to compare the CONTROL PLANE version against the
-        catalog, or it offers a hop the control plane has already made and the
-        backend then refuses. Before this the payload carried only the kubelet
-        version under `version`, falling back to the describe_cluster value when no
-        summary existed, so a caller could not tell which it had. Verified live
-        2026-12-14 against a real fleet: both rows returned payloadVersion ===
-        summaryVersion, so `version` alone carried no information the summary did
-        not already carry.
+        This matters because the upgrade button compares it against the EKS catalog.
+        It arrives in two forms depending on whether a summary could be read: the
+        precise "v1.37.1-eks-91f89a9" from /version, or the coarse "1.37" from the
+        describe_cluster fallback. Both are the control plane, and a caller reducing
+        them the same way sees the same answer.
+
+        A field named controlPlaneVersion was added here and removed the same day.
+        It duplicated `version`, because whoever added it — me, twice — had assumed
+        `version` was the kubelet's. It was not. Verified live 2026-12-14: nodes on
+        v1.36.7-eks-8ea3626 while the fleet row reported v1.37.1-eks-91f89a9.
         """
         clusters = [
             {"accountId": "111111111111", "region": "us-east-1", "name": "lagging",
@@ -554,7 +557,7 @@ class ExplorerPerfAndIsolationTests(unittest.IsolatedAsyncioTestCase):
         ]
 
         async def fake_summary(refresh=False, access=None):
-            return {"version": "v1.36.2-eks-9ff89a9", "health": "warning"}
+            return {"version": "v1.37.1-eks-91f89a9", "health": "warning"}
 
         with patch.object(ca, "_connector_identity",
                           AsyncMock(return_value=("ops@tesserak.io", int(time.time()) + 3600,
@@ -566,10 +569,10 @@ class ExplorerPerfAndIsolationTests(unittest.IsolatedAsyncioTestCase):
             res = await self.client.get("/api/kubernetes/fleet-summary")
             self.assertEqual(res.status_code, 200, res.text)
             row = res.json()["clusters"][0]
-            # The display field keeps the collector's version; the upgrade decision
-            # has its own.
-            self.assertEqual(row["version"], "v1.36.2-eks-9ff89a9")
-            self.assertEqual(row["controlPlaneVersion"], "1.37")
+            # The summary's wins when one exists; the describe_cluster value is the
+            # fallback, and both are the control plane.
+            self.assertEqual(row["version"], "v1.37.1-eks-91f89a9")
+            self.assertNotIn("controlPlaneVersion", row)
 
     async def test_fleet_summary_consolidates_and_isolates_partial_cluster_failures(self):
         clusters = [

@@ -104,11 +104,6 @@ interface ExtendedClusterTarget extends ClusterTarget {
   status?: string;
   version?: string;
   endpoint?: string;
-  /** The control plane version, from describe_cluster. Distinct from `version`,
-   *  which the fleet-summary endpoint fills from the collector's summary and is
-   *  therefore the kubelet's gitVersion. The two disagree for a while after every
-   *  upgrade, and only this one answers "is there a control plane hop?". */
-  controlPlaneVersion?: string;
 }
 
 function quantity(value: number | null | undefined, memory: boolean) {
@@ -566,7 +561,6 @@ function mapFleetSummaryResponse(
       status: item.status,
       version: item.version,
       endpoint: item.endpoint,
-      controlPlaneVersion: item.controlPlaneVersion,
     };
     clusters.push(cluster);
     const key = scopePath(cluster);
@@ -1084,26 +1078,17 @@ export function KubernetesFleet() {
                               and pushed the one action that changes something out to
                               the right edge. */}
                           {(() => {
-                            // The control plane version, not the collector's.
-                            //
-                            // `version` on a fleet-summary row is the summary's, which
-                            // is the kubelet's gitVersion, and the two disagree for a
-                            // while after every upgrade. Comparing the kubelet against
-                            // the catalog rendered "Upgrade to 1.37" for a cluster whose
-                            // control plane was already 1.37 — a dead button, since the
-                            // backend refuses a target no newer than the cluster's
-                            // current version. Same defect the workspace panel and the
-                            // cluster page each lost once for reading the collector
-                            // instead of AWS.
-                            //
-                            // The fallback is deliberate, not lazy. The legacy
-                            // `/api/kubernetes/clusters` path fills `version` from
-                            // describe_cluster, so there `version` already is the control
-                            // plane version and `controlPlaneVersion` is absent. The
-                            // access-enrolled fleet path has neither — no describe_cluster
-                            // runs there — so it degrades to the kubelet version rather
-                            // than losing the button.
-                            const current = cluster.controlPlaneVersion || cluster.version || '';
+                            // `version` is the K8s API's gitVersion — the API SERVER's,
+                            // so it is the control plane version, not the kubelet's
+                            // (cluster_explorer.py:1469 reads /version, which answers
+                            // for the API server). That is the right thing to compare
+                            // against the catalog. Note the two forms it arrives in:
+                            // "v1.37.1-eks-91f89a9" from a live summary, or "1.37" from
+                            // the describe_cluster fallback. `compareVersions` reduces
+                            // both, and a cluster on 1.37.1 is not newer than a catalog
+                            // whose newest is 1.37, so this yields "Check upgrades"
+                            // rather than offering a hop that already happened.
+                            const current = cluster.version || '';
                             const latest = regionLatest[cluster.region || '']?.latest || '';
                             const copy = upgradeButtonCopy(latest, current);
                             // No label without a target. The button says what it will do,
