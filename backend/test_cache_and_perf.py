@@ -534,6 +534,43 @@ class ExplorerPerfAndIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s3.status_code, 200)
         self.assertEqual(sum(1 for _, p, _ in self.access.calls if p == "/apis/metrics.k8s.io/v1beta1/nodes"), 1)
 
+    async def test_fleet_summary_separates_the_control_plane_version_from_the_kubelet(self):
+        """`version` on a fleet row is the collector's — the kubelet's gitVersion —
+        and the two disagree for a while after every upgrade.
+
+        The upgrade button has to compare the CONTROL PLANE version against the
+        catalog, or it offers a hop the control plane has already made and the
+        backend then refuses. Before this the payload carried only the kubelet
+        version under `version`, falling back to the describe_cluster value when no
+        summary existed, so a caller could not tell which it had. Verified live
+        2026-12-14 against a real fleet: both rows returned payloadVersion ===
+        summaryVersion, so `version` alone carried no information the summary did
+        not already carry.
+        """
+        clusters = [
+            {"accountId": "111111111111", "region": "us-east-1", "name": "lagging",
+             "accessMode": "admin", "namespace": None, "status": "ACTIVE",
+             "version": "1.37"},
+        ]
+
+        async def fake_summary(refresh=False, access=None):
+            return {"version": "v1.36.2-eks-9ff89a9", "health": "warning"}
+
+        with patch.object(ca, "_connector_identity",
+                          AsyncMock(return_value=("ops@tesserak.io", int(time.time()) + 3600,
+                                                 "urn:tesserak:connector"))), \
+             patch.object(ca, "_list_connector_clusters", AsyncMock(return_value=clusters)), \
+             patch.object(explorer, "build_connector_cluster_access",
+                          AsyncMock(return_value=self.access)), \
+             patch.object(explorer, "cluster_summary", fake_summary):
+            res = await self.client.get("/api/kubernetes/fleet-summary")
+            self.assertEqual(res.status_code, 200, res.text)
+            row = res.json()["clusters"][0]
+            # The display field keeps the collector's version; the upgrade decision
+            # has its own.
+            self.assertEqual(row["version"], "v1.36.2-eks-9ff89a9")
+            self.assertEqual(row["controlPlaneVersion"], "1.37")
+
     async def test_fleet_summary_consolidates_and_isolates_partial_cluster_failures(self):
         clusters = [
             {"accountId": "111111111111", "region": "us-east-1", "name": "ok-cluster", "accessMode": "admin", "namespace": None, "status": "ACTIVE", "version": "v1.33"},

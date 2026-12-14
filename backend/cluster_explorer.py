@@ -2456,6 +2456,13 @@ async def fleet_summary(request: Request, response: Response, refresh: bool = Fa
                     "namespace": b.namespace,
                     "status": "ACTIVE",
                     "version": (summ or {}).get("version") or "",
+                    # Empty on this path: an access-enrolled binding carries no
+                    # describe_cluster call and so no control plane version. The
+                    # caller falls back to `version`, which is the kubelet's, and an
+                    # upgrade offered from that is one hop too eager. Better to send
+                    # nothing than to send a version that is not the one being
+                    # upgraded.
+                    "controlPlaneVersion": "",
                     "summary": summ,
                     "summaryError": err,
                     "cached": bool(was_cached and summ is not None),
@@ -2505,7 +2512,15 @@ async def fleet_summary(request: Request, response: Response, refresh: bool = Fa
                 "accessMode": c.get("accessMode") or "admin",
                 "namespace": c.get("namespace"),
                 "status": c.get("status") or "UNKNOWN",
+                # `version` prefers the collector's summary, whose version is the
+                # KUBELET's gitVersion, and the two disagree for a while after every
+                # upgrade. Anything that decides whether a control plane upgrade is
+                # available must read `controlPlaneVersion` instead, or it compares
+                # the kubelet against the catalog. Verified live 2026-12-14: both
+                # fleet rows returned payloadVersion === summaryVersion, so this field
+                # carried no information the summary did not already carry.
                 "version": (summ or {}).get("version") or c.get("version") or "",
+                "controlPlaneVersion": c.get("version") or "",
                 "summary": summ,
                 "summaryError": err,
                 "cached": bool(was_cached and summ is not None),
