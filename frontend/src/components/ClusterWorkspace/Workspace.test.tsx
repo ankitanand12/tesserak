@@ -120,6 +120,90 @@ test('falls back to legacy clusters and summary endpoints on 404 but surfaces 50
   expect(failingFetcher.mock.calls.some(([u]) => String(u).includes('/summary'))).toBe(false);
 });
 
+describe('KubernetesFleet upgrade button', () => {
+  /** A row carrying what the fleet endpoint actually sends for a live cluster:
+   *  `version` is the control plane version out of describe_cluster, while the
+   *  collector's `summary.version` is the kubelet gitVersion, which lags it. */
+  const fleetRow = (version: string, kubeletVersion?: string) => ({
+    ...cluster,
+    version,
+    status: 'ACTIVE',
+    stateStatus: 'synced' as const,
+    createdAt: '2026-01-01T00:00:00Z',
+    summary: { ...summary, version: kubeletVersion ?? version },
+  });
+
+  const routeFleet = (rows: unknown[], latest: string | null = '1.37') => {
+    global.fetch = jest.fn(async (input: any) => {
+      const url = String(input);
+      if (url.includes('/api/aws/eks-versions')) {
+        return latest === null ? respond({ detail: 'catalog down' }, 500) : respond({ latest });
+      }
+      if (url.endsWith('/api/kubernetes/fleet-summary')) return respond({ clusters: rows });
+      throw new Error(`Unexpected request: ${url}`);
+    });
+  };
+
+  it('offers the control plane hop when the cluster is genuinely behind', async () => {
+    routeFleet([fleetRow('1.34')]);
+    render(<KubernetesFleet />);
+    expect(await screen.findByRole('button', { name: /Upgrade to 1\.37/ })).toBeInTheDocument();
+  });
+
+  it('keeps a current cluster reachable for its node groups and add-ons', async () => {
+    // The regression this file exists for. Gating on `isNewer(latest, current)` hid
+    // the row's only entry point to the remaining steps for the whole window after
+    // a control plane upgrade succeeded, which is exactly when the node groups are
+    // still behind and the add-ons have not moved.
+    routeFleet([fleetRow('1.37')]);
+    render(<KubernetesFleet />);
+    expect(await screen.findByRole('button', { name: /Check upgrades/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Upgrade to/ })).not.toBeInTheDocument();
+  });
+
+  it('does not compare against the kubelet gitVersion', async () => {
+    // The control plane is on 1.37 and the region's newest is 1.37, so there is no
+    // hop to offer. The kubelet still reports the pre-upgrade version, which is
+    // normal and lasts a while after every upgrade. Reading `summary.version` here
+    // said 1.36 < 1.37 and rendered "Upgrade to 1.37" — a button the backend
+    // refuses, because a target is not newer than the cluster's current version.
+    routeFleet([fleetRow('1.37', 'v1.36.2-eks-9ff89a9')]);
+    render(<KubernetesFleet />);
+    expect(await screen.findByRole('button', { name: /Check upgrades/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Upgrade to/ })).not.toBeInTheDocument();
+  });
+
+  /** Wait for the catalog lookup to have been made. The button is gated on it, so
+   *  a negative assertion made before it settles would pass against a permanently
+   *  broken button. */
+  const catalogSettled = async () => {
+    await waitFor(() =>
+      expect((global.fetch as jest.Mock).mock.calls.some(([u]) => String(u).includes('eks-versions'))).toBe(true),
+    );
+  };
+
+  it('offers no button for a deleted cluster whose version is a placeholder', async () => {
+    // A deleted row carries the literal "unknown" (main.py:2193), which
+    // compareVersions parses as [0] — older than every catalog version. Without a
+    // digit test the row was offered "Upgrade to 1.37".
+    routeFleet([{ ...cluster, version: 'unknown', status: 'NOT_AVAILABLE', stateStatus: 'deleted' }]);
+    render(<KubernetesFleet />);
+    await screen.findAllByText('shared-name');
+    await catalogSettled();
+    expect(screen.queryByRole('button', { name: /Upgrade/ })).not.toBeInTheDocument();
+  });
+
+  it('offers no button when the catalog cannot be read', async () => {
+    routeFleet([fleetRow('1.34')], null);
+    render(<KubernetesFleet />);
+    await screen.findAllByText('shared-name');
+    await catalogSettled();
+    // The row still renders; only the button is withheld.
+    expect(screen.getByText('1.34')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Upgrade/ })).not.toBeInTheDocument();
+  });
+});
+
 const podKind = {group:'core',version:'v1',resource:'pods',kind:'Pod',namespaced:true,can_list:true,can_get:true};
 const row = {name:'web',namespace:'team',kind:'Pod',uid:'pod-uid',node:'worker-1',created_at:'2026-01-01T00:00:00Z',status:'Running'};
 test('keeps namespace and list search in the link and pins a drill-down to the observed object UID', async () => {

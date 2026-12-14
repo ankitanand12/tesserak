@@ -82,6 +82,13 @@ export function upgradeButtonCopy(
   controlPlaneVersion: string,
 ): UpgradeButtonCopy | null {
   if (!controlPlaneVersion || !latest) return null;
+  // A version is not the same thing as a non-empty string. A deleted cluster's row
+  // carries the literal placeholder "unknown" (`main.py:2193`), and
+  // `compareVersions` parses that as [0] — older than every catalog version — so
+  // without this a deleted cluster was offered "Upgrade to 1.37". Any real version
+  // has a digit in it, so the test costs nothing and catches the placeholder and
+  // anything else that is not a version.
+  if (!/\d/.test(controlPlaneVersion)) return null;
   if (isNewer(latest, controlPlaneVersion)) {
     return {
       label: `Upgrade to ${latest}`,

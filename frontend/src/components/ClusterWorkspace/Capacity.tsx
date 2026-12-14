@@ -48,7 +48,7 @@ import {
 } from './api';
 import ClusterUpgradeDialog from './ClusterUpgradeDialog';
 import SupportChip from '../SupportChip';
-import { isNewer, upgradeButtonCopy } from './versionCompare';
+import { upgradeButtonCopy } from './versionCompare';
 import type { ClusterSupport } from '../../types/cluster';
 
 /** One entry per region: the newest EKS version AWS will create a control plane at.
@@ -1078,13 +1078,23 @@ export function KubernetesFleet() {
                               and pushed the one action that changes something out to
                               the right edge. */}
                           {(() => {
-                            const current = s?.version || cluster.version || '';
+                            // The control plane version, not the collector's. `s?.version`
+                            // is the kubelet's gitVersion, which lags the control plane
+                            // after every upgrade, so comparing against it rendered "Upgrade
+                            // to 1.37" for a cluster whose control plane was already 1.37 —
+                            // a dead button, since the backend refuses a target no newer
+                            // than the cluster's current version. This is the same defect
+                            // the workspace panel and the cluster page each lost once for
+                            // reading the collector instead of AWS. `cluster.version` comes
+                            // from a live describe_cluster (main.py:2151-2156).
+                            const current = cluster.version || '';
                             const latest = regionLatest[cluster.region || '']?.latest || '';
-                            // No label without a target. The button says what it will
-                            // do, so "Upgrade" alone is never rendered.
-                            if (!current || !latest || !isNewer(latest, current)) return null;
+                            const copy = upgradeButtonCopy(latest, current);
+                            // No label without a target. The button says what it will do,
+                            // so a bare "Upgrade" is never rendered.
+                            if (!copy) return null;
                             return (
-                              <Tooltip title={`Upgrade the control plane from ${current} to ${latest}`}>
+                              <Tooltip title={copy.title}>
                                 <span>
                                   <Button
                                     size="small"
@@ -1092,7 +1102,7 @@ export function KubernetesFleet() {
                                     color="warning"
                                     onClick={() => setUpgradeTarget(cluster)}
                                   >
-                                    Upgrade to {latest}
+                                    {copy.label}
                                   </Button>
                                 </span>
                               </Tooltip>
