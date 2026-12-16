@@ -2466,7 +2466,11 @@ export const ClusterDetails: React.FC = () => {
           open={upgradeOpen}
           onClose={() => setUpgradeOpen(false)}
           onStarted={() => {
-            setUpgradeOpen(false);
+            /* The dialog deliberately stays open. It owns a progress view and a poll of
+               the update it just started, and closing it here discarded both — the
+               operator would watch the dialog vanish with no way to see how a
+               multi-minute control-plane change went. Closing on the terminal state is
+               the dialog's own job, via its Close button. */
             // The control plane version is about to change underneath this page, so
             // the cached detail, the support read and the catalog comparison are all
             // stale the moment it starts.

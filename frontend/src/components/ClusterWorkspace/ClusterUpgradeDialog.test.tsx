@@ -269,6 +269,28 @@ describe('ClusterUpgradeDialog — rollback panel', () => {
     expect(screen.getByText(/may be shorter/i)).toBeInTheDocument();
   });
 
+  it('separates the window label from the note it appends', async () => {
+    // The backend's notes begin with a space. Stripping leading whitespace on this
+    // side removed the only separator and the caption read
+    // "Window measured(from the upgrade Tesserak performed)". Seen on the live panel.
+    mockFetch({ rollback: { windowNote: ' (from the upgrade Tesserak performed)' } });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await openRollback();
+
+    const caption = await screen.findByText(/from the upgrade Tesserak performed/i);
+    expect(caption.textContent).toMatch(/Window measured\s+\(from the upgrade/);
+  });
+
+  it('separates the label even when the backend sends no leading space', async () => {
+    // The spacing must not depend on the backend remembering to send one.
+    mockFetch({ rollback: { windowNote: '(from the upgrade Tesserak performed)' } });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await openRollback();
+
+    const caption = await screen.findByText(/from the upgrade Tesserak performed/i);
+    expect(caption.textContent).toMatch(/Window measured\s+\(from the upgrade/);
+  });
+
   it('says nothing about the window when the backend sent no note', async () => {
     mockFetch({});
     render(<ClusterUpgradeDialog {...baseProps} />);
@@ -425,8 +447,11 @@ describe('ClusterUpgradeDialog — rollback panel', () => {
 
     // The eligible branch renders Cancel beside the rollback button. An ineligible
     // plan rendered neither, and the dialog's footer Cancel is disabled while the
-    // panel is open — so the panel could not be dismissed at all and the only way
-    // out was reloading the page. Found by clicking through the live UI.
+    // panel is open — so the only Cancel on screen was switched off, next to live
+    // buttons. Found by clicking through the live UI. Escape and backdrop-click do
+    // close the dialog, so this guards the visible affordance, not the only way out;
+    // jsdom has no Escape-to-close, which is exactly why the assertion is on a
+    // rendered, enabled button.
     await waitFor(() =>
       expect(
         screen.getAllByRole('button', { name: /^Cancel$/i })
@@ -460,6 +485,81 @@ describe('ClusterUpgradeDialog — rollback panel', () => {
     });
     const post = calls.find((c) => c.method === 'POST' && c.url.includes('/rollback'))!;
     expect(post.body).toEqual({ confirmNodeGroupsReplaced: true });
+  });
+
+  it('shows progress and polls after a rollback starts, not only an upgrade', async () => {
+    // The rollback result used to go straight to the page, which closes the dialog —
+    // so pressing the button that starts a multi-minute recovery operation made the
+    // dialog vanish with no way to see whether it ran. It now feeds the same progress
+    // view and poll the upgrade path already had.
+    const calls = mockFetch({});
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await openRollback();
+    fireEvent.click(screen.getByRole('button', { name: /^Roll back to 1\.34$/i }));
+
+    await waitFor(() =>
+      expect(screen.getByText(/AWS is rolling back to 1\.34/i)).toBeInTheDocument()
+    );
+    await waitFor(() =>
+      expect(calls.some((c) => c.url.includes('/upgrade-status') && c.url.includes('update_id=rb-1'))).toBe(true)
+    );
+  });
+
+  it('names the rollback direction rather than calling it an upgrade', async () => {
+    mockFetch({});
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await openRollback();
+    fireEvent.click(screen.getByRole('button', { name: /^Roll back to 1\.34$/i }));
+
+    await waitFor(() => expect(screen.getByRole('heading', { name: /Rollback in progress/i })).toBeInTheDocument());
+    // The upgrade path must keep its own wording; a shared view that always says
+    // "upgrade" would misreport a rollback as forward progress.
+    expect(screen.queryByText(/AWS is upgrading/i)).toBeNull();
+  });
+
+  it('keeps saying upgrade for a control plane upgrade', async () => {
+    mockFetch({});
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    fireEvent.click(await waitFor(() => screen.getByRole('button', { name: /Upgrade to 1\.34/i })));
+
+    await waitFor(() => expect(screen.getByRole('heading', { name: /Upgrade in progress/i })).toBeInTheDocument());
+    expect(screen.queryByText(/Rollback in progress/i)).toBeNull();
+  });
+
+  it('tells a rollback operator add-ons stay where they are', async () => {
+    // The trailing note only renders at a terminal status, so the poll has to answer
+    // Successful rather than the default InProgress.
+    mockFetch({ statusBody: { update: { status: 'Successful' } } });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await openRollback();
+    fireEvent.click(screen.getByRole('button', { name: /^Roll back to 1\.34$/i }));
+
+    await waitFor(() => expect(screen.getByText(/Add-ons are never rolled back/i)).toBeInTheDocument());
+    // The upgrade note advises bringing node groups *up* to the target, which inverts
+    // when the target is a lower version.
+    expect(screen.queryByText(/Bring each node group up to/i)).toBeNull();
+  });
+
+  it('leaves an enabled Close behind after a rollback completes', async () => {
+    // `rollbackOpen` stays true once the panel has started a rollback, and the footer
+    // button used to be disabled on it alone — so the result view offered no enabled
+    // way out. Gate it on the panel actually being on screen instead.
+    mockFetch({ statusBody: { update: { status: 'Successful' } } });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await openRollback();
+    fireEvent.click(screen.getByRole('button', { name: /^Roll back to 1\.34$/i }));
+
+    // `waitFor` retries on a thrown assertion, not on a returned undefined, so the
+    // enabled-button check has to be an expect inside it rather than a value returned
+    // out of it — otherwise this resolves immediately against the disabled button and
+    // fails without ever giving the result view time to render.
+    const enabledClose = () =>
+      screen.getAllByRole('button', { name: /^Close$/i })
+        .find((b) => !(b as HTMLButtonElement).disabled) as HTMLButtonElement | undefined;
+
+    await waitFor(() => expect(enabledClose()).toBeDefined());
+    fireEvent.click(enabledClose()!);
+    expect(baseProps.onClose).toHaveBeenCalled();
   });
 
   it('always says add-ons are not rolled back', async () => {

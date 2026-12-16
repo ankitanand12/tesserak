@@ -365,9 +365,17 @@ const RollbackPanel: React.FC<{
           )}
           {/* The eligible branch renders its own Cancel beside the rollback button.
               This branch renders no button at all, and the dialog's footer Cancel is
-              disabled while the panel is open, so without one here the panel cannot be
-              dismissed — an ineligible plan became a dead end the operator could only
-              leave by reloading the page. */}
+              disabled while the panel is open (DialogActions disables it on rollbackOpen),
+              so without one here the panel offers no visible way out — the only Cancel on
+              screen is switched off, next to actions that are live.
+
+              It is escapable, though: <Dialog> sets no disableEscapeKeyDown, so Escape and
+              a backdrop click both reach onClose. Verified 2026-12-16 against the deployed
+              build, which predates this button — Escape closed the dialog. So this is not
+              the dead end an earlier version of this comment claimed; the defect is that
+              dismissal is invisible and unreachable by pointer, not that it is impossible.
+              It still needs the button, because Escape is not offered on touch and a
+              disabled Cancel beside enabled buttons reads as "this cannot be closed". */}
           <Stack direction="row" spacing={1} justifyContent="flex-end">
             <Button size="small" onClick={onClose}>Cancel</Button>
           </Stack>
@@ -381,7 +389,12 @@ const RollbackPanel: React.FC<{
 
           {plan.windowNote && (
             <Typography variant="caption" color="text.secondary">
-              Window measured{plan.windowNote.replace(/^\s*/, '')}
+              {/* Trim and supply the space here rather than trusting the backend's.
+                  Both notes it sends already begin with one, so stripping leading
+                  whitespace glued the note to the label — the live panel read
+                  "Window measured(from the upgrade Tesserak performed)". Normalising
+                  on this side keeps the spacing right whichever side changes. */}
+              Window measured {plan.windowNote.trim()}
             </Typography>
           )}
 
@@ -493,6 +506,11 @@ const ClusterUpgradeDialog: React.FC<Props> = ({
   const [ngBusy, setNgBusy] = useState<string | null>(null);
   const [rollbackOpen, setRollbackOpen] = useState(false);
   const [result, setResult] = useState<UpgradeResult | null>(null);
+  /* Which direction produced `result`. The progress view and its polling are shared
+     between the two, but "The upgrade to 1.36 completed" is the wrong sentence for a
+     rollback, and the trailing note tells the operator to bring node groups *up* to
+     the target — advice that inverts when the target is a lower version. */
+  const [startedKind, setStartedKind] = useState<'upgrade' | 'rollback'>('upgrade');
   const [update, setUpdate] = useState<UpdateState | null>(null);
 
   const loadPlan = useCallback(async () => {
@@ -620,6 +638,7 @@ const ClusterUpgradeDialog: React.FC<Props> = ({
           body: JSON.stringify({ targetVersion: controlPlane?.targetVersion || plan.latestVersion }),
         },
       );
+      setStartedKind('upgrade');
       setResult(data);
       onStarted?.(data);
     } catch (err) {
@@ -663,6 +682,10 @@ const ClusterUpgradeDialog: React.FC<Props> = ({
 
   const isTerminal = TERMINAL_UPDATE_STATUSES.includes((update?.status || '').toUpperCase());
   const updateErrors = update?.errors || [];
+  const rolling = startedKind === 'rollback';
+  // Capitalised for the title, lower case inside a sentence.
+  const noun = rolling ? 'Rollback' : 'Upgrade';
+  const gerund = rolling ? 'rolling back' : 'upgrading';
 
   return (
     <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
@@ -670,9 +693,9 @@ const ClusterUpgradeDialog: React.FC<Props> = ({
         {result
           ? isTerminal
             ? (update?.status || '').toUpperCase() === 'FAILED'
-              ? 'Upgrade failed'
-              : 'Upgrade complete'
-            : 'Upgrade in progress'
+              ? `${noun} failed`
+              : `${noun} complete`
+            : `${noun} in progress`
           : controlPlane
           ? `Upgrade ${clusterName} to ${controlPlane.targetVersion}`
           : `Upgrade ${clusterName}`}
@@ -684,9 +707,9 @@ const ClusterUpgradeDialog: React.FC<Props> = ({
             <Alert severity={isTerminal ? ((update?.status || '').toUpperCase() === 'FAILED' ? 'error' : 'success') : 'info'}>
               {isTerminal
                 ? (update?.status || '').toUpperCase() === 'FAILED'
-                  ? `The upgrade to ${result.toVersion} failed.`
-                  : `The upgrade to ${result.toVersion} completed.`
-                : `AWS is upgrading to ${result.toVersion}. The cluster stays usable while it runs.`}
+                  ? `The ${gerund} to ${result.toVersion} failed.`
+                  : `The ${gerund} to ${result.toVersion} completed.`
+                : `AWS is ${gerund} to ${result.toVersion}. The cluster stays usable while it runs.`}
             </Alert>
 
             {!isTerminal && <LinearProgress />}
@@ -716,8 +739,19 @@ const ClusterUpgradeDialog: React.FC<Props> = ({
             {isTerminal && (update?.status || '').toUpperCase() !== 'FAILED' && (
               <>
                 <Typography variant="body2" color="text.secondary">
-                  Node groups do not upgrade with the control plane. Bring each node group up to{' '}
-                  {result.toVersion} separately from the plan.
+                  {rolling ? (
+                    <>
+                      Add-ons are never rolled back, so they stay on the version the upgrade left
+                      them at — check each one still suits {result.toVersion}. Node groups had to be
+                      brought down first; rolling the control plane back ahead of them would leave
+                      kubelet newer than the API server.
+                    </>
+                  ) : (
+                    <>
+                      Node groups do not upgrade with the control plane. Bring each node group up to{' '}
+                      {result.toVersion} separately from the plan.
+                    </>
+                  )}
                 </Typography>
                 {/* The drift comparison includes `version`, so the stored state is
                     now behind AWS and the Clusters list will say "Needs Sync" until
@@ -747,7 +781,19 @@ const ClusterUpgradeDialog: React.FC<Props> = ({
             clusterName={clusterName}
             query={accountQuery()}
             onClose={() => setRollbackOpen(false)}
-            onDone={onStarted}
+            onDone={(data) => {
+              /* Lift the rollback into the same progress view the upgrade uses, rather
+                 than handing it straight to the page. It used to go only to the page,
+                 which closes the dialog on `onStarted` — so the operator pressed a
+                 button that starts a multi-minute recovery operation and the dialog
+                 simply vanished, leaving no way to see whether it ran. The comment on
+                 the polling effect below makes exactly that argument for the upgrade
+                 path; it applies at least as strongly to a rollback, which someone
+                 starts during an incident. */
+              setStartedKind('rollback');
+              setResult(data);
+              onStarted?.(data);
+            }}
           />
         ) : !plan ? null : (!plan.upgradeAvailable && plan.steps.length === 0) ? (
           <Stack spacing={2}>
@@ -877,7 +923,13 @@ const ClusterUpgradeDialog: React.FC<Props> = ({
       </DialogContent>
 
       <DialogActions>
-        <Button onClick={onClose} disabled={submitting || rollbackOpen}>
+        {/* Suppressed only while the panel is actually on screen. `rollbackOpen` stays
+            true after a rollback starts, because the panel is what started it — gating
+            on it alone left the footer button disabled in the result view, so an
+            operator who had just rolled the control plane back had no enabled way to
+            close the dialog. `!result` is what says the panel has given way to the
+            progress view. */}
+        <Button onClick={onClose} disabled={submitting || (rollbackOpen && !result)}>
           {result ? 'Close' : 'Cancel'}
         </Button>
         {!result && !rollbackOpen && plan?.upgradeAvailable && hasControlPlaneWork && (
