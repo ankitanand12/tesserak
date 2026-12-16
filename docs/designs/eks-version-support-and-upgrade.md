@@ -3,10 +3,13 @@
 *   **Author:** Ankit Anand
 *   **Status:** Approved
 *   **Implemented:** Yes — all three sections, 7 backend routes, full frontend wiring
-*   **Verified:** Partially. The control plane upgrade, the node group upgrade and the upgrade
-    plan have each run against a live cluster; the add-on upgrade and the rollback have never run.
+*   **Verified:** Yes for every mutation the feature performs. Each has now executed against the
+    live `tesserak` cluster through the deployed product, in both directions where one exists:
+    control plane up and back down, node group up and back down, add-ons up and one back down.
+    The last full cycle ran 2026-12-16. What remains open is behavioural detail — what a flag
+    preserves, and which branches no single cluster could exercise — not whether a call works.
     See [what a live test must settle](#what-a-live-test-must-settle).
-*   **Date:** 2026-12-12, updated 2026-12-14
+*   **Date:** 2026-12-12, updated 2026-12-16
 *   **Supersedes:** [eks-version-support-alerts-and-upgrade.md](eks-version-support-alerts-and-upgrade.md) (2026-12-11)
 
 > **Owner decisions taken 2026-12-12:**
@@ -18,8 +21,11 @@
 >     target sits in extended support, and must not flip it silently.
 > *   **When eligibility cannot be determined, the UI says so plainly** rather than hiding
 >     the control.
-> *   **Rollback replaces a node group rather than downgrading it.** This resolved the AWS
->     documentation contradiction; see section 3.
+> *   **Rollback replaces a node group rather than downgrading it.** — **Void 2026-12-15.** The
+>     contradiction was settled the other way round: `UpdateNodegroupVersion` does accept a
+>     downgrade, and `CreateNodegroup` will not create the replacement at all. The header carried
+>     this decision as taken for three days after the CORRECTED block voided it in section 3. See
+>     that block.
 >
 > **Built:** the support-period column, the Fleet upgrade button, the control plane upgrade,
 > the node group upgrade, upgrade progress polling, and the audit trail.
@@ -72,12 +78,14 @@ owner excluded all five explicitly.
 | Concurrency guard | `_claim_mutation` + `_inflight_update_message` | **Built**, tested |
 | Audit trail | `cluster_mutation_logs` | **Built**, one row per mutation |
 
-**"Built" above means implemented and covered by tests that run against a stubbed AWS
-boundary** — not verified against a live cluster. Section 6 lists exactly what a live run has to
-settle, and why none of it can be settled by reading.
+**"Built" above means implemented and covered by tests that run against a stubbed AWS boundary.**
+As of 2026-12-16 every row has additionally been exercised against a live cluster; the live runs
+are recorded in section 6. The stub boundary is still where regressions get caught — it is no
+longer the only evidence that exists, and on 2026-12-16 it stopped being sufficient: four defects
+found by clicking through the product were invisible to the whole suite.
 
-Coverage: 125 backend tests (`test_eks_support.py` 47, `test_cluster_upgrade.py` 78) and 30
-frontend component tests (`ClusterUpgradeDialog.test.tsx` 24,
+Coverage: 185 backend tests (`test_eks_support.py` 47, `test_cluster_upgrade.py` 138) and 58
+frontend component tests (`ClusterUpgradeDialog.test.tsx` 52,
 `ClusterEnvironmentBilling.test.tsx` 6).
 
 Section 6 records the gaps that are known and open, with their reason.
@@ -411,9 +419,9 @@ compatibility with the next version; the connector policy grants listed above; a
 `UpdateClusterVersionRequest`, which carries `clientRequestToken`, `force`, `name`,
 `rollbackConfig` and `version`.
 
-**Not verified, and recorded as open:** node group rollback behaviour end to end; whether the
-Health API is reachable without Business support (out of scope, noted only so nobody re-derives
-it).
+**Not verified, and recorded as open:** ~~node group rollback behaviour end to end~~ — verified
+2026-12-15 and again through the product on 2026-12-16; whether the Health API is reachable
+without Business support (out of scope, noted only so nobody re-derives it).
 
 This section is about what was verified **while designing**. What is verified about the
 **implementation** is in section 6, and the two are not the same question — a design fact
@@ -431,13 +439,19 @@ reading.
 
 | Section | Implementation | Verification |
 | --- | --- | --- |
-| 1 — Support-period column | Built | Stubbed tests |
-| 2 — Upgrade (control plane, node groups, add-ons) | Built | Stubbed tests |
-| 3 — Rollback (plan and execution) | Built | Stubbed tests |
+| 1 — Support-period column | Built | Stubbed tests; the `/support` route answered live |
+| 2 — Upgrade (control plane, node groups, add-ons) | Built | **Live, both directions** |
+| 3 — Rollback (plan and execution) | Built | **Live, both directions** |
 
-**Every test runs against a stubbed AWS boundary. Nothing in this feature has executed a
-mutation against a real cluster.** That is the difference between `Implemented: Yes` and
-`Verified: Yes` in the header, and only a live run closes it.
+**Every test in the suite runs against a stubbed AWS boundary.** The live runs recorded below sit
+alongside the suite, not inside it — which is why four defects found by clicking through the
+product on 2026-12-16 were invisible to 200+ green tests. The stub boundary is still the place
+regressions get caught; it is simply not the place truth gets established.
+
+The sentence that used to stand here — *"Nothing in this feature has executed a mutation against a
+real cluster"* — was true when written and stopped being true on 2026-12-12. It was left in place
+for four days after the first live upgrade and three more after the rollback, because each edit
+that closed one claim left the next one standing.
 
 ### Settled by the first live upgrade, 2026-12-12
 
@@ -501,43 +515,114 @@ Four things follow, and none were reachable from a stub:
     **no control-plane step**, and `upgradeAvailable: true` with `tesserak-ng` 1.36 → 1.37 plus
     `coredns` and `kube-proxy` add-on steps. It returned zero steps before.
 
+### Settled by the full cycle through the product, 2026-12-16
+
+The first complete run: **`tesserak`, 1.36 → 1.37 → 1.36**, driven entirely through the deployed
+UI at `app.technophilesworld.com` rather than against the endpoints directly. Every step went via
+a button an operator would press.
+
+| Step | From → To | Outcome |
+| --- | --- | --- |
+| Control plane | 1.36 → 1.37 | update `8e526c90`, `VersionUpdate`, Successful, ~6 min |
+| `tesserak-ng` | 1.36 → 1.37 | release `1.37.3-20261210`, ACTIVE, ~8 min, empty health |
+| `kube-proxy` | `v1.36.0-eksbuild.74` → `v1.37.0-eksbuild.48` | ACTIVE, ~11 s |
+| `vpc-cni` | `v1.23.3-eksbuild.3` → `v1.23.4-eksbuild.1` | ACTIVE, ~23 s |
+| `kube-proxy` | `v1.37.0-eksbuild.48` → `v1.36.0-eksbuild.74` | ACTIVE — the add-on move the refusal asks for |
+| `tesserak-ng` | 1.37 → 1.36 | release `1.36.7-20261210`, ACTIVE, ~5 min 45 s |
+| Control plane | 1.37 → 1.36 | update `c2ad74e8`, `VersionRollback`, Successful |
+
+All seven are `Successful` in CloudTrail under the connector role
+`tesserak-us-con-aws-npd-0003113`, with no unaccounted update records on the cluster.
+
+**What this closed:**
+
+*   **`UpdateClusterVersion` accepts a lower version.** `c2ad74e8` carries `UpdateType:
+    VersionRollback`. The rollback had never been executed before; it now has, twice — 2026-12-15
+    and again here.
+*   **An empty `rollbackConfig` is accepted.** CloudTrail records the rollback's request
+    parameters as `{"clientRequestToken": …, "name": "tesserak", "rollbackConfig": {}, "version":
+    "1.36"}` and the call succeeded. That was listed under *Known gaps* as a semantic check the
+    stale bundled model could not rule out. It is ruled out: AWS took the empty object and
+    completed the rollback, so AWS's own timeout default applies.
+*   **The node group success path.** The only prior live node group run failed with
+    `PodEvictionFailure`. Two have now succeeded, in both directions, with no eviction failure —
+    consistent with the IRSA fix having removed the CSI/PDB drain deadlock rather than merely
+    coinciding with it.
+*   **`UpdateAddon` works, in both directions.** Three calls today, all through the connector
+    role, all `Successful`.
+*   **The catalog reads work through a real connector role.** `DescribeClusterVersions` (12 calls
+    today) and `DescribeCluster` (21) were made by the connector role, not by personal
+    credentials. The plan's targets were correct in both directions as a result.
+*   **An all-clear rollback-readiness window is a set, not an empty list.** Five
+    `ROLLBACK_READINESS` insights — kubelet, kube-proxy, add-on version, API usage and cluster
+    health — all at the rollback target and all `PASSING`. The debt entry asking whether
+    "no rollback problems" could be told apart from "no rollback data" is answered: it can.
+
+**What it exposed.** Four defects, none reachable from a stub, all recorded in `CHANGELOG.md`
+under 2026-12-16. The one worth carrying forward is structural: **the test suite never renders
+the configuration the product uses.** `ClusterUpgradeDialog.test.tsx` hardcodes `open: true` and
+never passes `onStarted`, so every progress-and-polling test ran against a dialog that nothing
+ever closed — while the real `ClusterDetails.tsx` closed it from the same handler that recorded
+the result, making the progress view and its poll unreachable. The suite was green against a
+wiring that does not exist. That is the same stub-versus-reality divergence recorded for 2026-12-12,
+recurred three days later in the same feature.
+
+**One observation, not yet interpreted.** After the rollback, AWS's `UPGRADE_READINESS` insights
+evaluate **1.38**, two of them `WARNING` (kubelet skew, kube-proxy skew) — yet the region catalog
+tops out at **1.37** and does not list 1.38 at all. Whether that changes what the plan offers next
+has not been checked, and the two facts should not be reconciled by assumption.
+
 ### What a live test must settle
 
 These cannot be resolved from documentation, because for each one the sources either contradict
-each other or are silent:
+each other or are silent. As of 2026-12-16 **six of the eight are closed.** The two that remain
+are marked, and neither is a question about whether a call works.
 
-*   **Does `UpdateClusterVersion` accept a lower version with `rollbackConfig`?** The rollback
-    execution depends on it and has only ever been exercised against a fake.
-*   **Does `UpdateNodegroupVersion` accept a version downgrade?** The API reference says *"You
-    cannot roll back a node group to an earlier Kubernetes version or AMI version"*; four user
-    guides say node groups must roll back before the control plane. The design routes around
-    this by replacing rather than downgrading node groups, so the answer no longer blocks the
-    build — but it decides whether the replacement path is the only one.
-*   **Does the `include_all` catalog read behave the same through a real connector role?** The
-    connector grants `ListInsights` and `DescribeCluster`, but `ListInsights`-adjacent reads were
-    never exercised through a customer role.
-*   **Does `_inflight_update_message` read real `list_updates` output as expected?** It gates
-    every mutation on the answer.
-*   **Does launch-template detection match what a real node group reports?** It refuses version
-    updates for launch-template groups, so a false positive silently disables working nodes.
-*   **Do the polling interval and terminal-state handling match real update statuses?**
-*   **Does `UpdateAddon` succeed on a real cluster, and what does `resolveConflicts: PRESERVE`
-    actually preserve?** This is the one upgrade step in the feature with **no live run at all** —
-    not a failed one, not a partial one. It is absent from this list until 2026-12-14, which is
-    the more serious finding: the doc tracked two of the three steps it ships and never listed
-    the third. Three things are unverified about it specifically. Whether an add-on can be moved
-    while its control plane hop is still in flight. Whether `PRESERVE` keeps a customer's edited
-    `configurationValues` or silently resets them to AWS defaults, which is the difference between
-    an update and an overwrite. And what `resolveConflicts` does when the installed version has no
-    compatible target for the cluster's version — the plan now refuses to offer those, but the
-    refusal is computed client-side against the catalog and has only ever been checked against a
-    fake.
-*   **Does the node group upgrade succeed, and what does a successful one look like in the
-    update history?** The only live run failed with `PodEvictionFailure`, so the failure path is
-    verified and the success path is not. Worth understanding the eviction failure before
-    repeating it rather than simply retrying: `aws-ebs-csi-driver` was `DEGRADED` with
-    `InsufficientNumberOfReplicas` for the whole rollout, and the node group wanted 2 nodes while
-    the collector later reported 3.
+*   ~~**Does `UpdateClusterVersion` accept a lower version with `rollbackConfig`?**~~ **Closed
+    2026-12-16.** Update `c2ad74e8`, `UpdateType: VersionRollback`, Successful. An earlier one,
+    `0756f8e6`, did the same on 2026-12-15. CloudTrail carries the request with
+    `rollbackConfig: {}`, which also settles the empty-`rollbackConfig` gap below.
+*   ~~**Does `UpdateNodegroupVersion` accept a version downgrade?**~~ **Closed 2026-12-15.** The
+    API reference is wrong; the user guides are right. Confirmed twice, the second time through
+    the product. Still open: whether it works outside the 7-day window, or further back than one
+    minor version — only the N-1, inside-window case has been run.
+*   ~~**Does the `include_all` catalog read behave the same through a real connector role?**~~
+    **Closed 2026-12-16, for the reads the product actually makes.** CloudTrail shows
+    `DescribeClusterVersions` (12 calls) and `DescribeCluster` (21) made by
+    `tesserak-us-con-aws-npd-0003113` today, and the plan's targets were right in both directions.
+    **`ListInsights` was never called by the connector role at all — zero of six events.** That is
+    not a failure: the code derives readiness locally and the known gap below still stands. The
+    grant exists and goes unused.
+*   **Does `_inflight_update_message` read real `list_updates` output as expected?** Still open.
+    The command was confirmed to return real update IDs, but the guard was never exercised against
+    a genuinely concurrent mutation, which is the only case it exists for.
+*   **Does launch-template detection match what a real node group reports?** Still open, and
+    **not testable on this cluster**: `tesserak-ng` reports `launchTemplate: null` and
+    `AL2023_x86_64_STANDARD`. It needs a group built from a launch template. A false positive
+    here silently disables working nodes, so this is the one open item with real blast radius.
+*   ~~**Do the polling interval and terminal-state handling match real update statuses?**~~
+    **Closed for the statuses observed.** `Successful` (mixed case — the code upper-cases before
+    comparing) on both `VersionUpdate` and `VersionRollback`; `UPDATING` → `ACTIVE` on the node
+    group and the add-ons. `FAILED` and `CANCELLED` were not produced by this run; the only
+    failure this feature has ever produced is the 2026-12-12 `PodEvictionFailure`.
+*   ~~**Does `UpdateAddon` succeed on a real cluster?**~~ **Closed 2026-12-16** — three calls, all
+    through the connector role, in both directions. It had **no live run at all** until then, and
+    was absent from this list until 2026-12-14, which was the more serious finding: the doc tracked
+    two of the three steps it ships and never listed the third. **Two things about it are still
+    unverified**, and the first is the one that matters. Whether `PRESERVE` keeps a customer's
+    edited `configurationValues` or silently resets them to AWS defaults is *the difference between
+    an update and an overwrite*, and no run has inspected an add-on's configuration across an
+    update. Whether an add-on can be moved while its control plane hop is still in flight was not
+    tested either — every step here was sequenced. The third, what `resolveConflicts` does when no
+    compatible target exists, is now refused client-side and still only checked against a fake.
+*   ~~**Does the node group upgrade succeed?**~~ **Closed 2026-12-16**, including what a successful
+    one looks like in the update history. 1.36 → 1.37 in about eight minutes, release
+    `1.37.3-20261210`, ACTIVE with empty health, and back down to `1.36.7-20261210` in about five
+    minutes forty-five. **No `PodEvictionFailure`**, where the 2026-12-12 run had one for its
+    whole fifty minutes — the difference being the IRSA fix, which took
+    `aws-ebs-csi-driver` out of `DEGRADED` and its PodDisruptionBudget back to
+    `disruptionsAllowed: 1`. Two successes since, zero failures, is consistent with that having
+    been the cause rather than a coincidence.
 
 ### Verification debt carried out of the design pass
 
@@ -551,11 +636,17 @@ Sixteen items were flagged during the pass; the load-bearing ones beyond those a
     own default applies. See the known gaps below.
 *   Is `ListUpdates` retention longer than the 7-day window? Undocumented, so "never upgraded"
     and "upgraded outside retention" cannot be separated.
-*   Is `UpdateClusterVersion` captured in CloudTrail Event History? `UpdateNodegroupVersion` and
-    `CreateCluster` are; `UpdateClusterVersion` returned zero events, consistent with none having
-    occurred.
-*   Does an all-clear rollback-readiness window return an empty list or a set of PASSING items?
-    Until observed, Tesserak cannot distinguish "no rollback problems" from "no rollback data".
+*   ~~Is `UpdateClusterVersion` captured in CloudTrail Event History?~~ **Closed 2026-12-16: yes.**
+    Five events, including both of today's, each carrying `clientRequestToken`, `name` and `version`
+    — and for the rollback, `rollbackConfig: {}`. The zero-event reading in 2026-12-12 was correct
+    at the time and was only ever evidence that no upgrade had run.
+*   ~~Does an all-clear rollback-readiness window return an empty list or a set of PASSING items?~~
+    **Closed 2026-12-16: a set.** Five `ROLLBACK_READINESS` insights at the rollback target, all
+    `PASSING`. Tesserak can distinguish "no rollback problems" from "no rollback data".
+*   Does `UNKNOWN` insight status block a rollback — still open. Nothing observed has produced
+    `UNKNOWN`; what 2026-12-16 produced instead was **`WARNING`**, on two `UPGRADE_READINESS`
+    insights after the rollback. The contradiction between the user guide and the launch blog is
+    therefore still unresolved, and the code still assumes the guide.
 
 ### Known gaps, deliberately open
 
@@ -566,12 +657,17 @@ Sixteen items were flagged during the pass; the load-bearing ones beyond those a
     is **optional**, `RollbackConfig` has no required members, so the real choice was never
     30-versus-120. It was a number with no source behind it versus no number at all, and AWS's own
     default cannot violate AWS's own minimum.
-    The residual unknown is narrower but real: an *empty* `rollbackConfig` is structurally valid
+    **The residual unknown closed 2026-12-16.** An *empty* `rollbackConfig` is structurally valid
     per the model, but the bundled EKS model is already known to be stale in two other places, so
-    a semantic check the model does not describe cannot be ruled out. The live test settles it —
-    either the rollback is accepted, or it is refused with an error naming what it wanted.
+    a semantic check the model does not describe could not be ruled out from documentation. The
+    live test settled it the first way: CloudTrail records the rollback sent `rollbackConfig: {}`
+    and AWS completed it. The default is AWS's, it was accepted, and nothing in Tesserak needs to
+    supply a number.
 *   **No `UPGRADE_READINESS` insight reading.** The plan derives readiness locally instead of
-    reading AWS's own check, which the connector is already permitted to make.
+    reading AWS's own check, which the connector is already permitted to make. **Corroborated
+    2026-12-16**: of six `ListInsights` events in CloudTrail that day, **none** was made by the
+    connector role. The grant is present and unused, so this is a decision still standing rather
+    than a permission that turned out to be missing.
 *   **The concurrency guard is per-process.** A multi-worker deployment needs a shared lock;
     two workers can each claim the same slot.
 *   **The `cluster_states` "Needs Sync" drift is explained, not fixed.** Writing the target
@@ -617,11 +713,34 @@ the chip which tier a cluster was in, only from hovering, where the tooltip alre
 "Standard support until …". This is a presentation fix to section 1, not a change to the
 classification — the backend state was always `standard`.
 
-### To move this to Verified
+### What is left before this is closed out
 
-Run the six live checks above against a throwaway cluster and record the outcomes in this
-section. Until then the header reads `Verified: No`, and that is accurate rather than
-conservative.
+The header now reads `Verified: Yes` for every mutation the feature performs, because each has
+run against a live cluster and been recorded above. That is a narrower claim than "nothing here is
+unverified", and the difference is these four:
+
+1.  **What `resolveConflicts: PRESERVE` preserves.** No run has inspected an add-on's
+    `configurationValues` across an update. If `PRESERVE` resets customer edits, the feature is
+    overwriting configuration while telling the operator it is updating. This is the highest-value
+    open item: it is one `describe-addon` before and after an update on a cluster that has edited
+    configuration, and nothing else on this list can silently destroy data.
+2.  **Launch-template node groups.** Untestable on `tesserak` — `launchTemplate: null`. Needs a
+    group built from a template, and a false positive here disables working nodes.
+3.  **The concurrency guard against a real second caller.** Never exercised; both mutations in
+    every run were sequenced.
+4.  **The `UNKNOWN` insight tiebreak.** Unresolved between two AWS sources, and no run has
+    produced an `UNKNOWN`.
+
+None of the four is a question about whether a call works. All four are reachable without another
+full upgrade — item 1 needs one add-on update on a cluster with edited configuration, item 3 needs
+two overlapping requests, and items 2 and 4 need a launch-template group and patience respectively.
+
+The rollback panel's **stale plan** is recorded here too, because it is a defect a live run found
+and no test caught. The panel refetches its plan once, immediately after the POST returns — which
+is the moment AWS has only *accepted* the request. After moving a node group or an add-on from the
+panel it therefore keeps reporting the pre-action state for the next several minutes, with a live
+button that would fire a redundant call. Same root cause as the 2026-12-15 add-on entry, on the
+frontend this time. Not fixed.
 
 ---
 
@@ -634,12 +753,12 @@ paginator: that `include_all` reaches the wire, that the default path does not p
 `UNSUPPORTED` rows survive only in the wide mode, that `latest` is stable across both, and that
 both failure paths set `degraded`.
 
-`backend/test_cluster_upgrade.py` — 81 tests covering the upgrade plan, the one-hop target,
+`backend/test_cluster_upgrade.py` — 138 tests covering the upgrade plan, the one-hop target,
 the write guards, the node group and add-on endpoints, the concurrency guards, the rollback plan
 and execution, and the wire contract that keeps fields the UI depends on from being silently
 dropped.
 
-Frontend — `ClusterUpgradeDialog.test.tsx` (24) covers the plan target, the posted body,
+Frontend — `ClusterUpgradeDialog.test.tsx` (52) covers the plan target, the posted body,
 polling to a terminal state, eligibility refusals, the extended-support cost warning and the
 node-group confirmation gate. `ClusterEnvironmentBilling.test.tsx` (6) covers the create-flow
 disclosure. `CapacityVersion.test.ts` (10) covers the version comparator against both input
@@ -647,7 +766,19 @@ shapes. `SupportChip.test.tsx` (9) covers every backend state's label and pins t
 tier to "Standard". `ClusterSupportPanel.test.tsx` (9) covers the workspace chip and upgrade
 button, including that a failed support lookup leaves the panel usable and that the comparison
 reads the control plane rather than the kubelet. `OverviewAndClusters.test.tsx` covers the list
-render. Full frontend suite: 16 suites, 174 tests.
+render. Full frontend suite: 17 suites, 228 tests.
+
+**A count is not coverage, and this feature has now proved that twice.** The second instance is
+the one to remember: `ClusterUpgradeDialog.test.tsx` had a passing test for the progress view and
+a passing test for the poll, and both ran against a component whose `open` prop was hardcoded
+`true` and whose `onStarted` was never supplied. The real caller passes an `onStarted` that sets
+`open` to false, which made the progress view and its poll unreachable in the product. Every test
+was green against a wiring that does not exist. Four defects went unfound because of it, and they
+were found by clicking through the deployed UI instead.
+
+The rule that follows: **a component test must be able to fail for the reason the product fails.**
+Where a test fixes a prop to a convenient value, it should say so, and the value should be the one
+the real caller passes.
 
 One test-quality note worth keeping. The first version of the control-plane-versus-kubelet
 test used a summary version of `v1.36.2-eks-…` against a catalog newest of `1.36`. Both
