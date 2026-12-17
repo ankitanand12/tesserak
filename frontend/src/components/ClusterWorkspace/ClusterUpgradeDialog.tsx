@@ -366,7 +366,12 @@ const RollbackPanel: React.FC<{
           </Typography>
         </Box>
       ) : error && !plan ? (
-        <Alert severity="error" action={<Button size="small" onClick={() => load(false)}>Retry</Button>}>{error}</Alert>
+        <Stack spacing={1.5}>
+          <Alert severity="error" action={<Button size="small" onClick={() => load(false)}>Retry</Button>}>{error}</Alert>
+          <Stack direction="row" spacing={1} justifyContent="flex-end">
+            <Button size="small" onClick={onClose}>Back</Button>
+          </Stack>
+        </Stack>
       ) : !plan ? null : !plan.eligible ? (
         <>
           <Alert severity="info">{plan.reason || 'This cluster cannot be rolled back.'}</Alert>
@@ -422,21 +427,11 @@ const RollbackPanel: React.FC<{
               </Stack>
             </Alert>
           )}
-          {/* The eligible branch renders its own Cancel beside the rollback button.
-              This branch renders no button at all, and the dialog's footer Cancel is
-              disabled while the panel is open (DialogActions disables it on rollbackOpen),
-              so without one here the panel offers no visible way out — the only Cancel on
-              screen is switched off, next to actions that are live.
-
-              It is escapable, though: <Dialog> sets no disableEscapeKeyDown, so Escape and
-              a backdrop click both reach onClose. Verified 2026-12-16 against the deployed
-              build, which predates this button — Escape closed the dialog. So this is not
-              the dead end an earlier version of this comment claimed; the defect is that
-              dismissal is invisible and unreachable by pointer, not that it is impossible.
-              It still needs the button, because Escape is not offered on touch and a
-              disabled Cancel beside enabled buttons reads as "this cannot be closed". */}
+          {/* Inside RollbackPanel, `onClose` navigates back to the upgrade view rather
+              than dismissing the whole dialog, so label it "Back" while the outer
+              dialog footer owns the single enabled "Cancel" button that closes it. */}
           <Stack direction="row" spacing={1} justifyContent="flex-end">
-            <Button size="small" onClick={onClose}>Cancel</Button>
+            <Button size="small" onClick={onClose}>Back</Button>
           </Stack>
         </>
       ) : (
@@ -542,7 +537,7 @@ const RollbackPanel: React.FC<{
           {error && <Alert severity="error">{error}</Alert>}
 
           <Stack direction="row" spacing={1} justifyContent="flex-end">
-            <Button size="small" onClick={onClose}>Cancel</Button>
+            <Button size="small" onClick={onClose}>Back</Button>
             <Button
               size="small"
               variant="contained"
@@ -992,13 +987,11 @@ const ClusterUpgradeDialog: React.FC<Props> = ({
       </DialogContent>
 
       <DialogActions>
-        {/* Suppressed only while the panel is actually on screen. `rollbackOpen` stays
-            true after a rollback starts, because the panel is what started it — gating
-            on it alone left the footer button disabled in the result view, so an
-            operator who had just rolled the control plane back had no enabled way to
-            close the dialog. `!result` is what says the panel has given way to the
-            progress view. */}
-        <Button onClick={onClose} disabled={submitting || (rollbackOpen && !result)}>
+        {/* Keep the footer Cancel/Close always enabled unless a control-plane
+            submission is in flight so there is a single unambiguous control to
+            dismiss the dialog from any view (including the rollback panel, whose
+            own "Back" button returns to the upgrade plan). */}
+        <Button onClick={onClose} disabled={submitting}>
           {result ? 'Close' : 'Cancel'}
         </Button>
         {!result && !rollbackOpen && plan?.upgradeAvailable && hasControlPlaneWork && (

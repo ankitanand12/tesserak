@@ -532,24 +532,27 @@ describe('ClusterUpgradeDialog — rollback panel', () => {
     expect(screen.queryByRole('button', { name: /Move .kube-proxy./ })).toBeNull();
   });
 
-  it('lets the operator dismiss an ineligible rollback panel', async () => {
+  it('offers a single enabled Cancel to close the dialog and Back to return to the upgrade view', async () => {
     mockFetch({ rollback: { eligible: false, reason: 'The last in-place upgrade was 9 days ago.' } });
     render(<ClusterUpgradeDialog {...baseProps} />);
     await openRollbackPanel();
 
-    // The eligible branch renders Cancel beside the rollback button. An ineligible
-    // plan rendered neither, and the dialog's footer Cancel is disabled while the
-    // panel is open — so the only Cancel on screen was switched off, next to live
-    // buttons. Found by clicking through the live UI. Escape and backdrop-click do
-    // close the dialog, so this guards the visible affordance, not the only way out;
-    // jsdom has no Escape-to-close, which is exactly why the assertion is on a
-    // rendered, enabled button.
-    await waitFor(() =>
-      expect(
-        screen.getAllByRole('button', { name: /^Cancel$/i })
-          .some((b) => !(b as HTMLButtonElement).disabled),
-      ).toBe(true),
-    );
+    // Only one Cancel button should appear (in the dialog footer) and it must close
+    // the dialog directly, while Back inside RollbackPanel returns to the upgrade view.
+    const back = await screen.findByRole('button', { name: /^Back$/i });
+    expect(back).toBeEnabled();
+    const cancels = screen.getAllByRole('button', { name: /^Cancel$/i });
+    expect(cancels).toHaveLength(1);
+    expect(cancels[0]).toBeEnabled();
+
+    fireEvent.click(back);
+    expect(await screen.findByText(/What this covers/i)).toBeInTheDocument();
+    expect(baseProps.onClose).not.toHaveBeenCalled();
+
+    await openRollbackPanel();
+    await screen.findByRole('button', { name: /^Back$/i });
+    fireEvent.click(screen.getByRole('button', { name: /^Cancel$/i }));
+    expect(baseProps.onClose).toHaveBeenCalledTimes(1);
   });
 
   it('renders an older backend that sends no addonsToDowngrade', async () => {
