@@ -139,6 +139,8 @@ interface AddonDowngrade {
   name: string;
   currentVersion: string;
   targetVersion?: string;
+  /** True while AWS reports the add-on update is still running. */
+  inProgress?: boolean;
 }
 
 interface RollbackPlan {
@@ -150,6 +152,8 @@ interface RollbackPlan {
   eligible: boolean;
   reason: string;
   nodeGroupsToReplace: string[];
+  /** Subset of `nodeGroupsToReplace` currently updating in AWS. */
+  nodeGroupsInProgress?: string[];
   /** Optional: an older backend omits it, and an absent list must read as "nothing
    *  to move" rather than as a render error. */
   addonsToDowngrade?: AddonDowngrade[];
@@ -175,33 +179,80 @@ const RollbackPanel: React.FC<{
   const [plan, setPlan] = useState<RollbackPlan | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  /** Which node group's roll-back is in flight. Null when none is. */
+  /** Which node group's roll-back POST is currently awaiting a response. */
   const [ngBusy, setNgBusy] = useState<string | null>(null);
-  /** Which add-on's move is in flight. Null when none is. */
+  /** Which add-on's move POST is currently awaiting a response. */
   const [addonBusy, setAddonBusy] = useState<string | null>(null);
+  /** Node groups and add-ons whose async AWS update was accepted from this panel
+   *  and has not settled yet. Keeping them tracked here prevents the stale-plan
+   *  race where an immediate refetch still shows the pre-action state and leaves
+   *  a live button that would fire a redundant call. */
+  const [ngStarted, setNgStarted] = useState<string[]>([]);
+  const [addonStarted, setAddonStarted] = useState<string[]>([]);
   const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState('');
   const [done, setDone] = useState<UpgradeResult | null>(null);
 
-  const load = React.useCallback(async () => {
-    setLoading(true);
-    setError('');
+  const load = React.useCallback(async (silent = false) => {
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const data = await request<RollbackPlan>(
         `/clusters/${encodeURIComponent(clusterName)}/rollback-plan${query}`,
       );
       setPlan(data);
+      const remainingNgs = new Set(data.nodeGroupsToReplace || []);
+      setNgStarted((prev) => prev.filter((n) => remainingNgs.has(n)));
+      const remainingAddons = new Set((data.addonsToDowngrade || []).map((a) => a.name));
+      setAddonStarted((prev) => prev.filter((a) => remainingAddons.has(a)));
     } catch (err) {
-      setError(errorMessage(err) || 'Could not check rollback eligibility.');
-      setPlan(null);
+      if (!silent) {
+        setError(errorMessage(err) || 'Could not check rollback eligibility.');
+        setPlan(null);
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, [clusterName, query]);
 
   React.useEffect(() => {
-    load();
+    load(false);
   }, [load]);
+
+  const isNgInProgress = (ngName: string) =>
+    ngStarted.includes(ngName) || (plan?.nodeGroupsInProgress || []).includes(ngName);
+
+  const isAddonInProgress = (addon: AddonDowngrade) =>
+    addonStarted.includes(addon.name) || Boolean(addon.inProgress);
+
+  const hasNgInProgress = Boolean(
+    plan && (ngStarted.length > 0 || (plan.nodeGroupsInProgress?.length ?? 0) > 0),
+  );
+  const hasAddonInProgress = Boolean(
+    plan && (addonStarted.length > 0 || (plan.addonsToDowngrade || []).some((a) => a.inProgress)),
+  );
+  const hasPendingMoves = Boolean(!done && (hasNgInProgress || hasAddonInProgress));
+
+  // Poll the rollback plan while any node group or add-on move is in flight so
+  // the panel clears each blocker automatically once AWS settles, without an
+  // immediate stale refetch right after POST acceptance.
+  React.useEffect(() => {
+    if (!hasPendingMoves) return;
+    let cancelled = false;
+    const id = window.setInterval(() => {
+      if (!cancelled) {
+        void load(true);
+      }
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [hasPendingMoves, load]);
 
   /** Roll one node group down to the rollback target.
    *
@@ -227,7 +278,7 @@ const RollbackPanel: React.FC<{
           body: JSON.stringify({ targetVersion: plan.rollbackTarget }),
         },
       );
-      load();
+      setNgStarted((prev) => (prev.includes(ngName) ? prev : [...prev, ngName]));
     } catch (err) {
       setError(errorMessage(err) || `Could not roll node group ${ngName} back.`);
     } finally {
@@ -264,7 +315,7 @@ const RollbackPanel: React.FC<{
           }),
         },
       );
-      load();
+      setAddonStarted((prev) => (prev.includes(addon.name) ? prev : [...prev, addon.name]));
     } catch (err) {
       setError(errorMessage(err) || `Could not move add-on ${addon.name}.`);
     } finally {
@@ -315,7 +366,7 @@ const RollbackPanel: React.FC<{
           </Typography>
         </Box>
       ) : error && !plan ? (
-        <Alert severity="error" action={<Button size="small" onClick={load}>Retry</Button>}>{error}</Alert>
+        <Alert severity="error" action={<Button size="small" onClick={() => load(false)}>Retry</Button>}>{error}</Alert>
       ) : !plan ? null : !plan.eligible ? (
         <>
           <Alert severity="info">{plan.reason || 'This cluster cannot be rolled back.'}</Alert>
@@ -338,18 +389,21 @@ const RollbackPanel: React.FC<{
                   version the upgrade put them at. Moving one replaces its pods.
                 </Typography>
                 <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
-                  {plan.addonsToDowngrade!.map((a) =>
-                    a.targetVersion ? (
+                  {plan.addonsToDowngrade!.map((a) => {
+                    const inFlight = isAddonInProgress(a);
+                    return a.targetVersion ? (
                       <Button
                         key={a.name}
                         size="small"
                         variant="outlined"
-                        disabled={addonBusy !== null}
+                        disabled={addonBusy !== null || inFlight}
                         onClick={() => downgradeAddon(a)}
                       >
                         {addonBusy === a.name
                           ? 'Moving…'
-                          : `Move “${a.name}” ${a.currentVersion} → ${a.targetVersion}`}
+                          : inFlight
+                            ? `Moving “${a.name}” (in progress)…`
+                            : `Move “${a.name}” ${a.currentVersion} → ${a.targetVersion}`}
                       </Button>
                     ) : (
                       <Typography key={a.name} variant="body2" color="text.secondary">
@@ -357,9 +411,14 @@ const RollbackPanel: React.FC<{
                         {plan.rollbackTarget} and the cluster's current{' '}
                         {plan.currentVersion}, so it cannot be moved first.
                       </Typography>
-                    ),
-                  )}
+                    );
+                  })}
                 </Stack>
+                {hasAddonInProgress && (
+                  <Typography variant="caption" color="text.secondary">
+                    Waiting for AWS to finish moving add-on(s) — checking rollback eligibility every 5 seconds.
+                  </Typography>
+                )}
               </Stack>
             </Alert>
           )}
@@ -437,20 +496,30 @@ const RollbackPanel: React.FC<{
                   and replaces its nodes.
                 </Typography>
                 <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
-                  {plan.nodeGroupsToReplace.map((n) => (
-                    <Button
-                      key={n}
-                      size="small"
-                      variant="outlined"
-                      disabled={busy || ngBusy !== null}
-                      onClick={() => rollBackNodeGroup(n)}
-                    >
-                      {ngBusy === n
-                        ? 'Rolling back…'
-                        : `Roll “${n}” back to ${plan.rollbackTarget}`}
-                    </Button>
-                  ))}
+                  {plan.nodeGroupsToReplace.map((n) => {
+                    const inFlight = isNgInProgress(n);
+                    return (
+                      <Button
+                        key={n}
+                        size="small"
+                        variant="outlined"
+                        disabled={busy || ngBusy !== null || inFlight}
+                        onClick={() => rollBackNodeGroup(n)}
+                      >
+                        {ngBusy === n
+                          ? 'Rolling back…'
+                          : inFlight
+                            ? `Rolling “${n}” back (in progress)…`
+                            : `Roll “${n}” back to ${plan.rollbackTarget}`}
+                      </Button>
+                    );
+                  })}
                 </Stack>
+                {hasNgInProgress && (
+                  <Typography variant="caption" color="text.secondary">
+                    Waiting for AWS to finish rolling node group(s) back — checking rollback plan every 5 seconds.
+                  </Typography>
+                )}
                 <FormControlLabel
                   control={
                     <Checkbox

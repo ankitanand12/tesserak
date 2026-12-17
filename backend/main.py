@@ -4512,6 +4512,10 @@ class AddonDowngrade(BaseModel):
     name: str
     currentVersion: str
     targetVersion: str = ""
+    # True while AWS reports the add-on is still updating (UPDATE_IN_PROGRESS /
+    # UPDATING / CREATE_IN_PROGRESS / ROLLBACK_IN_PROGRESS) so the rollback panel
+    # disables the button and polls until the move settles.
+    inProgress: bool = False
 
 
 class RollbackPlanResponse(BaseModel):
@@ -4528,6 +4532,10 @@ class RollbackPlanResponse(BaseModel):
     # to be replaced by new groups, which `CreateNodegroup` never allowed. See
     # `_rollback_plan_sync` for why the wire name is kept.
     nodeGroupsToReplace: List[str] = []
+    # Subset of `nodeGroupsToReplace` currently rolling in AWS (UPDATING / CREATING /
+    # DELETING) so the rollback panel shows in-progress state and polls rather than
+    # offering a redundant button while AWS is still working.
+    nodeGroupsInProgress: List[str] = []
     # Add-ons whose installed build has no counterpart for the rollback target, and
     # the build each should move to. Empty when every add-on already has one, and
     # also empty when the catalog could not be read — the latter is unknown rather
@@ -4750,8 +4758,11 @@ def _rollback_plan_sync(
             logger.warning(f"rollback: could not read node group {ng_name} of {cluster_name}: {exc}")
             continue
         ng_version = ng.get("version") or ""
+        ng_status = str(ng.get("status") or "").upper()
         if ng_version and parse_version(ng_version) > parse_version(target):
             plan.nodeGroupsToReplace.append(ng_name)
+            if ng_status in {"UPDATING", "CREATING", "DELETING"}:
+                plan.nodeGroupsInProgress.append(ng_name)
 
     if not node_groups_readable or unreadable_groups:
         plan.nodeGroupsToReplace = []
@@ -4819,6 +4830,13 @@ def _rollback_plan_sync(
             v for v in target_compatible
             if v in current_compatible and parse_version(v) < parse_version(installed)
         }
+        addon_status = str(addon.get("status") or "").upper()
+        addon_in_progress = addon_status in {
+            "UPDATING",
+            "UPDATE_IN_PROGRESS",
+            "CREATE_IN_PROGRESS",
+            "ROLLBACK_IN_PROGRESS",
+        }
         plan.addonsToDowngrade.append(AddonDowngrade(
             name=addon_name,
             currentVersion=installed,
@@ -4826,6 +4844,7 @@ def _rollback_plan_sync(
             # clears the insight, and it keeps this helper's "newest compatible"
             # convention rather than AWS's `defaultVersion`.
             targetVersion=(max(candidates, key=parse_version) if candidates else ""),
+            inProgress=addon_in_progress,
         ))
 
     if plan.addonsToDowngrade:
@@ -5210,6 +5229,13 @@ def _upgrade_addon_sync(
     }
     if target_version:
         kwargs["addonVersion"] = target_version
+    # Omitting `configurationValues` on `UpdateAddon` can reset custom EKS-managed
+    # add-on configuration even when `resolveConflicts=PRESERVE` is passed. Carry
+    # the live `configurationValues` forward explicitly on PRESERVE so customer
+    # edits are never silently wiped during a version hop.
+    existing_config = addon.get("configurationValues")
+    if mode == "PRESERVE" and isinstance(existing_config, str) and existing_config.strip():
+        kwargs["configurationValues"] = existing_config
 
     try:
         resp = eks.update_addon(**kwargs)

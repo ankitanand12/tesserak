@@ -719,11 +719,12 @@ The header now reads `Verified: Yes` for every mutation the feature performs, be
 run against a live cluster and been recorded above. That is a narrower claim than "nothing here is
 unverified", and the difference is these four:
 
-1.  **What `resolveConflicts: PRESERVE` preserves.** No run has inspected an add-on's
-    `configurationValues` across an update. If `PRESERVE` resets customer edits, the feature is
-    overwriting configuration while telling the operator it is updating. This is the highest-value
-    open item: it is one `describe-addon` before and after an update on a cluster that has edited
-    configuration, and nothing else on this list can silently destroy data.
+1.  **What `resolveConflicts: PRESERVE` preserves.** `_upgrade_addon_sync` now explicitly carries
+    forward any non-empty `addon["configurationValues"]` returned by `describe_addon` when
+    `resolveConflicts=PRESERVE` (omitted when absent or on `OVERWRITE`), closing the omitted-field
+    reset risk at the API level (2026-12-17, unit-tested in `test_cluster_upgrade.py`). A live
+    `describe-addon` before/after check on a cluster with edited `configurationValues` is still
+    worth running once to confirm end-to-end against AWS.
 2.  **Launch-template node groups.** Untestable on `tesserak` — `launchTemplate: null`. Needs a
     group built from a template, and a false positive here disables working nodes.
 3.  **The concurrency guard against a real second caller.** Never exercised; both mutations in
@@ -735,12 +736,11 @@ None of the four is a question about whether a call works. All four are reachabl
 full upgrade — item 1 needs one add-on update on a cluster with edited configuration, item 3 needs
 two overlapping requests, and items 2 and 4 need a launch-template group and patience respectively.
 
-The rollback panel's **stale plan** is recorded here too, because it is a defect a live run found
-and no test caught. The panel refetches its plan once, immediately after the POST returns — which
-is the moment AWS has only *accepted* the request. After moving a node group or an add-on from the
-panel it therefore keeps reporting the pre-action state for the next several minutes, with a live
-button that would fire a redundant call. Same root cause as the 2026-12-15 add-on entry, on the
-frontend this time. Not fixed.
+The rollback panel's **stale plan** defect was **fixed 2026-12-17**: `_rollback_plan_sync` now
+exposes `nodeGroupsInProgress` and `AddonDowngrade.inProgress` from AWS status fields, and
+`RollbackPanel` tracks started moves, disables their buttons as `(in progress)` instead of doing
+an immediate stale refetch, and silently polls `GET .../rollback-plan` every 5 seconds until AWS
+settles.
 
 ---
 

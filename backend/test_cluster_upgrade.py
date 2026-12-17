@@ -1208,6 +1208,34 @@ class AddonUpgradeTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertEqual(getattr(err, "status_code", None), 409)
 
+    def test_preserve_forwards_existing_configuration_values(self):
+        """Omitting configurationValues on UpdateAddon can reset custom EKS add-on
+        configuration even with resolveConflicts=PRESERVE. Carry existing
+        configurationValues forward verbatim so customer edits survive version hops."""
+        eks = self._eks()
+        eks._addons["vpc-cni"]["configurationValues"] = '{"env":{"WARM_IP_TARGET":"2"}}'
+        result, err = self._run(eks, addonName="vpc-cni")
+        self.assertIsNone(err)
+        self.assertEqual(eks.addon_calls[0].get("resolveConflicts"), "PRESERVE")
+        self.assertEqual(
+            eks.addon_calls[0].get("configurationValues"),
+            '{"env":{"WARM_IP_TARGET":"2"}}',
+        )
+
+    def test_preserve_omits_configuration_values_when_addon_has_none(self):
+        eks = self._eks()
+        result, err = self._run(eks, addonName="vpc-cni")
+        self.assertIsNone(err)
+        self.assertNotIn("configurationValues", eks.addon_calls[0])
+
+    def test_overwrite_does_not_force_forward_existing_configuration_values(self):
+        eks = self._eks()
+        eks._addons["vpc-cni"]["configurationValues"] = '{"env":{"WARM_IP_TARGET":"2"}}'
+        result, err = self._run(eks, addonName="vpc-cni", resolveConflicts="OVERWRITE")
+        self.assertIsNone(err)
+        self.assertEqual(eks.addon_calls[0].get("resolveConflicts"), "OVERWRITE")
+        self.assertNotIn("configurationValues", eks.addon_calls[0])
+
 
 class ConcurrencyGuardTests(unittest.TestCase):
     """Two starts must not collide, and a click after the first update began must
@@ -1612,6 +1640,38 @@ class RollbackPlanTests(unittest.TestCase):
         )
         plan = self._plan(eks)
         self.assertIn("nothing to roll back to", plan.reason)
+
+    def test_updating_node_group_is_flagged_in_progress(self):
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=self._upgrade(),
+            nodegroups={"ahead": {"version": "1.35", "status": "UPDATING"}},
+        )
+        plan = self._plan(eks)
+        self.assertEqual(plan.nodeGroupsToReplace, ["ahead"])
+        self.assertEqual(plan.nodeGroupsInProgress, ["ahead"])
+
+    def test_updating_addon_is_flagged_in_progress(self):
+        eks = _FakeRollbackEks(
+            cluster={"name": "demo", "version": "1.35", "status": "ACTIVE"},
+            upgrades=self._upgrade(),
+            addons={"kube-proxy": {"addonVersion": "v1.35.0-eksbuild.9", "status": "UPDATE_IN_PROGRESS"}},
+            addon_catalog={
+                "kube-proxy": {"addons": [{"addonVersions": [
+                    {"addonVersion": "v1.35.0-eksbuild.9", "compatibilities": [
+                        {"clusterVersion": "1.35", "defaultVersion": True},
+                    ]},
+                    {"addonVersion": "v1.34.0-eksbuild.5", "compatibilities": [
+                        {"clusterVersion": "1.34", "defaultVersion": True},
+                        {"clusterVersion": "1.35", "defaultVersion": False},
+                    ]},
+                ]}]},
+            },
+        )
+        plan = self._plan(eks)
+        self.assertFalse(plan.eligible)
+        self.assertEqual(len(plan.addonsToDowngrade), 1)
+        self.assertTrue(plan.addonsToDowngrade[0].inProgress)
 
 
 class RollbackExecuteTests(unittest.TestCase):

@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import ClusterUpgradeDialog from './ClusterUpgradeDialog';
 
 jest.setTimeout(30000);
@@ -418,6 +418,98 @@ describe('ClusterUpgradeDialog — rollback panel', () => {
       addonName: 'kube-proxy',
       addonVersion: 'v1.36.0-eksbuild.74',
     });
+    // After AWS accepts the move, the button stays disabled as in-progress rather
+    // than immediately refetching a stale pre-action plan with a live button.
+    const inFlightBtn = await screen.findByRole('button', { name: /Moving .kube-proxy. \(in progress\)/i });
+    expect(inFlightBtn).toBeDisabled();
+    expect(calls.filter((c) => c.url.includes('/rollback-plan'))).toHaveLength(1);
+  });
+
+  it('polls the rollback plan after an add-on move and unlocks once AWS settles', async () => {
+    jest.useFakeTimers();
+    try {
+      let rollbackReads = 0;
+      global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method || 'GET').toUpperCase();
+        if (url.includes('/upgrade-plan')) {
+          return respond(plan());
+        }
+        if (url.includes('/rollback-plan')) {
+          rollbackReads += 1;
+          const body = rollbackReads === 1
+            ? {
+                clusterName: 'prod-eks',
+                region: 'us-east-1',
+                clusterStatus: 'ACTIVE',
+                currentVersion: '1.37',
+                rollbackTarget: '1.36',
+                eligible: false,
+                reason: 'Move kube-proxy first.',
+                nodeGroupsToReplace: [],
+                addonsToDowngrade: [
+                  { name: 'kube-proxy', currentVersion: 'v1.37.0-eksbuild.48', targetVersion: 'v1.36.0-eksbuild.74' },
+                ],
+                needsExtendedPolicy: false,
+                currentPolicy: 'STANDARD',
+              }
+            : {
+                clusterName: 'prod-eks',
+                region: 'us-east-1',
+                clusterStatus: 'ACTIVE',
+                currentVersion: '1.37',
+                rollbackTarget: '1.36',
+                eligible: true,
+                reason: '',
+                nodeGroupsToReplace: [],
+                addonsToDowngrade: [],
+                needsExtendedPolicy: false,
+                currentPolicy: 'STANDARD',
+              };
+          return respond(body);
+        }
+        if (method === 'POST' && url.includes('/addons/upgrade')) {
+          return respond({ updateId: 'upd-1', status: 'InProgress' });
+        }
+        return respond({});
+      });
+
+      render(<ClusterUpgradeDialog {...baseProps} />);
+      await openRollbackPanel();
+
+      const move = await waitFor(() => screen.getByRole('button', { name: /Move .kube-proxy./ }));
+      fireEvent.click(move);
+
+      expect(
+        await screen.findByRole('button', { name: /Moving .kube-proxy. \(in progress\)/i }),
+      ).toBeDisabled();
+      expect(rollbackReads).toBe(1);
+
+      await act(async () => {
+        jest.advanceTimersByTime(5000);
+      });
+
+      expect(await screen.findByRole('button', { name: /^Roll back to 1\.36$/i })).toBeEnabled();
+      expect(rollbackReads).toBe(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('shows a node group rollback as in progress when the backend reports it updating', async () => {
+    mockFetch({
+      rollback: {
+        nodeGroupsToReplace: ['ng-old'],
+        nodeGroupsInProgress: ['ng-old'],
+        currentVersion: '1.35',
+        rollbackTarget: '1.34',
+      },
+    });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await openRollback();
+
+    const btn = await screen.findByRole('button', { name: /Rolling .ng-old. back \(in progress\)/i });
+    expect(btn).toBeDisabled();
   });
 
   it('names a stuck add-on without offering a button', async () => {
