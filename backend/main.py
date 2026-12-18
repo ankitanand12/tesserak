@@ -3830,13 +3830,13 @@ def _upgrade_plan_sync(connection: Any, cluster_name: str) -> UpgradePlanRespons
                 status="available",
             ))
 
-    # Add-ons are the third step, and the only one AWS never rolls back. The version
-    # an add-on can move to is decided by AWS against the cluster's Kubernetes
-    # version, so which cluster version to ask about matters: after the control plane
-    # hop in this same plan the cluster is at `target`, and when the control plane is
-    # already current it stays at `current`. Asking about `target` in the second case
-    # would ask about a version the cluster is not on and get an empty catalog back.
-    addon_cluster_version = current if control_plane_current else target
+    # Add-ons are the third step, and the only one AWS never rolls back. Always
+    # evaluate add-on steps against the cluster's live control-plane version
+    # (`current`), matching `_upgrade_addon_sync`: clicking Update executes against
+    # `current` right now, so previewing `target` before the control-plane hop
+    # finishes would advertise builds that cannot be installed yet (or trigger a
+    # 409). Post-hop add-on updates appear once the control plane reaches `target`.
+    addon_cluster_version = current
 
     try:
         addon_names = eks.list_addons(clusterName=cluster_name).get("addons", []) or []

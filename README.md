@@ -17,6 +17,9 @@ Tesserak is a full-stack Kubernetes and AWS cloud internal developer platform (I
   - Retains deleted clusters for **7 days** (`DELETED_CLUSTER_RETENTION_DAYS = 7`) for audit history before pruning.
 - **Cluster Deep Inspection (`/clusters/:clusterName`, `NodeDetailsDialog`, `NodeGroupDetailsDialog`, `PodDetailsDialog`, `AddOnDetailsDialog`)**:
   - Inspects VPC/networking, access mode, nodegroups (create, scale, edit labels/taints/tags/update-config/auto-repair, delete, clickable 8-tab inspector), merged EC2 + Kubernetes nodes (`NodeDetailsDialog`), live running pods with auto-refreshing `5s` Kubernetes events and Restart/Delete actions (`PodDetailsDialog`), and AWS EKS / Helm community add-ons (`AddOnDetailsDialog` with execution logs, domain/access guides, custom `values.yaml` overrides, and Helm uninstall).
+- **EKS Version Support Window & In-App Upgrade / Rollback (`SupportChip`, `ClusterUpgradeDialog`, `backend/eks_support.py`)**:
+  - Classifies each cluster against AWS's Kubernetes support catalog (`standard`, `standard_ending`, `extended`, `ending`, `expired`, `unknown`) across `/clusters`, Fleet Overview, and Cluster Details, with extended-support billing disclosures.
+  - Drives one-minor-hop upgrades in order (control plane → node groups → EKS add-ons with `resolveConflicts=PRESERVE` carrying forward existing `configurationValues`) and 7-day-window control-plane/node-group/add-on rollbacks with `cluster_mutation_logs` attribution and live 5-second progress/rollback-plan polling.
 
 ### 2. Multi-Account Connector Scoping & Hybrid AWS Catalog Caching
 - **Strict Account Scoping (`backend/connections.py`)**: Account-scoped AWS endpoints (`/api/aws/regions/{account_id}`, `/vpcs`, `/zones`, `/subnets`, `POST /api/vpc`, and `/clusters*`) resolve the authenticated user's specific AWS connector matching `account_id`.
@@ -82,10 +85,12 @@ tesserak/
 ├── GEMINI.md
 ├── CHANGELOG.md
 ├── docs/
+│   ├── designs/                 # Architecture & feature design records
 │   └── FEATURES.md              # Living feature catalog across backend & frontend
 ├── backend/
 │   ├── Dockerfile               # Multi-arch python:3.12-slim + git/kubectl/helm/aws + non-root user
-│   ├── main.py                  # FastAPI entry point, EKS/VPC/Catalog APIs
+│   ├── main.py                  # FastAPI entry point, EKS/VPC/Catalog/Upgrade/Rollback APIs
+│   ├── eks_support.py           # Pure EKS Kubernetes support-lifecycle classifier
 │   ├── tesserak_router.py       # Overview, Resources, Guardrails, Approvals, Pipelines APIs
 │   ├── db.py                    # SQLAlchemy models & PostgreSQL DatabaseManager
 │   ├── connections.py           # Multi-method AWS connectors, STS resolution/caching & CFN metadata
@@ -102,9 +107,14 @@ tesserak/
 │   ├── pipelines_service.py     # Subprocess Git/Docker/kubectl CI/CD runner & cleanup
 │   ├── integrations_service.py  # Platform integrations service
 │   ├── migrate_json_to_pg.py    # Legacy JSON-to-PostgreSQL migration utility
+│   ├── test_addon_irsa.py       # EKS add-on IRSA & OIDC provider tests
 │   ├── test_auth_userinfo_parity.py # Auth0 env fallback, /userinfo & parity tests
-│   ├── test_fixes.py            # Backend unit & regression tests
 │   ├── test_aws_auth_methods.py # Multi-method AWS auth, CFN, OIDC & gating tests
+│   ├── test_cluster_access.py   # Cluster access entry, 401 diagnostics & owner-only gate tests
+│   ├── test_cluster_upgrade.py  # In-app EKS upgrade, add-on PRESERVE & rollback tests
+│   ├── test_connections_uniqueness.py # Global single-connector-per-AWS-account tests
+│   ├── test_eks_support.py      # EKS version support classifier & parse_version tests
+│   ├── test_fixes.py            # Backend unit & regression tests
 │   ├── test_multitenant_orgs.py # Multi-tenant orgs, DEK & portability tests
 │   ├── test_rbac_policies.py    # RBAC policy engine, route enforcement & Terminal Pod RBAC tests
 │   ├── requirements.txt
@@ -275,7 +285,11 @@ CI=true npm test -- --watchAll=false
 | `GET /.well-known/openid-configuration` / `GET /.well-known/jwks.json` | Public OIDC discovery & RS256 JWKS for AWS IAM Web Identity Federation |
 | `GET /api/connections/onboarding-config` / `oidc-bundle` / `cloudformation-template` | Guided IAM Role & OIDC onboarding metadata, static OIDC bundle, and CFN YAML download |
 | `POST /api/connections` / `GET /api/connections` / `PATCH /api/connections/{connection_id}` / `POST /api/connections/test` / `GET /api/connections/status` / `DELETE /api/connections/{connection_id}` | Manage and test multi-method AWS connectors (`ConnectionPublic`). One connector per AWS account is enforced globally: `409` when the verified account already backs a connector in this workspace or another one. `POST /api/connections/test` also accepts `?connectionId=<id>` and returns `alreadyConnected` / `conflictScope` / `conflictMessage` so the form warns before saving |
-| `GET /clusters` / `POST /clusters` / `GET /clusters/{cluster_name}` / `POST /clusters/{cluster_name}/sync` / `DELETE /clusters/{cluster_name}` | EKS cluster CRUD, reconciliation, and 7-day soft-delete audit list |
+| `GET /clusters` / `POST /clusters` / `GET /clusters/{cluster_name}` / `POST /clusters/{cluster_name}/sync` / `DELETE /clusters/{cluster_name}` | EKS cluster CRUD, reconciliation, support classification, and 7-day soft-delete audit list |
+| `GET /clusters/{cluster_name}/support` | Support-period classification for one cluster (`standard`, `standard_ending`, `extended`, `ending`, `expired`, `unknown`) |
+| `GET /clusters/{cluster_name}/upgrade-plan` / `POST .../upgrade` / `GET .../upgrade-status` | Live one-minor-hop upgrade plan (control plane, node groups, add-ons), control-plane upgrade start, and AWS update status polling |
+| `POST /clusters/{cluster_name}/nodegroups/{nodegroup_name}/upgrade` / `POST /clusters/{cluster_name}/addons/upgrade` | Upgrade or roll back a managed node group, or update an AWS EKS add-on (`resolveConflicts=PRESERVE` by default, forwarding existing `configurationValues`) |
+| `GET /clusters/{cluster_name}/rollback-plan` / `POST /clusters/{cluster_name}/rollback` | 7-day rollback eligibility check (node groups, add-ons, extended-support policy, in-progress states) and control-plane rollback |
 | `POST /clusters/{cluster_name}/nodegroups` / `PATCH /clusters/{cluster_name}/nodegroups/{nodegroup_name}` / `DELETE /clusters/{cluster_name}/nodegroups/{nodegroup_name}` | Managed node group creation, partial update (scaling, labels, taints, tags, update config, auto repair), and deletion |
 | `POST /clusters/{cluster_name}/pods/{namespace}/{pod_name}/restart` / `DELETE /clusters/{cluster_name}/pods/{namespace}/{pod_name}` / `GET /clusters/{cluster_name}/pods/{namespace}/{pod_name}/events` | Restart, delete, or stream live Kubernetes events for a pod in an EKS cluster |
 | `POST /clusters/{cluster_name}/community-addons` / `GET /clusters/{cluster_name}/community-addons/{addon_id}/details` / `DELETE /clusters/{cluster_name}/community-addons/{addon_id}` | Install, inspect logs/events/values/ingress endpoints, or uninstall Helm community add-ons |
@@ -283,6 +297,6 @@ CI=true npm test -- --watchAll=false
 | `GET /api/guardrails*` / `POST /api/approvals/{id}/decision` | Policy guardrails & approval queue |
 | `GET /api/pipelines` / `POST /api/pipelines` / `POST /api/pipelines/{id}/trigger` / `DELETE /api/pipelines/{id}` | GitOps pipeline CRUD, execution, and cluster cleanup |
 | `GET /api/integrations` / `POST /api/integrations` / `POST /api/integrations/{id}/test` / `DELETE /api/integrations/{id}` | Third-party integrations |
-| `GET /api/kubernetes/{account_id}/{region}/{cluster_name}/access-policies` | Selectable EKS access tiers for onboarding a pre-existing cluster (`view` default, `admin`, `cluster_admin`) |
+| `GET /api/kubernetes/{account_id}/{region}/{cluster_name}/access-policies` / `GET .../access-status` | Selectable EKS access tiers (`view`, `admin`, `cluster_admin`) and owner-only live connector access-entry status |
 | `POST /api/kubernetes/{account_id}/{region}/{cluster_name}/grant-access` / `DELETE .../grant-access` | Grant (or revoke) the workspace connector role's EKS access entry; workspace owner only, `409` + `eksctl`/`aws-auth` guidance for `CONFIG_MAP` clusters |
 | `GET /api/kubernetes/{account_id}/{region}/{cluster_name}/access-audit` | Recent `cluster_access_audit_logs` entries for one cluster |

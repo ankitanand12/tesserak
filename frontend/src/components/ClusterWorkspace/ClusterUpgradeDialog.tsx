@@ -967,6 +967,12 @@ const ClusterUpgradeDialog: React.FC<Props> = ({
                     : '. Use Upgrade on each row to take it across.'}
                 </Alert>
               )}
+              {hasControlPlaneWork && (
+                <Typography variant="caption" color="text.secondary">
+                  Add-on updates for {controlPlane?.targetVersion || plan.latestVersion} will appear after
+                  the control plane upgrade finishes.
+                </Typography>
+              )}
             </Stack>
 
             <Divider />

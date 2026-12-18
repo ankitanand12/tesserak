@@ -5,11 +5,13 @@
 *   **Implemented:** Yes — all three sections, 7 backend routes, full frontend wiring
 *   **Verified:** Yes for every mutation the feature performs. Each has now executed against the
     live `tesserak` cluster through the deployed product, in both directions where one exists:
-    control plane up and back down, node group up and back down, add-ons up and one back down.
-    The last full cycle ran 2026-12-16. What remains open is behavioural detail — what a flag
-    preserves, and which branches no single cluster could exercise — not whether a call works.
+    control plane up and back down, node group up and back down, add-ons up and back down.
+    Full live cycles ran 2026-12-16 and again 2026-12-17 (when the live `kube-proxy` rollback
+    move and 5-second `rollback-plan` polling were also verified). What remains open is
+    behavioural detail — live `PRESERVE` confirmation on customized `configurationValues`, and
+    branches no single cluster could exercise — not whether a call works.
     See [what a live test must settle](#what-a-live-test-must-settle).
-*   **Date:** 2026-12-12, updated 2026-12-16
+*   **Date:** 2026-12-12, updated 2026-12-18
 *   **Supersedes:** [eks-version-support-alerts-and-upgrade.md](eks-version-support-alerts-and-upgrade.md) (2026-12-11)
 
 > **Owner decisions taken 2026-12-12:**
@@ -84,9 +86,10 @@ are recorded in section 6. The stub boundary is still where regressions get caug
 longer the only evidence that exists, and on 2026-12-16 it stopped being sufficient: four defects
 found by clicking through the product were invisible to the whole suite.
 
-Coverage: 185 backend tests (`test_eks_support.py` 47, `test_cluster_upgrade.py` 138) and 58
-frontend component tests (`ClusterUpgradeDialog.test.tsx` 52,
-`ClusterEnvironmentBilling.test.tsx` 6).
+Coverage: 216 backend tests (`test_eks_support.py` 47, `test_cluster_upgrade.py` 144,
+`test_addon_irsa.py` 25) and 61 frontend component tests (`ClusterUpgradeDialog.test.tsx` 55,
+`ClusterEnvironmentBilling.test.tsx` 6), plus `CapacityVersion.test.ts` (10), `SupportChip.test.tsx`
+(9), and `ClusterSupportPanel.test.tsx` (9).
 
 Section 6 records the gaps that are known and open, with their reason.
 
@@ -740,7 +743,13 @@ The rollback panel's **stale plan** defect was **fixed 2026-12-17**: `_rollback_
 exposes `nodeGroupsInProgress` and `AddonDowngrade.inProgress` from AWS status fields, and
 `RollbackPanel` tracks started moves, disables their buttons as `(in progress)` instead of doing
 an immediate stale refetch, and silently polls `GET .../rollback-plan` every 5 seconds until AWS
-settles.
+settles. Verified live on `app.technophilesworld.com` against `tesserak` (`Move “kube-proxy”
+v1.36.0-eksbuild.74 → v1.35.3-eksbuild.78`, `200 OK`, ~20s automatic settle to `eligible: true`),
+alongside a control-plane round-trip (`77a5d7e9` `1.36 → 1.37`, `d8def8a8` `1.37 → 1.36`). Clicking
+through that run also exposed a duplicate-`Cancel` collision in `RollbackPanel` (the inner `Cancel`
+returned to the upgrade screen while the outer footer `Cancel` sat disabled beneath it); fixed
+locally the same day by relabelling the inner button `Back` and keeping the single outer footer
+`Cancel` enabled.
 
 ---
 
@@ -753,20 +762,22 @@ paginator: that `include_all` reaches the wire, that the default path does not p
 `UNSUPPORTED` rows survive only in the wide mode, that `latest` is stable across both, and that
 both failure paths set `degraded`.
 
-`backend/test_cluster_upgrade.py` — 138 tests covering the upgrade plan, the one-hop target,
-the write guards, the node group and add-on endpoints, the concurrency guards, the rollback plan
-and execution, and the wire contract that keeps fields the UI depends on from being silently
-dropped.
+`backend/test_cluster_upgrade.py` — 144 tests covering the upgrade plan, the one-hop target,
+live control-plane add-on evaluation and post-hop omission, the write guards, the node group and
+add-on endpoints, `PRESERVE` `configurationValues` forwarding, in-progress rollback detection, the
+concurrency guards, the rollback plan and execution, and the wire contract that keeps fields the UI
+depends on from being silently dropped.
 
-Frontend — `ClusterUpgradeDialog.test.tsx` (52) covers the plan target, the posted body,
-polling to a terminal state, eligibility refusals, the extended-support cost warning and the
-node-group confirmation gate. `ClusterEnvironmentBilling.test.tsx` (6) covers the create-flow
-disclosure. `CapacityVersion.test.ts` (10) covers the version comparator against both input
-shapes. `SupportChip.test.tsx` (9) covers every backend state's label and pins the standard
+Frontend — `ClusterUpgradeDialog.test.tsx` (55) covers the plan target, the posted body,
+post-hop add-on notice visibility, polling to a terminal state, rollback-plan `(in progress)`
+polling, `Back` vs single-`Cancel` navigation, eligibility refusals, the extended-support cost
+warning and the node-group confirmation gate. `ClusterEnvironmentBilling.test.tsx` (6) covers the
+create-flow disclosure. `CapacityVersion.test.ts` (10) covers the version comparator against both
+input shapes. `SupportChip.test.tsx` (9) covers every backend state's label and pins the standard
 tier to "Standard". `ClusterSupportPanel.test.tsx` (9) covers the workspace chip and upgrade
 button, including that a failed support lookup leaves the panel usable and that the comparison
 reads the control plane rather than the kubelet. `OverviewAndClusters.test.tsx` covers the list
-render. Full frontend suite: 17 suites, 228 tests.
+render. Full frontend suite: 17 suites, 232 tests.
 
 **A count is not coverage, and this feature has now proved that twice.** The second instance is
 the one to remember: `ClusterUpgradeDialog.test.tsx` had a passing test for the progress view and
@@ -823,6 +834,18 @@ nothing lets AWS apply its default, which cannot violate AWS's own minimum. The 
 rollback rather than a plain version change. `test_the_rollback_sends_no_timeout_of_its_own` pins
 this, and a second test fails if `RollbackConfig` ever gains a required member, which is the
 condition that would make the empty config invalid.
+
+---
+
+## [Unreleased]
+
+### 2026-12-18 — Live-version add-on upgrade plan alignment
+
+*   **Backend (`backend/main.py`, `_upgrade_plan_sync`):** Changed `addon_cluster_version = current if control_plane_current else target` to `addon_cluster_version = current` so add-on steps are always evaluated against the cluster's live control-plane version (`current`), matching `_upgrade_addon_sync`. Previously, when a control-plane hop was pending, `_upgrade_plan_sync` previewed add-on builds compatible with `target` while clicking **Update** (`ClusterUpgradeDialog.upgradeAddon` posting `{ addonName: step.name }`) resolved against `current`, which could advertise builds that cannot yet be installed or trigger a `409`. Add-ons already at the newest build compatible with `current` are now omitted until the control plane reaches `target`.
+*   **Frontend (`frontend/src/components/ClusterWorkspace/ClusterUpgradeDialog.tsx`):** When `hasControlPlaneWork` is true, renders a `<Typography variant="caption" color="text.secondary">` notice beneath the step list: `Add-on updates for {controlPlane?.targetVersion || plan.latestVersion} will appear after the control plane upgrade finishes.` (hidden once the control plane is current).
+*   **Tests:**
+    *   `backend/test_cluster_upgrade.py` (`PostControlPlaneUpgradeTests`, 144 tests total): updated/renamed `test_the_addon_is_evaluated_against_the_live_control_plane_version` and added `test_an_addon_already_newest_for_live_version_is_omitted_until_control_plane_hops`.
+    *   `frontend/src/components/ClusterWorkspace/ClusterUpgradeDialog.test.tsx` (55 tests total): added `shows post-hop add-on notice only when control plane work is present`.
 
 ---
 

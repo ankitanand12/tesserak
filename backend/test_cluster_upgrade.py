@@ -491,18 +491,18 @@ class PostControlPlaneUpgradeTests(unittest.TestCase):
         self.assertEqual(plan.warnings, [])
         self.assertIn("already on the latest supported version", plan.unavailableReason)
 
-    def test_the_addon_is_asked_about_at_the_version_the_cluster_will_be_on(self):
-        """One hop: the plan targets 1.34, so 1.34 is the version whose
-        compatibility list decides what the add-on can move to. A 1.35-only release
-        is newer and must still be passed over, because the cluster is not on 1.35
-        and the update call would refuse it."""
+    def test_the_addon_is_evaluated_against_the_live_control_plane_version(self):
+        """An add-on is evaluated against the live control-plane version (1.33),
+        not the planned next hop (1.34) or latest overall (1.35), matching
+        `_upgrade_addon_sync` so the plan never offers a build AWS rejects."""
         eks = _FakeEks(
             cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
-            addons={"kube-proxy": {"addonName": "kube-proxy", "addonVersion": "v1.33.0-eksbuild.0"}},
+            addons={"kube-proxy": {"addonName": "kube-proxy", "addonVersion": "v1.32.0-eksbuild.1"}},
             addon_catalog={"kube-proxy": _addon_catalog(
                 "kube-proxy",
                 ("v1.35.0-eksbuild.0", "1.35"),   # newest overall, wrong cluster version
-                ("v1.34.0-eksbuild.0", "1.34"),   # the one that applies here
+                ("v1.34.0-eksbuild.0", "1.34"),   # post-hop only, rejected while cluster is 1.33
+                ("v1.33.0-eksbuild.5", "1.33"),   # newest compatible with live cluster 1.33
             )},
         )
         plan = self._plan(eks, versions=_catalog("1.34", "1.35"))
@@ -510,8 +510,38 @@ class PostControlPlaneUpgradeTests(unittest.TestCase):
         asked = [kw for call, kw in eks.calls if call == "describe_addon_versions"]
         self.assertTrue(asked, "the plan must actually consult the add-on catalog")
         addon = [s for s in plan.steps if s.kind == "addon"][0]
+        self.assertEqual(addon.name, "kube-proxy")
         self.assertEqual(addon.status, "available")
-        self.assertEqual(addon.targetVersion, "v1.34.0-eksbuild.0")
+        self.assertEqual(addon.targetVersion, "v1.33.0-eksbuild.5")
+
+    def test_an_addon_already_newest_for_live_version_is_omitted_until_control_plane_hops(self):
+        """When kube-proxy is already on the newest 1.33 build, no addon step is
+        emitted while the control plane is on 1.33; once the control plane
+        reaches 1.34, the 1.34 build becomes available."""
+        catalog = _addon_catalog(
+            "kube-proxy",
+            ("v1.34.0-eksbuild.0", "1.34"),
+            ("v1.33.0-eksbuild.5", "1.33"),
+        )
+        eks_before = _FakeEks(
+            cluster={"name": "demo", "version": "1.33", "status": "ACTIVE"},
+            addons={"kube-proxy": {"addonName": "kube-proxy", "addonVersion": "v1.33.0-eksbuild.5"}},
+            addon_catalog={"kube-proxy": catalog},
+        )
+        plan_before = self._plan(eks_before, versions=_catalog("1.34", "1.35"))
+        self.assertEqual([s for s in plan_before.steps if s.kind == "addon"], [])
+
+        eks_after = _FakeEks(
+            cluster={"name": "demo", "version": "1.34", "status": "ACTIVE"},
+            addons={"kube-proxy": {"addonName": "kube-proxy", "addonVersion": "v1.33.0-eksbuild.5"}},
+            addon_catalog={"kube-proxy": catalog},
+        )
+        plan_after = self._plan(eks_after, versions=_catalog("1.34", "1.35"))
+        addons_after = [s for s in plan_after.steps if s.kind == "addon"]
+        self.assertEqual(len(addons_after), 1)
+        self.assertEqual(addons_after[0].name, "kube-proxy")
+        self.assertEqual(addons_after[0].status, "available")
+        self.assertEqual(addons_after[0].targetVersion, "v1.34.0-eksbuild.0")
 
     def test_the_addon_is_asked_about_the_version_the_cluster_is_on_not_a_target(self):
         """The case where the control plane is current and the plan has no target

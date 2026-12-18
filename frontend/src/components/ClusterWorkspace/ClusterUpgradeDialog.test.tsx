@@ -858,6 +858,21 @@ describe('ClusterUpgradeDialog — after the control plane is done', () => {
     expect(screen.queryByText(/back to ACTIVE/i)).not.toBeInTheDocument();
     expect(screen.getByText(/Use Upgrade on each row/i)).toBeInTheDocument();
   });
+
+  it('shows post-hop add-on notice only when control plane work is present', async () => {
+    const caption = 'Add-on updates for 1.34 will appear after the control plane upgrade finishes.';
+    mockFetch({});
+    const { unmount } = render(<ClusterUpgradeDialog {...baseProps} />);
+    await waitFor(() => expect(screen.getByText(caption)).toBeInTheDocument());
+    unmount();
+
+    mockFetch({ plan: postControlPlanePlan });
+    render(<ClusterUpgradeDialog {...baseProps} />);
+    await waitFor(() => expect(screen.getByText(/tesserak-ng/)).toBeInTheDocument());
+    expect(
+      screen.queryByText(/Add-on updates for .* will appear after the control plane upgrade finishes\./i),
+    ).toBeNull();
+  });
 });
 
 describe('ClusterUpgradeDialog — unreadable reads', () => {
