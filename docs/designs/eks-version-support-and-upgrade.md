@@ -748,8 +748,12 @@ v1.36.0-eksbuild.74 → v1.35.3-eksbuild.78`, `200 OK`, ~20s automatic settle to
 alongside a control-plane round-trip (`77a5d7e9` `1.36 → 1.37`, `d8def8a8` `1.37 → 1.36`). Clicking
 through that run also exposed a duplicate-`Cancel` collision in `RollbackPanel` (the inner `Cancel`
 returned to the upgrade screen while the outer footer `Cancel` sat disabled beneath it); fixed
-locally the same day by relabelling the inner button `Back` and keeping the single outer footer
-`Cancel` enabled.
+the same day by relabelling the inner button `Back` and keeping the single outer footer `Cancel`
+enabled. Deployed and verified live on `app.technophilesworld.com` against `tesserak` on 2026-12-18
+alongside the live-version add-on plan alignment (`GET .../upgrade-plan` offered only
+`1.36`-compatible add-on updates with no premature `1.37` `kube-proxy` step, rendered the post-hop
+caption `"Add-on updates for 1.37 will appear after the control plane upgrade finishes."`, and
+showed 1 enabled `Back` + 1 enabled `Cancel` in the rollback panel).
 
 ---
 
